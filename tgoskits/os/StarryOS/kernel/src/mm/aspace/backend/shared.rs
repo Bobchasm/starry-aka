@@ -1,0 +1,142 @@
+use alloc::{sync::Arc, vec::Vec};
+use core::ops::Deref;
+
+use ax_errno::AxResult;
+use ax_hal::paging::{MappingFlags, PageSize, PageTableCursor};
+use ax_memory_addr::{MemoryAddr, PhysAddr, VirtAddr, VirtAddrRange};
+use ax_sync::Mutex;
+
+use super::{AddrSpace, Backend, BackendOps, alloc_frame, dealloc_frame, divide_page, pages_in};
+
+pub struct SharedPages {
+    pub phys_pages: Vec<PhysAddr>,
+    pub size: PageSize,
+}
+impl SharedPages {
+    pub fn new(size: usize, page_size: PageSize) -> AxResult<Self> {
+        let num_pages = divide_page(size, page_size);
+        let mut result = Self {
+            phys_pages: Vec::with_capacity(num_pages),
+            size: page_size,
+        };
+        for _ in 0..num_pages {
+            result.phys_pages.push(alloc_frame(true, page_size)?);
+        }
+        Ok(result)
+    }
+
+    pub fn len(&self) -> usize {
+        self.phys_pages.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.phys_pages.is_empty()
+    }
+}
+
+impl Deref for SharedPages {
+    type Target = [PhysAddr];
+
+    fn deref(&self) -> &Self::Target {
+        &self.phys_pages
+    }
+}
+
+impl Drop for SharedPages {
+    fn drop(&mut self) {
+        for frame in &self.phys_pages {
+            dealloc_frame(*frame, self.size);
+        }
+    }
+}
+
+// FIXME: This implementation does not allow map or unmap partial ranges.
+#[derive(Clone)]
+pub struct SharedBackend {
+    start: VirtAddr,
+    pages: Arc<SharedPages>,
+    page_offset: usize,
+}
+impl SharedBackend {
+    pub fn pages(&self) -> &Arc<SharedPages> {
+        &self.pages
+    }
+
+    /// Returns a clone with a different start address.
+    pub fn with_start(&self, new_start: VirtAddr) -> Self {
+        Self {
+            start: new_start,
+            pages: self.pages.clone(),
+            page_offset: self.page_offset,
+        }
+    }
+
+    fn pages_starting_from(&self, start: VirtAddr) -> &[PhysAddr] {
+        debug_assert!(start.is_aligned(self.pages.size));
+        let start_index = self.page_offset + divide_page(start - self.start, self.pages.size);
+        &self.pages[start_index..]
+    }
+}
+
+impl BackendOps for SharedBackend {
+    fn page_size(&self) -> PageSize {
+        self.pages.size
+    }
+
+    fn map(&self, range: VirtAddrRange, flags: MappingFlags, pt: &mut PageTableCursor) -> AxResult {
+        debug!("Shared::map: {:?} {:?}", range, flags);
+        for (vaddr, paddr) in
+            pages_in(range, self.pages.size)?.zip(self.pages_starting_from(range.start))
+        {
+            pt.map(vaddr, *paddr, self.pages.size, flags)?;
+        }
+        Ok(())
+    }
+
+    fn unmap(&self, range: VirtAddrRange, pt: &mut PageTableCursor) -> AxResult {
+        debug!("Shared::unmap: {:?}", range);
+        for vaddr in pages_in(range, self.pages.size)? {
+            pt.unmap(vaddr)?;
+        }
+        Ok(())
+    }
+
+    fn clone_map(
+        &self,
+        _range: VirtAddrRange,
+        _flags: MappingFlags,
+        _old_pt: &mut PageTableCursor,
+        _new_pt: &mut PageTableCursor,
+        _new_aspace: &Arc<Mutex<AddrSpace>>,
+    ) -> AxResult<Backend> {
+        Ok(Backend::Shared(self.clone()))
+    }
+
+    fn split(&mut self, align_diff: usize) -> Option<Backend> {
+        if align_diff == 0 {
+            return None;
+        }
+        Some(Backend::Shared(SharedBackend {
+            start: self.start + align_diff,
+            pages: self.pages.clone(),
+            page_offset: self.page_offset + divide_page(align_diff, self.pages.size),
+        }))
+    }
+
+    fn shrink_left(&mut self, shrink_size: usize) {
+        self.start += shrink_size;
+        self.page_offset += divide_page(shrink_size, self.pages.size);
+    }
+
+    fn shrink_right(&mut self, _shrink_size: usize) {}
+}
+
+impl Backend {
+    pub fn new_shared(start: VirtAddr, pages: Arc<SharedPages>) -> Self {
+        Self::Shared(SharedBackend {
+            start,
+            pages,
+            page_offset: 0,
+        })
+    }
+}

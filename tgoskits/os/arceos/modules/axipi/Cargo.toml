@@ -1,0 +1,19 @@
+[package]
+name = "ax-ipi"
+version = "0.5.11"
+repository = "https://github.com/rcore-os/tgoskits"
+edition.workspace = true
+authors = ["Keyang Hu <keyang.hu@qq.com>"]
+description = "ArceOS IPI management module"
+license.workspace = true
+
+[features]
+default = []
+
+[dependencies]
+ax-config.workspace = true
+ax-hal = { workspace = true, features = ["ipi"] }
+ax-kspin.workspace = true
+ax-lazyinit.workspace = true
+log.workspace = true
+ax-percpu.workspace = true
