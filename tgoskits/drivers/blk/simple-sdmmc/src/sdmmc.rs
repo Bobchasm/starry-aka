@@ -133,6 +133,21 @@ impl SdMmc {
         self.regs.bytcnt().write(byte_cnt);
     }
 
+    fn reset_controller(&self) {
+        self.regs.ctrl().update(|r| {
+            r.with_controller_reset(true)
+                .with_fifo_reset(true)
+                .with_dma_reset(true)
+        });
+
+        wait_until(|| {
+            let ctrl = self.regs.ctrl().read();
+            !ctrl.controller_reset() && !ctrl.fifo_reset() && !ctrl.dma_reset()
+        });
+
+        self.regs.rintsts().write(u32::MAX.into());
+    }
+
     fn send_cmd(&self, command: Command<'_>) -> Result<[u32; 4], SdMmcError> {
         trace!("send_cmd {command:#x?}");
 
@@ -239,6 +254,8 @@ impl SdMmc {
     fn init(&mut self) -> Result<(), SdMmcError> {
         info!("Initializing SD/MMC driver at {:?}", self.regs);
 
+        self.reset_controller();
+
         trace!("ctrl: {:?}", self.regs.ctrl().read());
         trace!("pwren: {:?}", self.regs.pwren().read());
         trace!("clkdiv: {:?}", self.regs.clkdiv().read());
@@ -274,7 +291,10 @@ impl SdMmc {
         self.send_cmd(Command::GoIdleState)?;
         trace!("idle state set");
 
-        let resp = self.send_cmd(Command::SendIfCond(0x1aa))?;
+        let resp = self.send_cmd(Command::SendIfCond(0x1aa)).map_err(|err| {
+            debug!("CMD8 failed during SD init: {err}");
+            err
+        })?;
         if resp[0] & 0xff != 0xaa {
             return Err(SdMmcError::UnsupportedVersion);
         }

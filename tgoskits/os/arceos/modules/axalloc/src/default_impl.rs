@@ -101,10 +101,19 @@ impl GlobalAllocator {
     ///
     /// It will add the whole region to the byte allocator.
     pub fn add_memory(&self, start_vaddr: usize, size: usize) -> AllocResult {
-        self.balloc
-            .lock()
-            .add_memory(start_vaddr, size)
-            .map_err(Into::into)
+        const MAX_BALLOC_CHUNK: usize = 0x4000_0000; // 1 GiB
+
+        let mut balloc = self.balloc.lock();
+        let mut start = start_vaddr;
+        let mut remaining = size;
+
+        while remaining > 0 {
+            let chunk = remaining.min(MAX_BALLOC_CHUNK);
+            balloc.add_memory(start, chunk).map_err(Into::into)?;
+            start += chunk;
+            remaining -= chunk;
+        }
+        Ok(())
     }
 
     /// Allocate arbitrary number of bytes. Returns the left bound of the

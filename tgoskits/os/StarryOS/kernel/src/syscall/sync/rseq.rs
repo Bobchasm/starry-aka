@@ -44,7 +44,7 @@ pub fn sys_rseq(addr: *mut u8, len: usize, flags: u32, sig: u32) -> Result<isize
         return Err(AxError::InvalidInput);
     }
 
-    warn!("sys_rseq registration is unsupported; returning ENOSYS");
+    debug!("sys_rseq registration is unsupported; returning ENOSYS");
     Err(AxError::Unsupported)
 }
 

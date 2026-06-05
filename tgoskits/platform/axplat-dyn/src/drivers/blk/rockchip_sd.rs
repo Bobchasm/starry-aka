@@ -44,15 +44,37 @@ fn probe(info: FdtInfo<'_>, plat_dev: PlatformDevice) -> Result<(), OnProbeError
     let mmio_size = base_reg.size.unwrap_or(0x1000);
     let mmio_base = iomap((base_reg.address as usize).into(), mmio_size as usize)?;
 
-    // simple-sdmmc handles controller-level clock setup and card initialization internally
-    let sd =
-        unsafe { simple_sdmmc::SdMmc::try_new(mmio_base.as_ptr() as usize) }.map_err(|err| {
-            warn!(
-                "rockchip-sd at {:#x} is not usable by simple-sdmmc: {err}",
-                base_reg.address
-            );
-            OnProbeError::NotMatch
-        })?;
+    // simple-sdmmc handles controller-level clock setup and card initialization internally.
+    // U-Boot may leave the controller/card in a transient state, so retry a few times.
+    let mut last_err = None;
+    let mut sd = None;
+    for attempt in 1..=3 {
+        match unsafe { simple_sdmmc::SdMmc::try_new(mmio_base.as_ptr() as usize) } {
+            Ok(dev) => {
+                sd = Some(dev);
+                break;
+            }
+            Err(err) => {
+                warn!(
+                    "rockchip-sd at {:#x} init attempt {attempt} failed: {err}",
+                    base_reg.address
+                );
+                last_err = Some(err);
+                axklib::time::busy_wait(core::time::Duration::from_millis(20));
+            }
+        }
+    }
+
+    let sd = sd.ok_or_else(|| {
+        let err = last_err
+            .map(|err| alloc::format!("{err}"))
+            .unwrap_or_else(|| "unknown error".into());
+        warn!(
+            "rockchip-sd at {:#x} is not usable by simple-sdmmc: {err}",
+            base_reg.address
+        );
+        OnProbeError::NotMatch
+    })?;
 
     let dev = SdBlockDevice { dev: Some(sd) };
     plat_dev.register_block(dev);
