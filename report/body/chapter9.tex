@@ -1,1 +1,42 @@
-\chapter{当前阶段成果总结}
+\chapter{RKNN/NPU 推理验证}
+
+\section{模型文件}
+
+项目使用的模型文件为：
+
+\begin{lstlisting}
+tennis.rknn
+\end{lstlisting}
+
+该模型面向网球目标检测场景，输入尺寸由 RKNN 模型上下文读取，程序会在启动时打印模型输入宽高、输出 tensor 数量及输出维度。
+
+\section{推理链路}
+
+RKNN 推理链路如下：
+
+\begin{enumerate}
+  \item 加载 \texttt{tennis.rknn}。
+  \item 分配输入输出 tensor。
+  \item 将 RGB 图像传入 RKNN Runtime。
+  \item 调用 \texttt{rknn\_run} 执行 NPU 推理。
+  \item 读取输出 tensor。
+  \item 执行置信度筛选与 NMS。
+  \item 将检测框映射回原始图像坐标。
+\end{enumerate}
+
+\screenshot{figures/rknn-output.png}{RKNN 模型加载与输出 tensor 信息截图}
+
+\section{性能关注点}
+
+后续性能评估建议记录以下指标：
+
+\begin{itemize}
+  \item 单帧总耗时。
+  \item JPEG 解码耗时。
+  \item 图像预处理耗时。
+  \item RKNN 推理耗时。
+  \item 后处理耗时。
+  \item 平均 FPS。
+  \item CPU 占用、内存占用和温度。
+\end{itemize}
+

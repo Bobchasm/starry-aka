@@ -1,14 +1,42 @@
-\chapter{赛题分析与当前基线理解}
+\chapter{总体技术方案}
 
-\section{原始赛题难点分析}
+\section{系统架构}
 
-\subsection{hhh}
+本项目采用“PC 构建与调试 + RK3588 板端验证”的双环境工作方式。PC 主要承担代码编辑、系统构建、镜像生成、TFTP 服务和文档整理；RK3588 板端承担 StarryOS 启动、rootfs 加载、用户态程序运行和 NPU 推理验证。
 
+整体架构可以概括为：
 
-\section{当前基线的任务拆解}
+\begin{lstlisting}
+PC 开发机
+  |-- tgoskits / StarryOS 构建
+  |-- aka-rk3588 用户态程序开发
+  |-- TFTP 服务
+  `-- 文档与截图整理
 
+Orange Pi 5 Plus / RK3588
+  |-- U-Boot
+  |-- StarryOS 内核
+  |-- rootfs
+  |-- tennis 用户态程序
+  |-- tennis.rknn 模型
+  `-- UVC / RKNN / 动态库验证
+\end{lstlisting}
 
-\section{Linux 验证环境与 StarryOS 目标环境的关系}
+\screenshot{figures/system-architecture.png}{PC 与 RK3588 板端双环境架构}
 
+\section{软件栈}
 
-\section{机械臂到达前可完成任务分析}
+\begin{longtable}{p{0.25\textwidth}p{0.65\textwidth}}
+\toprule
+模块 & 说明 \\
+\midrule
+StarryOS & 运行在 RK3588 上的目标操作系统，用于承载用户态程序。 \\
+tgoskits & StarryOS 构建与平台适配基线仓库。 \\
+U-Boot & 板端引导加载器，用于通过 TFTP 加载 uImage 和 dtb。 \\
+rootfs & 用户态文件系统，放置二进制程序、模型、动态库和启动脚本。 \\
+aka-rk3588 & 机器人用户态程序，包含 UVC 图像输入、RKNN 推理、检测后处理和电机控制逻辑。 \\
+RKNN Runtime & RK3588 NPU 推理运行时，用于加载 \texttt{tennis.rknn} 模型并执行推理。 \\
+测试图片/视频回放 & 在无真实摄像头条件下为 \texttt{test-image} 提供输入样本。 \\
+\bottomrule
+\end{longtable}
+

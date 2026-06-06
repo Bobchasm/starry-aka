@@ -16,7 +16,7 @@
     % includehead,    % 包含页眉在页面布局内
     includefoot     % 包含页脚在页面布局内
     ]{geometry}                                      % 支持版面尺寸设置
-\usepackage[squaren]{SIunits}               % 支持国际标准单位
+% \usepackage[squaren]{SIunits}             % 老模板依赖；本文未使用，当前 TeX Live 未安装该包
 
 \usepackage{titlesec}                       % 控制标题的宏包
 \usepackage{titletoc}                       % 控制目录的宏包
@@ -69,9 +69,42 @@ commentstyle=\color{red!50!green!50!blue!50},
 frame=shadowbox,
 rulesepcolor=\color{red!20!green!20!blue!20}
 }
+
+\definecolor{codebg}{RGB}{248,248,248}
+\definecolor{codeframe}{RGB}{210,210,210}
+\lstdefinestyle{shell}{
+  backgroundcolor=\color{codebg},
+  frame=single,
+  rulecolor=\color{codeframe},
+  basicstyle=\ttfamily\small,
+  breaklines=true,
+  columns=fullflexible,
+  keepspaces=true,
+  showstringspaces=false
+}
+\lstset{style=shell}
+
+\newcommand{\screenshot}[3][0.88\textwidth]{%
+  \begin{figure}[H]
+    \centering
+    \IfFileExists{#2}{%
+      \includegraphics[width=#1]{#2}%
+    }{%
+      \fbox{%
+        \begin{minipage}[c][5.2cm][c]{#1}
+          \centering
+          \textbf{截图占位}\\[0.5em]
+          \texttt{#2}\\[0.5em]
+          #3
+        \end{minipage}
+      }%
+    }
+    \caption{#3}
+  \end{figure}
+}
 %支持算法环境
-\usepackage[boxed,ruled,lined]{algorithm2e}
-\usepackage{algorithmic}
+% \usepackage[boxed,ruled,lined]{algorithm2e} % 本文未使用算法环境
+% \usepackage{algorithmic}
 
 \usepackage{array}
 \newcommand{\PreserveBackslash}[1]{\let\temp=\\#1\let\\=\temp}

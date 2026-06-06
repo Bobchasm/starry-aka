@@ -1,1 +1,176 @@
-\chapter{后续工作计划}
+\chapter{实际实验过程记录}
+
+\section{板端图片输入准备}
+
+由于初赛阶段暂时没有完整真实摄像头硬件，用户态程序的第一阶段测试采用 JPEG 图片作为输入。图片可以来自已有样例、视频抽帧或其他测试素材。准备好图片后，通过 SCP 传输到 RK3588 板端。
+
+PC 端创建板端目录并传输图片：
+
+\begin{lstlisting}
+ssh orangepi@192.168.1.101 "mkdir -p /home/orangepi/frames"
+scp ~/contest/sim_test/frames/*.jpg \
+  orangepi@192.168.1.101:/home/orangepi/frames/
+\end{lstlisting}
+
+板端确认图片已经存在：
+
+\begin{lstlisting}
+ls -lh /home/orangepi/frames
+\end{lstlisting}
+
+该步骤的意义是先将摄像头输入问题拆开，在没有真实 UVC 摄像头的情况下，仍然能够验证后续的 JPEG 解码、图像预处理、RKNN 推理和结果图输出链路。
+
+\screenshot{figures/scp-frames.png}{PC 端通过 SCP 将测试图片传输到 RK3588 板端截图}
+
+\section{test-image 功能扩展}
+
+原始 \texttt{tennis} 程序主要面向 UVC 摄像头输入，已有 \texttt{test-uvc} 和 \texttt{test-yolo} 两类测试入口。其中 \texttt{test-yolo} 会直接打开摄像头抓取一帧图像，然后运行 RKNN 推理。由于当前没有摄像头，必须新增从文件读取图片的入口。
+
+新增命令形式如下：
+
+\begin{lstlisting}
+./tennis test-image tennis.rknn /home/orangepi/frames/000001.jpg
+\end{lstlisting}
+
+新增逻辑主要复用现有 \texttt{test-yolo} 中已经验证过的图像解码、letterbox、RKNN 推理和画框保存流程，只是将输入源从 UVC 摄像头替换为 JPEG 文件。实现后的处理流程为：
+
+\begin{lstlisting}
+fopen/fread 读取 JPEG 文件
+  -> decode_mjpeg 解码并 letterbox 到模型输入尺寸
+  -> detect_init 加载 tennis.rknn
+  -> detect_run 执行 RKNN 推理
+  -> draw_box_rgb 绘制检测框
+  -> save_rgb_as_jpeg 保存 result.jpg
+\end{lstlisting}
+
+这样可以将板端测试拆解成更容易验证的单帧推理任务，先确认模型和动态库能工作，再逐步接入真实摄像头。
+
+\screenshot{figures/test-image-code.png}{tennis.cpp 中新增 test-image 分支截图}
+
+\section{PC 端交叉编译尝试}
+
+最初尝试在 PC 上交叉编译 \texttt{aka-rk3588}。构建脚本会根据主机架构自动选择交叉编译模式：
+
+\begin{lstlisting}
+cd ~/contest/aka-rk3588
+./build_rk3588.sh
+\end{lstlisting}
+
+该流程先后遇到三个问题。第一，PC 缺少 AArch64 交叉编译器：
+
+\begin{lstlisting}
+ERROR: aarch64-linux-gnu-g++ not found.
+\end{lstlisting}
+
+解决方式是在 PC 上安装交叉工具链：
+
+\begin{lstlisting}
+sudo apt install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+\end{lstlisting}
+
+第二，工程依赖的 \texttt{../yolov8} 目录不存在。根据 \texttt{CMakeLists.txt}，\texttt{aka-rk3588} 需要从该目录读取 RKNN YOLOv8 示例代码、后处理代码、3rdparty 依赖和工具库：
+
+\begin{lstlisting}
+~/contest/yolov8/3rdparty
+~/contest/yolov8/utils
+~/contest/yolov8/examples/yolov8/cpp/rknpu2/yolov8.cc
+~/contest/yolov8/examples/yolov8/cpp/postprocess.cc
+\end{lstlisting}
+
+解决方式是将 RKNN model zoo 按工程要求放置为 \texttt{~/contest/yolov8}：
+
+\begin{lstlisting}
+cd ~/contest
+git clone https://github.com/airockchip/rknn_model_zoo.git yolov8
+\end{lstlisting}
+
+第三，编译时缺少 libuvc 头文件。虽然 \texttt{test-image} 本身不需要摄像头，但主程序和 UVC capture 模块仍然包含该头文件，因此完整编译仍需要安装对应开发包。报错中缺少的头文件路径为：
+
+\begin{lstlisting}
+libuvc/libuvc.h
+\end{lstlisting}
+
+安装命令如下：
+
+\begin{lstlisting}
+sudo apt install -y libuvc-dev libusb-1.0-0-dev
+\end{lstlisting}
+
+上述问题解决后，PC 端能够生成 AArch64 可执行文件。但该产物在板端运行时出现 GLIBC 版本不匹配，因此最终没有继续采用 Ubuntu 24.04 PC 交叉编译产物作为板端运行文件。
+
+\screenshot{figures/pc-cross-build.png}{PC 端交叉编译过程截图}
+
+\section{切换为板端本地编译}
+
+由于板端 Linux 的 GLIBC 版本为 2.35，而 Ubuntu 24.04 PC 交叉编译产物依赖 \texttt{GLIBC\_2.38}，因此切换为 RK3588 板端本地编译。板端本地编译的优势是编译产物直接链接板端系统库，与当前 rootfs ABI 保持一致。
+
+首先在 PC 端打包源码和依赖：
+
+\begin{lstlisting}
+cd ~/contest
+tar --exclude='aka-rk3588/build' \
+  -czf /tmp/aka_src.tar.gz aka-rk3588 yolov8
+scp /tmp/aka_src.tar.gz orangepi@192.168.1.101:/home/orangepi/
+\end{lstlisting}
+
+板端解压源码：
+
+\begin{lstlisting}
+mkdir -p /home/orangepi/contest
+tar -xzf /home/orangepi/aka_src.tar.gz -C /home/orangepi/contest
+\end{lstlisting}
+
+安装板端编译依赖：
+
+\begin{lstlisting}
+sudo apt update
+sudo apt install -y build-essential cmake pkg-config \
+  libusb-1.0-0-dev libuvc-dev libturbojpeg0-dev libsndfile1-dev
+\end{lstlisting}
+
+在板端执行构建：
+
+\begin{lstlisting}
+cd /home/orangepi/contest/aka-rk3588
+rm -rf build
+./build_rk3588.sh
+\end{lstlisting}
+
+当脚本检测到当前机器为 \texttt{aarch64} 时，会自动进入 native 模式，使用板端的 \texttt{gcc/g++} 编译：
+
+\begin{lstlisting}
+MODE       : native (running on board)
+CXX        : g++
+\end{lstlisting}
+
+\screenshot{figures/board-native-build.png}{RK3588 板端本地编译 tennis 程序截图}
+
+\section{板端 test-image 运行流程}
+
+编译完成后，在板端设置 RKNN Runtime 动态库路径，并执行单张图片推理：
+
+\begin{lstlisting}
+cd /home/orangepi/contest/aka-rk3588/build
+
+export LD_LIBRARY_PATH=/home/orangepi/contest/yolov8/3rdparty/rknpu2/Linux/aarch64:$LD_LIBRARY_PATH
+
+./tennis test-image \
+  /home/orangepi/tennis.rknn \
+  /home/orangepi/frames/000001.jpg
+\end{lstlisting}
+
+运行成功后，当前目录应生成：
+
+\begin{lstlisting}
+result.jpg
+\end{lstlisting}
+
+PC 端可通过 SCP 将结果图取回：
+
+\begin{lstlisting}
+scp orangepi@192.168.1.101:/home/orangepi/contest/aka-rk3588/build/result.jpg \
+  ~/contest/result.jpg
+\end{lstlisting}
+
+\screenshot{figures/result-scp-back.png}{将板端 result.jpg 拷回 PC 端截图}
+

@@ -1,1 +1,77 @@
-\chapter{阶段性测试与验证结果}
+\chapter{用户态程序 tennis}
+
+\section{程序功能}
+
+\texttt{tennis} 是本项目的机器人用户态程序，主要功能包括：
+
+\begin{itemize}
+  \item 通过 UVC 摄像头采集 MJPEG 图像。
+  \item 使用 libjpeg-turbo 将 MJPEG 解码为 RGB。
+  \item 对图像进行 letterbox 缩放，适配 YOLOv8/RKNN 模型输入。
+  \item 调用 RKNN Runtime 在 RK3588 NPU 上运行 \texttt{tennis.rknn}。
+  \item 对检测结果进行后处理，得到网球目标位置。
+  \item 根据目标位置输出追踪、转向、抓取等控制指令。
+\end{itemize}
+
+\section{测试命令}
+
+为便于分阶段验证，程序提供多个测试入口：
+
+\begin{longtable}{p{0.28\textwidth}p{0.62\textwidth}}
+\toprule
+命令 & 作用 \\
+\midrule
+\texttt{test-uvc} & 打开 UVC 摄像头，抓取一帧并保存为 \texttt{capture.jpg}。 \\
+\texttt{test-yolo} & 从 UVC 摄像头抓取一帧，运行 RKNN 推理并保存 \texttt{result.jpg}。 \\
+\texttt{test-image} & 从 JPEG 文件读取图片，运行 RKNN 推理并保存 \texttt{result.jpg}。 \\
+\texttt{test-motor} & 测试 UART 电机控制协议与左右轮转速指令。 \\
+\bottomrule
+\end{longtable}
+
+\section{test-image 的意义}
+
+由于初赛阶段真实摄像头等硬件不完整，我们新增 \texttt{test-image} 命令，用图片代替摄像头输入：
+
+\begin{lstlisting}
+./tennis test-image tennis.rknn /home/orangepi/frames/000001.jpg
+\end{lstlisting}
+
+该命令执行流程如下：
+
+\begin{lstlisting}
+JPEG 文件
+  -> libjpeg-turbo 解码
+  -> RGB letterbox
+  -> RKNN 推理
+  -> 检测结果后处理
+  -> 绘制检测框
+  -> 保存 result.jpg
+\end{lstlisting}
+
+\texttt{test-image} 的价值在于：即使没有真实 UVC 摄像头，也可以在 RK3588 板端验证 RKNN 模型、动态库、后处理和输出图片链路。
+
+\screenshot{figures/test-image-run.png}{板端运行 test-image 命令截图}
+\screenshot{figures/test-image-result.png}{test-image 输出 result.jpg 检测结果截图}
+
+\section{用户态程序迁移验证}
+
+在 StarryOS 成功挂载 rootfs 后，需要确认用户态程序已经被部署到正确位置。实验中曾出现 \texttt{/usr/bin/tennis} 不存在的情况，说明 StarryOS 已经进入 shell，但用户态程序尚未放入 rootfs 的目标路径：
+
+\screenshot{figures/usr-bin-tennis-missing.png}{StarryOS 中 /usr/bin/tennis 尚未部署的错误截图}
+
+随后将 \texttt{tennis}、\texttt{tennis.rknn} 以及运行库部署到 rootfs 后，StarryOS 中可以看到：
+
+\begin{lstlisting}
+/usr/bin/tennis
+/root/tennis.rknn
+/opt/starry/lib
+\end{lstlisting}
+
+\screenshot{figures/user-assets-deployed.png}{StarryOS 中 tennis、模型文件和运行库部署完成截图}
+
+该截图说明用户态主要资产已经迁移完成。后续运行程序时，需要确保动态库搜索路径指向项目库目录：
+
+\begin{lstlisting}
+LD_LIBRARY_PATH=/opt/starry/lib
+\end{lstlisting}
+

@@ -1,3 +1,68 @@
-\chapter{系统整体架构设计}
+\chapter{PC 开发环境准备}
 
-\section{整体架构}
+\section{基础工具}
+
+PC 端需要安装 C/C++ 构建工具、Rust 工具链、镜像制作工具以及必要的网络服务。基础工具用于构建 StarryOS、生成 U-Boot 可识别的镜像格式，并通过 TFTP 将镜像传输到板端。
+
+\begin{lstlisting}
+sudo apt update
+sudo apt install -y build-essential curl git cmake pkg-config
+\end{lstlisting}
+
+Rust 环境用于构建 tgoskits/StarryOS：
+
+\begin{lstlisting}
+curl --proto '=https' --tlsv1.2 https://sh.rustup.rs -sSf | sh
+source ~/.cargo/env
+\end{lstlisting}
+
+\screenshot{figures/pc-env-rust.png}{PC 端 Rust 与基础构建工具安装截图}
+
+\section{rkdeveloptool 与烧录准备}
+
+在 RK3588 开发板处于 MASKROM 模式时，可以通过 rkdeveloptool 与板子通信。该工具主要用于底层烧录、加载 MiniLoader 以及检查设备是否被主机识别。
+
+\begin{lstlisting}
+sudo apt install -y rkdeveloptool
+sudo rkdeveloptool ld
+\end{lstlisting}
+
+若系统源中缺少 rkdeveloptool，也可以从 Rockchip 官方仓库编译安装。
+
+\screenshot{figures/rkdeveloptool-device.png}{rkdeveloptool 识别 RK3588 设备截图}
+
+\section{TFTP 服务}
+
+TFTP 用于在 U-Boot 阶段从 PC 向板端传输 \texttt{uImage} 和 \texttt{orangepi-5-plus.dtb}。在 Linux 环境下可使用 Docker 启动轻量 TFTP 服务：
+
+\begin{lstlisting}
+mkdir -p ~/tftpboot
+chmod -R 777 ~/tftpboot
+
+sudo docker rm -f tftp-server 2>/dev/null || true
+sudo docker run -d --name tftp-server --restart unless-stopped \
+  -p 69:69/udp \
+  -v ~/tftpboot:/tftpboot \
+  3x3cut0r/tftpd-hpa:latest
+\end{lstlisting}
+
+\screenshot{figures/tftp-server.png}{PC 端 TFTP 服务运行截图}
+
+\section{TFTP 启动方式说明}
+
+本项目开发阶段并不是将 StarryOS 直接安装到板子的 eMMC 或 SD 卡中，而是采用 TFTP 方式让开发板在每次启动时从 PC 下载 StarryOS 内核镜像。该方式适合频繁修改内核或系统代码的实验场景，因为每次重新构建后只需要替换 PC 端 TFTP 目录中的 \texttt{uImage} 和 \texttt{dtb}，无需反复烧录 SD 卡或 eMMC。
+
+在该流程中，网线负责传输启动文件，串口负责观察启动日志和输入 U-Boot 命令。PC 扮演 TFTP 文件服务器，开发板在 U-Boot 阶段扮演 TFTP 客户端。整体启动关系如下：
+
+\begin{lstlisting}
+板子上电
+  -> U-Boot 启动
+  -> 通过网线从 PC TFTP 下载 uImage
+  -> 通过网线从 PC TFTP 下载 orangepi-5-plus.dtb
+  -> bootm 启动 StarryOS 内核
+  -> StarryOS 挂载 SD/eMMC 上的 rootfs
+  -> 运行用户态程序 tennis / uvc-fps
+\end{lstlisting}
+
+与 SD 卡烧录方式相比，TFTP 启动不会把 StarryOS 内核写入硬盘或 SD 卡，而是下载到内存后直接运行。这样可以显著降低内核调试迭代成本。
+

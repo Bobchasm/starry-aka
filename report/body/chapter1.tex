@@ -1,10 +1,34 @@
 \chapter{项目概述}
 
-\section{赛题背景}
+\section{项目背景}
 
-\section{原始任务目标}
+本项目面向 RK3588 嵌入式平台，目标是在 Orange Pi 5 Plus 开发板上完成 StarryOS 的构建、启动与用户态程序验证。项目以 tgoskits/StarryOS 为系统基线，以 aka-rk3588 机器人程序为用户态应用目标，围绕系统启动、rootfs 准备、动态库适配、UVC 摄像头输入、RKNN 模型推理和机器人控制逻辑展开。
 
-\section{当前基线与阶段性目标}
+RK3588 是一款面向高性能边缘计算的 ARM64 SoC，具备多核 CPU、丰富外设接口以及 NPU 推理能力。对本项目而言，RK3588 平台的意义不只是“能启动操作系统”，还包括能否承载真实用户态程序、能否运行动态链接库、能否接入图像输入，以及能否在板端完成 AI 推理。
 
-\section{本阶段完成情况概览}
+\section{项目目标}
 
+初赛阶段的主要目标如下：
+
+\begin{enumerate}
+  \item 搭建 PC 端开发环境，支持 StarryOS 构建、uImage 生成和板端启动调试。
+  \item 配置 Orange Pi 5 Plus 板端 Linux 环境，用于烧录、网络、TFTP、串口和 rootfs 调试。
+  \item 使用 U-Boot 和 TFTP 将 StarryOS 内核镜像与设备树加载到 RK3588 开发板。
+  \item 准备 StarryOS 运行所需 rootfs，放置用户态程序、模型文件和动态库。
+  \item 验证用户态程序 tennis 在 RK3588 平台上的可运行性，包括图片输入、RKNN 推理和结果图输出。
+  \item 建立板端图片输入测试流程，在无真实摄像头条件下验证 RKNN 推理链路。
+\end{enumerate}
+
+\section{阶段性成果}
+
+截至初赛文档整理阶段，已经完成或推进的内容包括：
+
+\begin{itemize}
+  \item PC 端构建工具链准备，包括 Rust、C/C++ 编译环境、rkdeveloptool、TFTP 服务等。
+  \item Orange Pi 5 Plus 板端 Linux 调试环境搭建，包括静态 IP、SSH、文件传输和网络共享排查。
+  \item 准备 JPEG 测试图片，并传输到 RK3588 板端用于无摄像头推理验证。
+  \item 为 tennis 程序新增 \texttt{test-image} 命令，用于无真实摄像头条件下进行板端图片推理。
+  \item 发现并定位 Ubuntu 24.04 交叉编译产物与板端 GLIBC 2.35 不兼容的问题，调整为板端本地编译或低版本 sysroot 编译方案。
+\end{itemize}
+
+\screenshot{figures/project-overview.png}{项目整体流程与模块关系截图}

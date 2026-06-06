@@ -1,1 +1,28 @@
-\chapter{附录}
+\chapter{测试计划}
+
+\section{当前阶段}
+
+当前阶段优先验证无摄像头条件下的 RK3588 板端图片推理：
+
+\begin{enumerate}
+  \item 准备 JPEG 测试图片或从视频中抽帧。
+  \item 将图片传输到 RK3588 板端。
+  \item 在板端编译或部署 \texttt{tennis}。
+  \item 执行 \texttt{test-image}。
+  \item 查看 \texttt{result.jpg} 是否正确绘制检测框。
+\end{enumerate}
+
+\section{后续阶段}
+
+后续接入真实摄像头和电机后，测试流程扩展为：
+
+\begin{enumerate}
+  \item \texttt{test-uvc} 验证摄像头抓图。
+  \item \texttt{test-yolo} 验证摄像头单帧推理。
+  \item 连续运行主程序，统计 FPS 和帧延迟。
+  \item 使用 \texttt{test-motor} 验证 UART/PWM 电机控制。
+  \item 将摄像头、检测、控制逻辑串联，完成追球流程验证。
+\end{enumerate}
+
+\screenshot{figures/final-test-flow.png}{后续完整测试流程截图}
+

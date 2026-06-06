@@ -1,13 +1,100 @@
-\chapter{StarryOS 在 RK3588 上的启动实现}
+\chapter{StarryOS 构建与启动}
 
-\section{StarryOS 编译与 uImage 生成}
+\section{构建 StarryOS}
 
-\section{dtb 准备与内存布局适配}
+在 tgoskits 仓库中，使用 xtask 构建 Orange Pi 5 Plus 目标：
 
-\section{U-Boot 启动参数配置}
+\begin{lstlisting}
+cd ~/contest/tgoskits
+cargo xtask starry quick-start orangepi-5-plus build
+\end{lstlisting}
 
-\section{TFTP 加载 uImage 与 dtb}
+构建产物通常位于：
 
-\section{bootargs 与 rootfs 挂载参数}
+\begin{lstlisting}
+target/aarch64-unknown-none-softfloat/release/starryos.bin
+\end{lstlisting}
 
-\section{StarryOS 启动结果}
+\screenshot{figures/starry-build.png}{StarryOS 构建成功截图}
+
+\section{生成 uImage}
+
+U-Boot 不能直接加载普通裸二进制文件，需要使用 \texttt{mkimage} 生成带有 U-Boot 头部的 \texttt{uImage}：
+
+\begin{lstlisting}
+mkimage -A arm64 -O linux -T kernel -C none \
+  -a 0x40000000 -e 0x40000000 \
+  -n "StarryOS" \
+  -d target/aarch64-unknown-none-softfloat/release/starryos.bin \
+  ~/tftpboot/uImage
+\end{lstlisting}
+
+同时需要复制 Orange Pi 5 Plus 的设备树：
+
+\begin{lstlisting}
+cp os/StarryOS/configs/board/orangepi-5-plus.dtb ~/tftpboot/
+\end{lstlisting}
+
+\screenshot{figures/uimage-dtb.png}{uImage 与 dtb 生成并放入 TFTP 目录截图}
+
+\section{U-Boot TFTP 加载}
+
+板子上电后，在 U-Boot 提示 \texttt{Hit any key to stop autoboot} 时中断自动启动，配置网络参数：
+
+\begin{lstlisting}
+setenv ethact eth1
+setenv ipaddr 192.168.137.2
+setenv serverip 192.168.137.1
+setenv netmask 255.255.255.0
+\end{lstlisting}
+
+通过 TFTP 加载内核和设备树：
+
+\begin{lstlisting}
+tftp 0x40000000 uImage
+tftp 0x48000000 orangepi-5-plus.dtb
+bootm 0x40000000 - 0x48000000
+\end{lstlisting}
+
+\screenshot{figures/uboot-tftp.png}{U-Boot 通过 TFTP 加载 uImage 与 dtb 截图}
+
+\section{bootargs 与 rootfs}
+
+StarryOS 启动时需要通过 bootargs 指定 rootfs 位置、串口、文件系统类型等参数。典型配置如下：
+
+\begin{lstlisting}
+setenv bootargs root=/dev/mmcblk1p2 rootwait rootfstype=ext4 \
+  earlycon=uart8250,mmio32,0xfeb50000 console=ttyS2,1500000
+\end{lstlisting}
+
+如果 rootfs 位于 SD 卡或 eMMC 的不同分区，需要根据实际设备名调整：
+
+\begin{itemize}
+  \item \texttt{/dev/mmcblk0p2}：常见于 SD 卡第二分区。
+  \item \texttt{/dev/mmcblk1p2}：常见于 eMMC 或另一块 MMC 设备。
+  \item \texttt{PARTUUID=}：更稳定，适合设备名不固定时使用。
+\end{itemize}
+
+\screenshot{figures/starry-bootargs.png}{StarryOS bootargs 配置截图}
+
+\section{StarryOS 启动现象}
+
+当 \texttt{uImage} 和 \texttt{dtb} 均通过 TFTP 加载成功后，串口会进入 StarryOS 启动日志。启动成功时可以看到系统识别为 AArch64 架构，并进入 StarryOS 运行环境。
+
+\screenshot{figures/starry-arch-aarch64.png}{串口显示 StarryOS 在 AArch64 平台启动截图}
+\screenshot{figures/starry-shell-welcome.png}{StarryOS shell 启动成功截图}
+
+实际调试中也遇到过存储设备初始化失败的情况，例如 eMMC 或 SD 控制器超时、命令响应失败等。这类问题会导致 rootfs 无法按预期挂载：
+
+\screenshot{figures/mmc-sd-init-failed.png}{StarryOS 启动时 eMMC/SD 初始化失败截图}
+
+最初使用 \texttt{root=/dev/mmcblk0p2} 或 \texttt{root=/dev/mmcblk1p2} 时，设备名会受到启动顺序和驱动识别顺序影响。为提高稳定性，后续改用 \texttt{PARTUUID} 指定 rootfs：
+
+\begin{lstlisting}
+setenv bootargs root=PARTUUID=b85ecc15-abaf-1a40-947a-9f19432a6f21 \
+  rootwait rootfstype=ext4 \
+  earlycon=uart8250,mmio32,0xfeb50000 console=ttyS2,1500000
+\end{lstlisting}
+
+使用 \texttt{PARTUUID} 的好处是分区标识不依赖 Linux 设备枚举顺序，适合 SD/eMMC 设备名不稳定的场景。
+

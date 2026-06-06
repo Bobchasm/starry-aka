@@ -1,13 +1,85 @@
-\chapter{rootfs 挂载与用户态程序部署}
+\chapter{rootfs 准备}
 
-\section{内核与 rootfs 的关系}
+\section{rootfs 的内容}
 
-\section{复用 SD 卡 Linux rootfs 的原因}
+rootfs 是用户态程序运行的基础，需要包含 shell、基础命令、动态库、模型文件和项目程序。对于本项目，rootfs 重点关注以下内容：
 
-\section{tennis 与 uvc-fps 程序迁移}
+\begin{itemize}
+  \item \texttt{/usr/bin/uvc-fps}：UVC 摄像头帧率测试程序。
+  \item \texttt{/usr/bin/tennis} 或 \texttt{/root/tennis}：机器人用户态程序。
+  \item \texttt{tennis.rknn}：RKNN 模型文件。
+  \item \texttt{/opt/starry/lib}：项目所需动态库目录。
+  \item \texttt{LD\_LIBRARY\_PATH}：运行时动态库搜索路径。
+\end{itemize}
 
-\section{tennis.rknn 模型文件部署}
+\screenshot{figures/rootfs-tree.png}{rootfs 目录结构截图}
 
-\section{/opt/starry/lib 路径设计}
+\section{kernel 与 rootfs 的关系}
 
-\section[\texorpdfstring{LD\_LIBRARY\_PATH 运行策略}{LD_LIBRARY_PATH 运行策略}]{\texttt{LD\_LIBRARY\_PATH} 运行策略}
+StarryOS 内核通过 TFTP 下载后只能提供 CPU、内存、进程、驱动、文件系统挂载和设备管理等核心能力。用户态程序、动态库、模型文件、配置文件和 shell 命令仍然需要存放在 rootfs 中。
+
+可以将系统拆成两部分理解：
+
+\begin{longtable}{p{0.25\textwidth}p{0.65\textwidth}}
+\toprule
+部分 & 作用 \\
+\midrule
+kernel & 管理 CPU、内存、进程、驱动、设备和文件系统挂载。 \\
+rootfs & 提供 \texttt{/bin}、\texttt{/usr/bin}、\texttt{/usr/lib}、\texttt{/etc}、\texttt{/root}、\texttt{/dev} 等用户态文件环境。 \\
+\bottomrule
+\end{longtable}
+
+因此，即使 StarryOS 内核已经通过 TFTP 启动，仍然必须挂载 SD 卡或 eMMC 中的 rootfs。我们先在 Orange Pi Linux 中验证用户态程序、模型和动态库，再把这些内容部署到 StarryOS 将要挂载的同一份 rootfs 中。StarryOS 启动后挂载该 rootfs，即可看到同样的 \texttt{/usr/bin}、\texttt{/root} 和 \texttt{/opt/starry/lib}。
+
+\section{动态库准备}
+
+用户态程序依赖多种动态库，包括 glibc、libusb、libuvc、libturbojpeg、librknnrt 等。为避免系统库路径混乱，建议将项目相关库集中放入：
+
+\begin{lstlisting}
+/opt/starry/lib
+\end{lstlisting}
+
+运行前设置：
+
+\begin{lstlisting}
+export LD_LIBRARY_PATH=/opt/starry/lib:$LD_LIBRARY_PATH
+\end{lstlisting}
+
+实际调试中需要特别注意 GLIBC 版本。我们曾在 Ubuntu 24.04 PC 上交叉编译出依赖 \texttt{GLIBC\_2.38} 的程序，而板端 Linux 为 \texttt{GLIBC 2.35}，导致程序无法启动：
+
+\begin{lstlisting}
+./tennis: /lib/aarch64-linux-gnu/libc.so.6:
+version `GLIBC_2.38' not found
+\end{lstlisting}
+
+该问题说明交叉编译环境必须与板端 rootfs ABI 兼容。解决策略包括：
+
+\begin{itemize}
+  \item 在 RK3588 板子上本地编译。
+  \item 使用 Ubuntu 22.04 Docker 或匹配板端的 sysroot 交叉编译。
+  \item 避免直接使用 Ubuntu 24.04 交叉工具链生成面向旧 rootfs 的 glibc 程序。
+\end{itemize}
+
+\screenshot{figures/glibc-mismatch.png}{GLIBC 版本不匹配问题截图}
+
+\section{用户态程序与动态库部署}
+
+用户态迁移时，主要部署内容包括：
+
+\begin{itemize}
+  \item \texttt{tennis} 主程序部署到 \texttt{/usr/bin/tennis}。
+  \item \texttt{uvc-fps} 部署到 \texttt{/usr/bin/uvc-fps}。
+  \item \texttt{tennis.rknn} 模型部署到 \texttt{/root/tennis.rknn}。
+  \item RKNN、UVC、USB、JPEG 等运行库部署到 \texttt{/opt/starry/lib}。
+\end{itemize}
+
+选择 \texttt{/opt/starry/lib} 的原因是避免覆盖 Linux rootfs 中原有的 \texttt{/usr/lib}。如果直接覆盖系统库，可能破坏板端 Linux 原有运行环境，严重时会导致系统启动失败或用户态程序异常。因此本项目采用更安全的隔离路径，并在运行程序前显式设置：
+
+\begin{lstlisting}
+export LD_LIBRARY_PATH=/opt/starry/lib:$LD_LIBRARY_PATH
+\end{lstlisting}
+
+实验中已经确认 \texttt{/opt/starry/lib} 中包含主要第三方库：
+
+\screenshot{figures/opt-starry-lib-list.png}{/opt/starry/lib 中部署的 RKNN、UVC、USB、JPEG 动态库截图}
+

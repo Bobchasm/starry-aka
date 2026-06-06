@@ -1,15 +1,60 @@
-\chapter{实验平台与环境配置}
+\chapter{RK3588 板端 Linux 调试环境}
 
-\section{硬件平台}
+\section{板端 Linux 的作用}
 
-\section{PC 开发环境}
+板端 Linux 并不是最终目标系统，但在开发阶段非常重要。它用于：
 
+\begin{itemize}
+  \item 验证 RK3588 板子硬件工作状态。
+  \item 通过 SSH 传输文件和调试程序。
+  \item 准备 rootfs、用户态程序和动态库。
+  \item 在真实板端环境中验证 GLIBC、动态库和 NPU 运行时。
+  \item 作为 StarryOS 运行前后的对照环境。
+\end{itemize}
 
-\section{板端 Linux 环境}
+\section{网络配置}
 
+板端网络用于 SSH、SCP、APT 安装依赖以及文件同步。在实际调试中，板子通过网线与 PC 连接，PC 通过无线网络访问外网。板端可先配置临时静态 IP：
 
-\section{串口连接配置}
+\begin{lstlisting}
+sudo ip addr flush dev enP3p49s0
+sudo ip link set enP3p49s0 up
+sudo ip addr add 192.168.1.101/24 dev enP3p49s0
+ip -br addr
+\end{lstlisting}
 
-\section{以太网与静态 IP 配置}
+PC 有线口配置为 \texttt{192.168.1.100} 后，可通过 SSH/SCP 与板子通信：
 
-\section{TFTP 服务配置}
+\begin{lstlisting}
+ping -c 3 192.168.1.101
+ssh orangepi@192.168.1.101
+scp file orangepi@192.168.1.101:/home/orangepi/
+\end{lstlisting}
+
+\screenshot{figures/board-network.png}{板端 IP 配置与 SSH 连通性截图}
+
+\section{网络共享问题}
+
+在板端安装编译依赖时，需要访问外网。若板子无法解析域名，例如：
+
+\begin{lstlisting}
+ping: repo.huaweicloud.com: Name or service not known
+\end{lstlisting}
+
+说明 DNS 或默认网关未配置。若板子通过 PC 间接联网，则 PC 需要开启 IP 转发与 NAT，板子默认网关应指向 PC 有线口地址：
+
+\begin{lstlisting}
+# PC 端
+sudo sysctl -w net.ipv4.ip_forward=1
+sudo iptables -t nat -A POSTROUTING -o wlp0s20f3 -j MASQUERADE
+sudo iptables -A FORWARD -i enp0s31f6 -o wlp0s20f3 -j ACCEPT
+sudo iptables -A FORWARD -i wlp0s20f3 -o enp0s31f6 \
+  -m state --state RELATED,ESTABLISHED -j ACCEPT
+
+# 板端
+sudo ip route replace default via 192.168.1.100 dev enP3p49s0
+echo "nameserver 223.5.5.5" | sudo tee /etc/resolv.conf
+\end{lstlisting}
+
+\screenshot{figures/board-internet.png}{板端通过 PC 网络共享访问外网截图}
+

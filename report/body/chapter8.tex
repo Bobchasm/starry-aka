@@ -1,1 +1,52 @@
-\chapter{遇到的问题与解决方法}
+\chapter{UVC 摄像头验证方案}
+
+\section{Linux 侧 UVC 测试}
+
+在接入真实摄像头后，首先在板端 Linux 中确认 USB 和视频设备：
+
+\begin{lstlisting}
+lsusb
+ls /dev/video*
+v4l2-ctl --list-devices
+v4l2-ctl -d /dev/video0 --list-formats-ext
+\end{lstlisting}
+
+随后运行程序自带的 UVC 测试：
+
+\begin{lstlisting}
+./tennis test-uvc 0
+\end{lstlisting}
+
+若成功，将得到：
+
+\begin{lstlisting}
+capture.jpg
+\end{lstlisting}
+
+\screenshot{figures/uvc-test.png}{UVC 摄像头抓图测试截图}
+
+\section{StarryOS 侧 uvc-fps}
+
+tgoskits 中提供了 Orange Pi 5 Plus UVC 示例，该示例运行 \texttt{uvc-fps} 程序，统计 UVC 摄像头帧率、吞吐量，并保存最后一帧 MJPEG 图片。预期输出形态如下：
+
+\begin{lstlisting}
+uvc-fps: frames=30 fps=30.00 bytes=1124960 saved=0 \
+throughput_mib_s=1.07 elapsed_sec=1.0
+uvc-fps: final frame saved id=1 \
+path=/root/uvc-frames/frame-000001.jpg
+\end{lstlisting}
+
+该测试用于验证 StarryOS 下 USB/UVC 设备访问能力。
+
+\screenshot{figures/uvc-fps-starry.png}{StarryOS 下 uvc-fps 运行截图}
+
+在当前无真实 UVC 摄像头接入的阶段，至少可以先验证 \texttt{uvc-fps} 程序本身已经部署成功，并能正常打印帮助信息：
+
+\begin{lstlisting}
+/usr/bin/uvc-fps --help
+\end{lstlisting}
+
+\screenshot{figures/uvc-fps-help.png}{StarryOS 中 uvc-fps --help 正常输出截图}
+
+当程序能够启动但显示未发现 UVC 设备时，说明用户态程序和基础库路径基本可用，剩余问题集中在真实摄像头硬件接入、USB 设备枚举或 StarryOS UVC 驱动能力上。
+
