@@ -49,56 +49,52 @@ fopen/fread 读取 JPEG 文件
 
 \section{PC 端交叉编译尝试}
 
-最初尝试在 PC 上交叉编译 \texttt{aka-rk3588}。构建脚本会根据主机架构自动选择交叉编译模式：
+最初尝试在 PC 上交叉编译 \texttt{/aka-rk3588}。构建脚本会根据主机架构自动选择交叉编译模式：
 
 \begin{lstlisting}
-cd ~/contest/aka-rk3588
 ./build_rk3588.sh
 \end{lstlisting}
 
-该流程先后遇到三个问题。第一，PC 缺少 AArch64 交叉编译器：
+\noindent 该流程先后遇到三个问题:
+
+\noindent 1.PC 缺少 AArch64 交叉编译器：
 
 \begin{lstlisting}
 ERROR: aarch64-linux-gnu-g++ not found.
 \end{lstlisting}
 
-解决方式是在 PC 上安装交叉工具链：
+\noindent 解决方式：在 PC 上安装交叉工具链：
 
 \begin{lstlisting}
 sudo apt install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
 \end{lstlisting}
 
-第二，工程依赖的 \texttt{../yolov8} 目录不存在。根据 \texttt{CMakeLists.txt}，\texttt{aka-rk3588} 需要从该目录读取 RKNN YOLOv8 示例代码、后处理代码、3rdparty 依赖和工具库：
+\noindent 2.工程依赖的 \texttt{/yolov8} 目录不存在。根据 \texttt{CMakeLists.txt}，\texttt{aka-rk3588} 需要从该目录读取 RKNN YOLOv8 示例代码、后处理代码、3rdparty 依赖和工具库：
 
 \begin{lstlisting}
-~/contest/yolov8/3rdparty
-~/contest/yolov8/utils
-~/contest/yolov8/examples/yolov8/cpp/rknpu2/yolov8.cc
-~/contest/yolov8/examples/yolov8/cpp/postprocess.cc
+/yolov8/3rdparty
+/yolov8/utils
+/yolov8/examples/yolov8/cpp/rknpu2/yolov8.cc
+/yolov8/examples/yolov8/cpp/postprocess.cc
 \end{lstlisting}
 
-解决方式是将 RKNN model zoo 按工程要求放置为 \texttt{~/contest/yolov8}：
+\noindent 解决方式：拉取代码库到 \texttt{/yolov8} 目录
 
 \begin{lstlisting}
-cd ~/contest
 git clone https://github.com/airockchip/rknn_model_zoo.git yolov8
 \end{lstlisting}
 
-第三，编译时缺少 libuvc 头文件。虽然 \texttt{test-image} 本身不需要摄像头，但主程序和 UVC capture 模块仍然包含该头文件，因此完整编译仍需要安装对应开发包。报错中缺少的头文件路径为：
+\noindent 3.编译时缺少 libuvc 头文件
 
-\begin{lstlisting}
-libuvc/libuvc.h
-\end{lstlisting}
-
-安装命令如下：
+\noindent 虽然 \texttt{test-image} 本身不需要摄像头，但主程序和 UVC capture 模块仍然包含该头文件，因此完整编译仍需要安装对应开发包。报错中缺少的头文件路径为 libuvc/libuvc.h。安装命令如下：
 
 \begin{lstlisting}
 sudo apt install -y libuvc-dev libusb-1.0-0-dev
 \end{lstlisting}
 
-上述问题解决后，PC 端能够生成 AArch64 可执行文件。但该产物在板端运行时出现 GLIBC 版本不匹配，因此最终没有继续采用 Ubuntu 24.04 PC 交叉编译产物作为板端运行文件。
+\noindent 上述问题解决后，PC 端能够生成 AArch64 可执行文件。但该产物在板端运行时出现 GLIBC 版本不匹配，因此最终没有继续采用 Ubuntu 24.04 PC 交叉编译产物作为板端运行文件。
 
-\screenshot{figures/pc-cross-build.png}{PC 端交叉编译过程截图}
+\screenshot{figures/pc-cross-build.png}{PC 端交叉编译}
 
 \section{切换为板端本地编译}
 
@@ -113,14 +109,14 @@ tar --exclude='aka-rk3588/build' \
 scp /tmp/aka_src.tar.gz orangepi@192.168.1.101:/home/orangepi/
 \end{lstlisting}
 
-板端解压源码：
+\noindent 板端解压源码：
 
 \begin{lstlisting}
 mkdir -p /home/orangepi/contest
 tar -xzf /home/orangepi/aka_src.tar.gz -C /home/orangepi/contest
 \end{lstlisting}
 
-安装板端编译依赖：
+\noindent 安装板端编译依赖：
 
 \begin{lstlisting}
 sudo apt update
@@ -128,7 +124,7 @@ sudo apt install -y build-essential cmake pkg-config \
   libusb-1.0-0-dev libuvc-dev libturbojpeg0-dev libsndfile1-dev
 \end{lstlisting}
 
-在板端执行构建：
+\noindent 在板端执行构建：
 
 \begin{lstlisting}
 cd /home/orangepi/contest/aka-rk3588
@@ -136,14 +132,14 @@ rm -rf build
 ./build_rk3588.sh
 \end{lstlisting}
 
-当脚本检测到当前机器为 \texttt{aarch64} 时，会自动进入 native 模式，使用板端的 \texttt{gcc/g++} 编译：
+\noindent 当脚本检测到当前机器为 \texttt{aarch64} 时，会自动进入 native 模式，使用板端的 \texttt{gcc/g++} 编译：
 
 \begin{lstlisting}
 MODE       : native (running on board)
 CXX        : g++
 \end{lstlisting}
 
-\screenshot{figures/board-native-build.png}{RK3588 板端本地编译 tennis 程序截图}
+\screenshot{figures/board-native-build.png}{RK3588 板端本地编译 tennis 程序}
 
 \section{板端 test-image 运行流程}
 
@@ -159,13 +155,13 @@ export LD_LIBRARY_PATH=/home/orangepi/contest/yolov8/3rdparty/rknpu2/Linux/aarch
   /home/orangepi/frames/000001.jpg
 \end{lstlisting}
 
-运行成功后，当前目录应生成：
+\noindent 运行成功后，当前目录应生成：
 
 \begin{lstlisting}
 result.jpg
 \end{lstlisting}
 
-PC 端可通过 SCP 将结果图取回：
+\noindent PC 端可通过 SCP 将结果图取回：
 
 \begin{lstlisting}
 scp orangepi@192.168.1.101:/home/orangepi/contest/aka-rk3588/build/result.jpg \
