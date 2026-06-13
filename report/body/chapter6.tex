@@ -6,7 +6,7 @@ rootfs 是用户态程序运行的基础，需要包含 shell、基础命令、�
 
 \begin{itemize}
   \item \texttt{/usr/bin/uvc-fps}：UVC 摄像头帧率测试程序。
-  \item \texttt{/usr/bin/tennis} 或 \texttt{/root/tennis}：机器人用户态程序。
+  \item \texttt{/usr/bin/tennis}：机器人用户态程序。
   \item \texttt{tennis.rknn}：RKNN 模型文件。
   \item \texttt{/opt/starry/lib}：项目所需动态库目录。
   \item \texttt{LD\_LIBRARY\_PATH}：运行时动态库搜索路径。
@@ -29,7 +29,7 @@ rootfs & 提供 \texttt{/bin}、\texttt{/usr/bin}、\texttt{/usr/lib}、\texttt{
 \bottomrule
 \end{longtable}
 
-因此，即使 StarryOS 内核已经通过 TFTP 启动，仍然必须挂载 SD 卡或 eMMC 中的 rootfs。我们先在 Orange Pi Linux 中验证用户态程序、模型和动态库，再把这些内容部署到 StarryOS 将要挂载的同一份 rootfs 中。StarryOS 启动后挂载该 rootfs，即可看到同样的 \texttt{/usr/bin}、\texttt{/root} 和 \texttt{/opt/starry/lib}。
+因此，即使 StarryOS 内核已经通过 TFTP 启动，仍然必须挂载 SD 卡或 eMMC （我们在第一次调试的时候使用的是SD卡）中的 rootfs。我们先在 Orange Pi Linux 中验证用户态程序、模型和动态库，再把这些内容部署到 StarryOS 将要挂载的同一份 rootfs 中。StarryOS 启动后挂载该 rootfs，即可看到同样的 \texttt{/usr/bin}、\texttt{/root} 和 \texttt{/opt/starry/lib}。
 
 \section{动态库准备}
 

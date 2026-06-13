@@ -16,12 +16,12 @@ RK3588 是一款面向高性能边缘计算的 ARM64 SoC，具备多核 CPU、�
   \item 使用 U-Boot 和 TFTP 将 StarryOS 内核镜像与设备树加载到 RK3588 开发板。
   \item 准备 StarryOS 运行所需 rootfs，放置用户态程序、模型文件和动态库。
   \item 验证用户态程序 tennis 在 RK3588 平台上的可运行性，包括图片输入、RKNN 推理和结果图输出。
-  \item 建立板端图片输入测试流程，在无真实摄像头条件下验证 RKNN 推理链路。
+  \item 建立板端图片输入测试流程，在无真实摄像头条件下验证 RKNN 推理链路。(机械臂到达后可进行真实硬件测试)
 \end{enumerate}
 
 \section{阶段性成果}
 
-截至初赛文档整理阶段，已经完成或推进的内容包括：
+截至目前阶段，已经完成的内容包括：
 
 \begin{itemize}
   \item PC 端构建工具链准备，包括 Rust、C/C++ 编译环境、rkdeveloptool、TFTP 服务等。
