@@ -61,8 +61,6 @@ tftp 0x48000000 orangepi-5-plus.dtb
 bootm 0x40000000 - 0x48000000
 \end{lstlisting}
 
-\screenshot{figures/uboot-tftp.png}{U-Boot 加载阶段}
-
 \section{bootargs 与 rootfs}
 
 StarryOS 启动时需要通过 bootargs 指定 rootfs 位置、串口、文件系统类型等参数。典型配置如下：
@@ -79,8 +77,6 @@ setenv bootargs root=/dev/mmcblk1p2 rootwait rootfstype=ext4 \
   \item \texttt{/dev/mmcblk1p2}：常见于 eMMC 或另一块 MMC 设备。
   \item \texttt{PARTUUID=}：更稳定，适合设备名不固定时使用。
 \end{itemize}
-
-\screenshot{figures/starry-bootargs.png}{StarryOS bootargs 配置}
 
 \section{StarryOS 启动}
 
@@ -102,4 +98,3 @@ setenv bootargs root=PARTUUID=b85ecc15-abaf-1a40-947a-9f19432a6f21 \
 \end{lstlisting}
 
 \noindent 使用 \texttt{PARTUUID} 的好处是分区标识不依赖 Linux 设备枚举顺序，适合 SD/eMMC 设备名不稳定的场景。
-

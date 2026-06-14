@@ -97,10 +97,6 @@ sudo apt install -y rkdeveloptool
 sudo rkdeveloptool ld
 \end{lstlisting}
 
-若系统源中缺少 rkdeveloptool，也可以从 Rockchip 官方仓库编译安装。
-
-\screenshot{figures/rkdeveloptool-device.png}{rkdeveloptool 识别 RK3588 设备}
-
 \subsection{Windows 系统}
 
 下载烧录软件 balenaEtcher，下载地址 https://etcher.balena.io/。
@@ -166,4 +162,3 @@ cp ~/tftpboot/orangepi-5-plus.dtb /mnt/g/os/tftpboot/
 \end{lstlisting}
 
 与 SD 卡烧录方式相比，TFTP 启动不会把 StarryOS 内核写入硬盘或 SD 卡，而是下载到内存后直接运行。这样可以显著降低内核调试迭代成本。
-
