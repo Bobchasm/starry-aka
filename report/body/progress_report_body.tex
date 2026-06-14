@@ -1,0 +1,202 @@
+\chapter{阶段目标与总体进展}
+
+\section{阶段目标}
+
+本阶段围绕 Orange Pi 5 Plus / RK3588 平台推进 StarryOS 移植和机器人用户态程序验证。当前工作的重点是先把基础链路跑通：PC 端能够构建系统镜像，板端能够通过 U-Boot 加载 StarryOS，rootfs 中能够看到用户态程序、模型和动态库，\texttt{tennis} 程序能够先用图片输入完成 RKNN 推理。
+
+真实摄像头和电机还没有完全接入，因此没有把完整机器人闭环作为第一阶段目标。现阶段先用单帧图片替代摄像头输入，优先验证系统启动、运行库、模型推理和结果输出，等这些部分稳定后再继续补 UVC 摄像头和控制逻辑。
+
+\section{当前完成情况}
+
+目前已经完成 PC 开发环境搭建、板端 Linux 调试环境准备、StarryOS 构建、uImage 与设备树准备、TFTP 启动流程梳理、rootfs 用户态资产部署，以及 \texttt{tennis} 程序的图片输入推理验证。整体流程如下图所示：
+
+\screenshot{figures/project-overview.png}{项目整体流程与模块关系}
+
+进展按三条主线整理如下：
+
+\begin{longtable}{p{0.22\textwidth}p{0.35\textwidth}p{0.28\textwidth}}
+\toprule
+主线 & 已完成内容 & 当前状态 \\
+\midrule
+系统启动链路 & PC 构建 StarryOS，生成 \texttt{uImage} 和 dtb，通过 TFTP 在 RK3588 板端启动。 & 已打通基础启动流程，继续优化 rootfs 挂载稳定性。 \\
+用户态运行环境 & 准备 \texttt{/usr/bin/tennis}、\texttt{/usr/bin/uvc-fps}、\texttt{tennis.rknn} 和 \texttt{/opt/starry/lib} 动态库目录。 & 主要资产已部署，运行时库路径已明确。 \\
+模型推理验证 & 新增 \texttt{test-image} 入口，用 JPEG 图片替代摄像头输入，验证 RKNN 推理和结果图输出。 & 已完成单帧图片推理验证，后续接入 UVC。 \\
+\bottomrule
+\end{longtable}
+
+\chapter{环境搭建与启动链路进展}
+
+\section{PC 端开发环境}
+
+PC 端主要承担代码构建、镜像生成、TFTP 文件服务和文档整理。前期已经完成 Rust 工具链、基础编译工具、镜像制作工具和 TFTP 服务准备。Rust 环境用于构建 tgoskits/StarryOS，TFTP 服务用于在 U-Boot 阶段向开发板传输 \texttt{uImage} 和设备树文件。
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.88\textwidth,trim=380bp 0bp 250bp 675bp,clip]{figures/pc-env-rust.png}
+  \caption{PC 端 Rust 与基础构建工具安装结果}
+\end{figure}
+
+在启动方式上，项目没有选择反复烧录 SD 卡或 eMMC，而是采用 TFTP 下载内核镜像的方式。这样做的原因是 StarryOS 内核和配置仍处于调试期，TFTP 启动可以把“构建产物替换”和“板端启动验证”分开，减少重复烧录带来的时间成本和介质风险。
+
+\screenshot{figures/tftp-server.png}{PC 端 TFTP 服务运行状态}
+
+\section{RK3588 板端调试环境}
+
+板端 Linux 在本阶段承担过渡调试环境的作用。它不是最终目标系统，但用于确认硬件、网络、SSH/SCP、依赖安装、动态库版本和本地编译是否正常。通过给板端配置静态 IP，PC 与 RK3588 可以稳定互通，并完成测试图片、可执行文件和运行库传输。
+
+\screenshot{figures/board-network.png}{RK3588 板端网络配置与 SSH 连通性验证}
+
+在这个阶段，我把板端 Linux 作为“对照系统”使用：先在 Linux 中确认二进制程序、模型和库文件能否运行，再把同一批用户态资产部署到 StarryOS 将要挂载的 rootfs。这样可以避免把所有问题都混在 StarryOS 启动后排查，降低定位难度。
+
+\section{StarryOS 构建与镜像准备}
+
+StarryOS 构建已经能够在 tgoskits 仓库中完成，构建目标为 Orange Pi 5 Plus。构建完成后，再使用 \texttt{mkimage} 将裸二进制转换为 U-Boot 可识别的 \texttt{uImage}，并将 \texttt{uImage} 与 \texttt{orangepi-5-plus.dtb} 放入 TFTP 目录。
+
+\screenshot{figures/starry-build.png}{StarryOS 构建成功结果}
+
+\screenshot{figures/uimage-dtb.png}{uImage 与设备树文件准备完成}
+
+板端 U-Boot 通过网线从 PC 下载内核和设备树，然后执行启动。该流程已经证明 PC 构建、TFTP 文件服务、U-Boot 网络加载和 RK3588 启动入口可以串联起来。
+
+\section{启动结果与 rootfs 挂载判断}
+
+当前已经观察到 StarryOS 在 AArch64 平台启动，并进入 shell 环境，说明内核镜像、设备树和基本启动参数已经具备可用基础。
+
+\screenshot{figures/starry-arch-aarch64.png}{StarryOS 在 AArch64 平台启动}
+
+\screenshot{figures/starry-shell-welcome.png}{StarryOS shell 启动成功}
+
+调试过程中也遇到过 eMMC/SD 初始化失败和 rootfs 挂载不稳定的问题。这类现象说明启动成功不能只看是否进入内核日志，还要继续检查 rootfs 的设备识别、挂载参数和用户态文件是否真实可见。
+
+\screenshot{figures/mmc-sd-init-failed.png}{StarryOS 启动时出现 MMC/SD 初始化失败}
+
+针对设备名不稳定问题，后续将优先使用 \texttt{PARTUUID} 指定 rootfs，而不是固定写死 \texttt{/dev/mmcblk0p2} 或 \texttt{/dev/mmcblk1p2}。这个调整的依据是 MMC 设备名依赖驱动枚举顺序，而分区 UUID 更适合需要反复启动验证的场景。
+
+\chapter{用户态程序与推理验证进展}
+
+\section{rootfs 用户态资产准备}
+
+StarryOS 通过 TFTP 启动的只是内核，用户态程序、模型文件、动态库和 shell 环境仍然依赖 rootfs。因此本阶段重点整理了 rootfs 中必须具备的运行资产：
+
+\begin{itemize}
+  \item \texttt{/usr/bin/tennis}：机器人用户态主程序。
+  \item \texttt{/usr/bin/uvc-fps}：UVC 摄像头帧率与抓帧测试程序。
+  \item \texttt{/root/tennis.rknn}：RKNN 模型文件。
+  \item \texttt{/opt/starry/lib}：RKNN、UVC、USB、JPEG 等项目相关动态库。
+\end{itemize}
+
+最初进入 StarryOS shell 后曾发现 \texttt{/usr/bin/tennis} 不存在，这说明当时系统启动链路已经基本可用，但用户态资产尚未部署到正确 rootfs 路径。
+
+\screenshot{figures/usr-bin-tennis-missing.png}{StarryOS 中尚未找到 tennis 程序}
+
+后续完成部署后，StarryOS 中已经可以看到 \texttt{tennis}、模型文件和动态库目录。该结果说明用户态迁移已经从“能启动系统”推进到“能看到目标应用资产”的阶段。
+
+\screenshot{figures/user-assets-deployed.png}{StarryOS 中用户态程序、模型和动态库部署完成}
+
+\section{动态库路径与 ABI 兼容}
+
+用户态程序依赖 RKNN Runtime、libusb、libuvc、libturbojpeg 和 glibc 等库。为了避免覆盖系统原有库，本项目将项目相关库集中放在 \texttt{/opt/starry/lib}，运行前通过 \texttt{LD\_LIBRARY\_PATH} 指定搜索路径。
+
+\screenshot{figures/opt-starry-lib-list.png}{/opt/starry/lib 中的项目运行库}
+
+在编译策略上，前期尝试过 PC 端交叉编译，但生成的 AArch64 程序在板端运行时出现 \texttt{GLIBC\_2.38} 依赖，而板端 Linux 的 glibc 为 2.35。这个问题说明“架构正确”不等于“ABI 兼容”，如果编译环境比目标 rootfs 新，程序仍然可能无法启动。
+
+\screenshot{figures/glibc-mismatch.png}{PC 交叉编译产物与板端 GLIBC 版本不匹配}
+
+基于这个判断，当前采用 RK3588 板端本地编译作为初赛阶段的主要方案。板端 native build 能保证可执行文件链接到当前 rootfs 中实际存在的库版本，牺牲了一部分编译速度，但换来了更直接的运行兼容性。
+
+\screenshot{figures/board-native-build.png}{RK3588 板端本地编译 tennis 程序}
+
+\section{test-image 单帧推理验证}
+
+由于当前阶段真实 UVC 摄像头条件还不完整，我没有把摄像头接入作为唯一验证入口，而是新增 \texttt{test-image} 命令，用 JPEG 图片替代摄像头输入。这样可以先验证图像解码、letterbox 预处理、RKNN 模型加载、NPU 推理、后处理和结果图保存。
+
+关键运行流程如下：
+
+\begin{lstlisting}
+JPEG 测试图片
+  -> libjpeg-turbo 解码
+  -> letterbox 到模型输入尺寸
+  -> 加载 tennis.rknn
+  -> RKNN Runtime 执行推理
+  -> 后处理与画框
+  -> 保存 result.jpg
+\end{lstlisting}
+
+测试图片通过 SCP 传输到 RK3588 板端，为后续单帧推理提供稳定输入。
+
+\screenshot{figures/scp-frames.png}{PC 端向 RK3588 板端传输测试图片}
+
+\texttt{test-image} 的实现复用了原有 \texttt{test-yolo} 中的推理和画框逻辑，只把输入源从 UVC 摄像头改为本地 JPEG 文件。这样改动范围较小，也能更清楚地区分“摄像头采集问题”和“模型推理问题”。
+
+\screenshot{figures/test-image-code.png}{tennis.cpp 中新增 test-image 分支}
+
+板端运行 \texttt{test-image} 后，程序能够加载模型并输出推理结果，最终生成 \texttt{result.jpg}。
+
+\screenshot{figures/test-image-run.png}{RK3588 板端运行 test-image 命令}
+
+\screenshot{figures/test-image-result.png}{test-image 输出的检测结果图}
+
+\screenshot{figures/result-scp-back.png}{将板端结果图拷回 PC 端}
+
+\section{RKNN/NPU 验证状态}
+
+模型推理环节已经能够打印 RKNN 模型输入输出信息，说明模型文件、RKNN Runtime 和基础推理调用链路已经进入可验证状态。后续还需要补充连续运行的耗时统计，包括 JPEG 解码、预处理、RKNN 推理、后处理和总帧率。
+
+\screenshot{figures/rknn-output.png}{RKNN 模型加载与输出 tensor 信息}
+
+\chapter{问题定位与自主判断}
+
+\section{关键问题处理}
+
+本阶段遇到的问题并不是单一编译错误，而是涉及开发环境、板端 ABI、rootfs、启动参数和输入设备的组合问题。处理思路是先拆分链路，再逐段验证，避免在系统、库、模型和硬件之间来回猜测。
+
+\begin{longtable}{p{0.18\textwidth}p{0.25\textwidth}p{0.25\textwidth}p{0.17\textwidth}}
+\toprule
+问题 & 判断依据 & 采取方案 & 当前结果 \\
+\midrule
+反复烧录效率低 & StarryOS 镜像仍需频繁更新，直接写入介质成本较高。 & 使用 TFTP 从 U-Boot 加载 \texttt{uImage} 和 dtb。 & 启动链路已打通。 \\
+rootfs 设备名不稳定 & MMC/SD 设备枚举顺序可能变化，写死 \texttt{/dev/mmcblkXpY} 风险较高。 & 改用 \texttt{PARTUUID} 指定 rootfs。 & 后续作为优先启动参数方案。 \\
+PC 交叉编译产物无法运行 & 报错显示依赖 \texttt{GLIBC\_2.38}，板端只有 2.35。 & 切换为 RK3588 板端本地编译。 & 程序 ABI 与板端环境保持一致。 \\
+暂无完整摄像头条件 & 若直接测试 UVC，会把采集和推理问题混在一起。 & 新增 \texttt{test-image}，先验证单帧推理链路。 & 已得到结果图。 \\
+动态库可能污染系统环境 & 直接覆盖 \texttt{/usr/lib} 风险较高。 & 将项目库放入 \texttt{/opt/starry/lib}。 & 库文件集中管理，便于 StarryOS 使用。 \\
+\bottomrule
+\end{longtable}
+
+\section{方案取舍}
+
+本阶段最重要的判断是把项目拆成“系统能启动”“rootfs 能挂载”“程序能找到”“库能链接”“模型能推理”“摄像头能输入”六个层次。只要其中任一层没有单独验证，最终运行失败时就很难定位原因。因此，当前工作没有直接追求完整机器人闭环，而是先建立可重复的最小验证路径。
+
+例如，在没有真实摄像头的情况下，直接等待硬件会拖慢整体进度；而新增 \texttt{test-image} 后，可以提前验证 RKNN、图像处理和结果保存。再如，PC 交叉编译虽然理论上更快，但 GLIBC 报错说明目标 rootfs 兼容性更重要，因此先采用板端本地编译是更稳妥的阶段性选择。
+
+这些取舍的核心是先保证验证链路可重复、结果可解释、问题可拆分。等单帧推理和 rootfs 部署稳定后，再接入 UVC 摄像头、电机控制和连续运行性能统计，风险会更小。
+
+\chapter{后续计划}
+
+\section{近期工作}
+
+下一阶段将围绕 StarryOS 下真实用户态运行继续推进，优先级如下：
+
+\begin{enumerate}
+  \item 固化 \texttt{PARTUUID} 形式的 bootargs，提升 rootfs 挂载稳定性。
+  \item 在 StarryOS shell 中验证 \texttt{LD\_LIBRARY\_PATH=/opt/starry/lib} 后 \texttt{tennis} 程序的启动情况。
+  \item 接入真实 UVC 摄像头，先运行 \texttt{uvc-fps --help} 和基础枚举，再验证抓帧。
+  \item 将 \texttt{test-image} 扩展为多张图片批量测试，记录推理耗时和成功率。
+  \item 补充 RKNN 推理性能统计，包括单帧耗时、平均 FPS、CPU 占用和温度。
+\end{enumerate}
+
+\screenshot{figures/uvc-fps-help.png}{StarryOS 中 uvc-fps 帮助信息输出}
+
+\section{风险与应对}
+
+当前主要风险集中在三方面。第一，StarryOS 对 UVC 摄像头和 USB 设备访问能力仍需要真实硬件验证；第二，RKNN Runtime 在 StarryOS 用户态下的运行依赖库和设备节点可能还需要继续补齐；第三，rootfs 挂载和动态库路径需要形成固定脚本，避免每次手动配置造成遗漏。
+
+对应的处理方式是继续保持分阶段验证：先稳定启动和 rootfs，再验证用户态程序启动，再验证图片推理，最后接入摄像头和控制逻辑。
+
+\screenshot{figures/final-test-flow.png}{后续完整测试流程规划}
+
+\chapter{小结}
+
+本阶段项目已经从环境准备推进到板端实际验证：PC 端能够构建 StarryOS，U-Boot 能够通过 TFTP 加载镜像，StarryOS 能够进入 AArch64 shell，rootfs 中已部署 \texttt{tennis}、模型和运行库；同时，用户态程序新增 \texttt{test-image} 入口，在 RK3588 板端完成了无摄像头条件下的单帧图片推理验证。
+
+后续工作的重点将从“打通链路”转向“提高稳定性和完整性”：固定 rootfs 挂载参数，验证 StarryOS 下 \texttt{tennis} 的实际运行，补齐 UVC 摄像头输入，并对 RKNN 推理性能进行量化记录。目前项目已经具备继续进入摄像头、NPU 和机器人控制联调的基础。

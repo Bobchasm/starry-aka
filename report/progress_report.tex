@@ -1,0 +1,39 @@
+% !TeX root = progress_report.tex
+% !Mode:: "TeX:UTF-8"
+\def\usewhat{xelatex}
+\documentclass[12pt,openany,oneside,ctexartutf8]{book}
+\input{setup/package}
+\graphicspath{{figures/}}
+\begin{document}
+	\input{setup/format}
+
+	\cheading{StarryOS on RK3588 项目进度汇报}
+	\ccovertitle{基于 RK3588 平台的 StarryOS 移植与机器人用户态程序验证}
+	\ctitle{项目进度汇报}
+	\cdate{2026 年 6 月 8 日}
+
+	\frontmatter
+	\fancypagestyle{plain}{
+		\fancyhf{}
+		\renewcommand{\headrulewidth}{0 pt}
+		\fancyfoot[C]{\song\xiaowu~\thepage~}
+	}
+
+	\makecover
+	\input{setup/toc}
+
+	\mainmatter\defaultfont\sloppy\raggedbottom
+	\makeatletter
+	\fancypagestyle{plain}{
+		\fancyhf{}
+		\fancyhead[C]{\song\wuhao \@cheading}
+		\fancyfoot[C]{\song\xiaowu ~\thepage~}
+		\renewcommand{\headrulewidth}{0.5pt}
+		\renewcommand{\footrulewidth}{0pt}
+	}
+	\makeatother
+	\setcounter{page}{1}
+	\titleformat{\chapter}{\centering\xiaosan\hei}{\chaptername}{2em}{}
+
+	\input{body/progress_report_body}
+\end{document}
