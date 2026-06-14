@@ -30,7 +30,7 @@
 
 \section{test-image 的意义}
 
-由于初赛阶段真实摄像头等硬件不完整，我们新增 \texttt{test-image} 命令，用图片代替摄像头输入：
+由于目前阶段机械臂等未到达前硬件不完整，我们新增 \texttt{test-image} 命令，用图片代替摄像头输入：
 
 \begin{lstlisting}
 ./tennis test-image tennis.rknn /home/orangepi/frames/000001.jpg
@@ -57,7 +57,7 @@ JPEG 文件
 
 在 StarryOS 成功挂载 rootfs 后，需要确认用户态程序已经被部署到正确位置。实验中曾出现 \texttt{/usr/bin/tennis} 不存在的情况，说明 StarryOS 已经进入 shell，但用户态程序尚未放入 rootfs 的目标路径：
 
-\screenshot{figures/usr-bin-tennis-missing.png}{StarryOS 中 /usr/bin/tennis 尚未部署的错误截图}
+
 
 随后将 \texttt{tennis}、\texttt{tennis.rknn} 以及运行库部署到 rootfs 后，StarryOS 中可以看到：
 
