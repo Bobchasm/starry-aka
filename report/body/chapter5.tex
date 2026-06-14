@@ -98,3 +98,11 @@ setenv bootargs root=PARTUUID=b85ecc15-abaf-1a40-947a-9f19432a6f21 \
 \end{lstlisting}
 
 \noindent 使用 \texttt{PARTUUID} 的好处是分区标识不依赖 Linux 设备枚举顺序，适合 SD/eMMC 设备名不稳定的场景。
+
+\section{双线验证}
+
+为避免启动验证只依赖单一存储介质，本项目同时使用 eMMC 和 SD 卡两条路径进行了 StarryOS 启动验证。两种介质均可作为 rootfs 的承载位置，通过调整 bootargs 中的 root 参数或使用 \texttt{PARTUUID} 指定目标分区，可以分别完成 StarryOS 的挂载和进入 shell 验证。
+
+从实际串口交互体验看，eMMC 路径下 StarryOS 进入系统后的命令响应更快，目录查看、程序启动和基础文件访问的等待时间更短；SD 卡路径也能够完成启动验证，但在文件系统访问和命令回显上相对更慢。因此，后续调试中优先采用 eMMC 作为主要验证路径，SD 卡作为备用启动和对照验证方案。
+
+\screenshot{figures/emmc.png}{eMMc实物验证图}
