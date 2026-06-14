@@ -23,8 +23,6 @@ v4l2-ctl -d /dev/video0 --list-formats-ext
 capture.jpg
 \end{lstlisting}
 
-\screenshot{figures/uvc-test.png}{UVC 摄像头抓图测试截图}
-
 \section{StarryOS 侧 uvc-fps}
 
 tgoskits 中提供了 Orange Pi 5 Plus UVC 示例，该示例运行 \texttt{uvc-fps} 程序，统计 UVC 摄像头帧率、吞吐量，并保存最后一帧 MJPEG 图片。预期输出形态如下：
@@ -37,8 +35,6 @@ path=/root/uvc-frames/frame-000001.jpg
 \end{lstlisting}
 
 该测试用于验证 StarryOS 下 USB/UVC 设备访问能力。
-
-\screenshot{figures/uvc-fps-starry.png}{StarryOS 下 uvc-fps 运行截图}
 
 在当前无真实 UVC 摄像头接入的阶段，至少可以先验证 \texttt{uvc-fps} 程序本身已经部署成功，并能正常打印帮助信息：
 
