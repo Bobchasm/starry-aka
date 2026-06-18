@@ -8,15 +8,15 @@ RK3588 是一款面向高性能边缘计算的 ARM64 SoC，具备多核 CPU、�
 
 \section{项目目标}
 
-初赛阶段的主要目标如下：
+初赛主要目标如下： 
 
 \begin{enumerate}
-  \item 搭建 PC 端开发环境，支持 StarryOS 构建、uImage 生成和板端启动调试。
-  \item 配置 Orange Pi 5 Plus 板端 Linux 环境，用于烧录、网络、TFTP、串口和 rootfs 调试。
-  \item 使用 U-Boot 和 TFTP 将 StarryOS 内核镜像与设备树加载到 RK3588 开发板。
-  \item 准备 StarryOS 运行所需 rootfs，放置用户态程序、模型文件和动态库。
-  \item 验证用户态程序 tennis 在 RK3588 平台上的可运行性，包括图片输入、RKNN 推理和结果图输出。
-  \item 建立板端图片输入测试流程，在无真实摄像头条件下验证 RKNN 推理链路。(机械臂到达后可进行真实硬件测试)
+  \item 搭建 PC 端开发环境，支持 StarryOS 构建、uImage 生成和板端启动调试；
+  \item 配置 Orange Pi 5 Plus 板端 Linux 环境，用于烧录、网络、TFTP、串口和 rootfs 调试；
+  \item 使用 U-Boot 和 TFTP 将 StarryOS 内核镜像与设备树加载到 RK3588 开发板；
+  \item 准备 StarryOS 运行所需 rootfs，放置用户态程序、模型文件和动态库；
+  \item 验证用户态程序 tennis 在 RK3588 平台上的可运行性，包括图片输入、RKNN 推理和结果图输出；
+  \item 建立板端图片输入测试流程，在无真实摄像头条件下验证 RKNN 推理链路。(机械臂到达后可进行真实硬件测试)。
 \end{enumerate}
 
 \section{阶段性成果}
@@ -24,11 +24,11 @@ RK3588 是一款面向高性能边缘计算的 ARM64 SoC，具备多核 CPU、�
 截至目前阶段，已经完成的内容包括：
 
 \begin{itemize}
-  \item PC 端构建工具链准备，包括 Rust、C/C++ 编译环境、rkdeveloptool、TFTP 服务等。
-  \item Orange Pi 5 Plus 板端 Linux 调试环境搭建，包括静态 IP、SSH、文件传输和网络共享排查。
-  \item 准备 JPEG 测试图片，并传输到 RK3588 板端用于无摄像头推理验证。
-  \item 为 tennis 程序新增 \texttt{test-image} 命令，用于无真实摄像头条件下进行板端图片推理。
+  \item PC 端构建工具链准备，包括 Rust、C/C++ 编译环境、rkdeveloptool、TFTP 服务等；
+  \item Orange Pi 5 Plus 板端 Linux 调试环境搭建，包括静态 IP、SSH、文件传输和网络共享排查；
+  \item 准备 JPEG 测试图片，并传输到 RK3588 板端用于无摄像头推理验证；
+  \item 为 tennis 程序新增 test-image 命令，用于无真实摄像头条件下进行板端图片推理；
   \item 发现并定位 Ubuntu 24.04 交叉编译产物与板端 GLIBC 2.35 不兼容的问题，调整为板端本地编译或低版本 sysroot 编译方案。
 \end{itemize}
 
-\screenshot{figures/project-overview.png}{项目整体流程与模块关系截图}
+\screenshot{figures/project-overview.png}{项目整体流程与模块关系}

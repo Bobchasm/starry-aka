@@ -40,8 +40,24 @@
 \punctstyle{hangmobanjiao}             % 调整中文字符的表示，行内占一个字符宽度，行尾占半个字符宽度
 
 % 调整罗列环境的布局
-\setitemize{leftmargin=0.5em,itemsep=0em,partopsep=0em,parsep=0em,topsep=-0em}
-\setenumerate{leftmargin=1.3em,itemsep=10em,partopsep=0em,parsep=10em,topsep=0em}
+\setitemize{
+    leftmargin=1.6em,
+    itemsep=0.1em,
+    partopsep=0em,
+    parsep=0em,
+    topsep=0.35\baselineskip,
+    before=\vspace{0.2\baselineskip},
+    after=\vspace{0.45\baselineskip}
+}
+\setenumerate{
+    leftmargin=1.3em,
+    itemsep=0.1em,
+    partopsep=0em,
+    parsep=0em,
+    topsep=0.35\baselineskip,
+    before=\vspace{0.2\baselineskip},
+    after=\vspace{0.45\baselineskip}
+}
 
 
 % 避免宏包 hyperref 和 arydshln 不兼容带来的目录链接失效的问题。
@@ -103,7 +119,7 @@
 \titleformat{\chapter}
     {\raggedright\xiaosan\hei\fontseries{bx}\selectfont}  % bx = extra bold
     {\fontseries{bx}\selectfont\chaptername}
-    {0em}
+    {0.5em}
     {\fontseries{bx}\selectfont}
 \titlespacing{\chapter}
     {0pt}
@@ -156,9 +172,9 @@
 \makeatletter
 \long\def\@makecaption#1#2{
    \vskip\abovecaptionskip
-   \sbox\@tempboxa{\centering\wuhao\song{#1\qquad #2} }
+   \sbox\@tempboxa{\centering\wuhao\song{#1\hspace{0.5em}#2} }
    \ifdim \wd\@tempboxa >\hsize
-     \centering\wuhao\song{#1\qquad #2} \par
+     \centering\wuhao\song{#1\hspace{0.5em}#2} \par
    \else
      \global \@minipagefalse
      \hb@xt@\hsize{\hfil\box\@tempboxa\hfil}
@@ -251,58 +267,64 @@
 \long\def\eabstract#1{\long\def\@eabstract{#1}}\long\def\@eabstract{}
 \def\ckeywords#1{\def\@ckeywords{#1}}\def\@ckeywords{}
 \def\ekeywords#1{\def\@ekeywords{#1}}\def\@ekeywords{}
+\def\lheading#1{\def\@lheading{#1}}\def\@lheading{}
 \def\cheading#1{\def\@cheading{#1}}\def\@cheading{}
+\def\rheading#1{\def\@rheading{#1}}\def\@rheading{}
 \def\ccovertitle#1{\def\@ccovertitle{#1}}\def\@ccovertitle{}
 
 \pagestyle{fancy}
   \fancyhf{}
-  \fancyhead[C]{\song\wuhao \@cheading}  % 页眉显示天津大学 20XX 届本科生毕业论文
+  \fancyhead[L]{\song\wuhao \@lheading}
+  \fancyhead[C]{\song\wuhao \@cheading}
+  \fancyhead[R]{\song\wuhao \@rheading}
   \fancyfoot[C]{\song\xiaowu ~\thepage~}
 \newlength{\@title@width}
+\definecolor{tjuBlue}{RGB}{0,82,147}
 
 % 定义封面
 \def\makecover{
 %\cleardoublepage%
    \phantomsection
-    \pdfbookmark[-1]{\@ctitle}{ctitle}
+    \pdfbookmark[-1]{\@ccovertitle}{ctitle}
 
+    \newgeometry{top=18mm,bottom=28mm,left=26mm,right=26mm}
     \begin{titlepage}
-      \vspace*{-10pt}
-      \begin{center}
-
-      \vspace*{1pt}
-      \hei\erhao{\textbf{\@ccovertitle}} \\
-      \hei\erhao{\textbf{\@ctitle}}
-      \vspace*{1pt}
-
-      \begin{figure}[h]
+      \thispagestyle{empty}
       \centering
-      \includegraphics[width=0.3\textwidth]{figures/Tjulogo}
-      \end{figure}
 
-      \vspace*{20pt}
-      \renewcommand\arraystretch{1.5}
-      \setlength{\@title@width}{8cm}
-      \centering
+      \vspace*{2mm}
+      {\song\sanhao 全国大学生计算机系统能力大赛\par}
+      \vspace{7mm}
+      {\color{tjuBlue}\rule{0.68\textwidth}{1.2pt}\par}
+      \vspace{12mm}
+      {\hei\yihao\bfseries \@ccovertitle\par}
+      \vspace{6mm}
+      {\song\xiaosan\bfseries 初赛技术文档\par}
+      \vspace{13mm}
+
+      \includegraphics[width=0.24\paperwidth]{figures/Tjulogo}\par
+
+      \vspace{17mm}
+      \renewcommand\arraystretch{1.65}
+      \setlength{\@title@width}{8.8cm}
       {
-        \sanhao\song{
-          \begin{tabular}{r@{\quad}l}
-            \textbf{高\qquad 校}  &  \underline{\makebox[\@title@width][c]{\textbf{天津大学}}} \\
-            \textbf{赛题编号}  &  \underline{\makebox[\@title@width][c]{\textbf{proj4}}} \\
-            \textbf{赛题名称}  &  \underline{\makebox[\@title@width][c]{\textbf{RK3588 平台移植与验证}}}\\
-            \textbf{队\qquad 名}  &  \underline{\makebox[\@title@width][c]{\textbf{火锅宇泡面}}}\\
-            \textbf{成\qquad 员}  &  \underline{\makebox[\@title@width][c]{\textbf{范文丽\quad 戴茗静\quad 卢思宇}}}\\
-            \textbf{指导教师}  &  \underline{\makebox[\@title@width][c]{\textbf{赵来平}}}\\
-          \end{tabular}
-        }
-    }
+        \sanhao\song\bfseries
+        \begin{tabular}{r@{\hspace{0.9cm}}l}
+          院\qquad 校  &  \underline{\makebox[\@title@width][c]{天津大学}} \\
+          赛题编号     &  \underline{\makebox[\@title@width][c]{proj4}} \\
+          赛题名称     &  \underline{\makebox[\@title@width][c]{面向边缘智能的AIOS设计与优化}}\\
+          队\qquad 名  &  \underline{\makebox[\@title@width][c]{火锅宇泡面}}\\
+          成\qquad 员  &  \underline{\makebox[\@title@width][c]{范文丽\quad 戴茗静\quad 卢思宇}}\\
+          指导教师     &  \underline{\makebox[\@title@width][c]{赵来平}}\\
+        \end{tabular}
+      }
 
-
-    \vspace*{20pt}
-
-    \song\sanhao{\textbf{\@cdate}}
-    \end{center}
+      \vfill
+      {\color{tjuBlue}\rule{0.68\textwidth}{0.8pt}\par}
+      \vspace{6mm}
+      {\song\sanhao\bfseries \@cdate\par}
     \end{titlepage}
+    \restoregeometry
 }
 
 
@@ -311,14 +333,16 @@
 
 % 首先确保enumerate的基础设置
 \setenumerate{
-    leftmargin=1.3em,
-    itemsep=0em,
+    leftmargin=2.2em,
+    itemsep=0.1em,
     partopsep=0em,
     parsep=0em,
-    topsep=0em,
+    topsep=0.35\baselineskip,
     labelsep=0.5em,
     itemindent=0pt,
-    listparindent=0pt
+    listparindent=0pt,
+    before=\vspace{0.2\baselineskip},
+    after=\vspace{0.45\baselineskip}
 }
 
 % 然后创建四级样式，只修改标签和缩进，其他继承enumerate
@@ -336,6 +360,9 @@
 % 第4级：a. - 再加1.3em
 \setlist[levellist,4]{label=\alph*., leftmargin=1em, widest=z.}
 
-\setlength{\abovecaptionskip}{12pt}    % 标题上方间距（默认0pt）
-\setlength{\belowcaptionskip}{8pt}     % 标题下方间距（默认0pt）
-\renewcommand{\arraystretch}{1.3}
+\setlength{\abovecaptionskip}{0pt}     % 标题上方间距（默认0pt）
+\setlength{\belowcaptionskip}{3pt}     % 标题下方间距（默认0pt）
+\setlength{\intextsep}{6pt plus 1pt minus 1pt}
+\setlength{\textfloatsep}{8pt plus 1pt minus 2pt}
+\setlength{\floatsep}{6pt plus 1pt minus 1pt}
+\renewcommand{\arraystretch}{1.12}

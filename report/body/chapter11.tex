@@ -1,139 +1,164 @@
-\chapter{问题记录与解决方案}
+\chapter{实验过程记录}
 
-\section{rootfs 设备名不稳定}
+\section{板端图片输入准备}
 
-问题现象：使用 \texttt{root=/dev/mmcblk0p2} 或 \texttt{root=/dev/mmcblk1p2} 时，StarryOS 可能无法稳定挂载 rootfs。串口日志中可见 eMMC 或 SD 初始化超时、命令失败等信息。
+由于初赛阶段暂时没有完整真实摄像头硬件，用户态程序的第一阶段测试采用 JPEG 图片作为输入。图片可以来自已有样例、视频抽帧或其他测试素材。准备好图片后，通过 SCP 传输到 RK3588 板端。
 
-原因分析：MMC/SD 设备名依赖驱动识别顺序。在不同启动条件下，SD 卡和 eMMC 的设备编号可能变化，导致 bootargs 中写死的 \texttt{/dev/mmcblkXpY} 指向错误分区。
+PC 端创建板端目录并传输图片：
 
-解决方案：改用分区的 \texttt{PARTUUID} 指定 rootfs：
-
-\begin{lstlisting}
-setenv bootargs root=PARTUUID=b85ecc15-abaf-1a40-947a-9f19432a6f21 \
-  rootwait rootfstype=ext4 \
-  earlycon=uart8250,mmio32,0xfeb50000 console=ttyS2,1500000
+\begin{lstlisting}[language=Bash]
+ssh orangepi@192.168.1.101 "mkdir -p /home/orangepi/frames"
+scp ~/contest/sim_test/frames/*.jpg \
+  orangepi@192.168.1.101:/home/orangepi/frames/
 \end{lstlisting}
 
-使用 \texttt{PARTUUID} 后，rootfs 定位不再依赖设备枚举顺序，启动稳定性更好。
+\noindent 板端确认图片已经存在：
 
-\section{StarryOS 中缺少用户态程序}
-
-问题现象：StarryOS 已经进入 shell，但执行或查看 \texttt{/usr/bin/tennis} 时提示文件不存在：
-
-\begin{lstlisting}
-ls /usr/bin/tennis
-ls: cannot access '/usr/bin/tennis': No such file or directory
+\begin{lstlisting}[language=Bash]
+ls -lh /home/orangepi/frames
 \end{lstlisting}
 
-原因分析：StarryOS 启动成功只说明内核和 rootfs 挂载流程基本可用，不代表用户态程序已经被部署到 rootfs。需要在板端 Linux 中先把程序、模型和动态库复制到 StarryOS 会挂载的同一份 rootfs 中。
+该步骤的意义是先将摄像头输入问题拆开，在没有真实 UVC 摄像头的情况下，仍然能够验证后续的 JPEG 解码、图像预处理、RKNN 推理和结果图输出链路。
 
-解决方案：将用户态资产部署到 rootfs：
+\screenshot{figures/scp-frames.png}{PC 端传输到板端}
 
-\begin{lstlisting}
-sudo install -m 0755 tennis /usr/bin/tennis
-sudo install -m 0755 uvc-fps /usr/bin/uvc-fps
-sudo cp tennis.rknn /root/tennis.rknn
-sudo mkdir -p /opt/starry/lib
-sudo cp runtime_lib/*.so* /opt/starry/lib/
+\section{test-image 功能扩展}
+
+原始 \texttt{tennis} 程序主要面向 UVC 摄像头输入，已有 \texttt{test-uvc} 和 \texttt{test-yolo} 两类测试入口。其中 \texttt{test-yolo} 会直接打开摄像头抓取一帧图像，然后运行 RKNN 推理。由于当前没有摄像头，必须新增从文件读取图片的入口。
+新增命令形式如下：
+
+\begin{lstlisting}[language=Bash]
+./tennis test-image tennis.rknn /home/orangepi/frames/000001.jpg
 \end{lstlisting}
 
-部署后在 StarryOS 中重新检查以下路径：
+新增逻辑主要复用现有 \texttt{test-yolo} 中已经验证过的图像解码、letterbox、RKNN 推理和画框保存流程，只是将输入源从 UVC 摄像头替换为 JPEG 文件。实现后的处理流程为：
 
 \begin{lstlisting}
-/usr/bin/tennis
-/root/tennis.rknn
-/opt/starry/lib
+fopen/fread 读取 JPEG 文件
+  -> decode_mjpeg 解码并 letterbox 到模型输入尺寸
+  -> detect_init 加载 tennis.rknn
+  -> detect_run 执行 RKNN 推理
+  -> draw_box_rgb 绘制检测框
+  -> save_rgb_as_jpeg 保存 result.jpg
 \end{lstlisting}
 
-\section{PC 缺少 AArch64 交叉编译器}
+这样可以将板端测试拆解成更容易验证的单帧推理任务，先确认模型和动态库能工作，再逐步接入真实摄像头。
 
-问题现象：
+
+\section{PC 端交叉编译}
+
+最初尝试在 PC 上交叉编译 \texttt{/aka-rk3588}。构建脚本会根据主机架构自动选择交叉编译模式：
+
+\begin{lstlisting}
+./build_rk3588.sh
+\end{lstlisting}
+
+\noindent 该流程先后遇到三个问题:
+
+\noindent 1.PC 缺少 AArch64 交叉编译器：
 
 \begin{lstlisting}
 ERROR: aarch64-linux-gnu-g++ not found.
 \end{lstlisting}
 
-原因分析：\texttt{build\_rk3588.sh} 在 x86\_64 PC 上会自动进入交叉编译模式，需要调用 \texttt{aarch64-linux-gnu-gcc/g++}。若 PC 未安装交叉工具链，CMake 配置前即会失败。
+\noindent 解决方式：在 PC 上安装交叉工具链：
 
-解决方案：
-
-\begin{lstlisting}
-sudo apt update
+\begin{lstlisting}[language=Bash]
 sudo apt install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
 \end{lstlisting}
 
-\section{缺少 yolov8 依赖目录}
-
-问题现象：
+\noindent 2.工程依赖的 \texttt{/yolov8} 目录不存在。根据 \texttt{CMakeLists.txt}，\texttt{aka-rk3588} 需要从该目录读取 RKNN YOLOv8 示例代码、后处理代码、3rdparty 依赖和工具库：
 
 \begin{lstlisting}
-add_subdirectory given source
-"/home/hhhhh/contest/aka-rk3588/../yolov8/3rdparty"
-which is not an existing directory.
+/yolov8/3rdparty
+/yolov8/utils
+/yolov8/examples/yolov8/cpp/rknpu2/yolov8.cc
+/yolov8/examples/yolov8/cpp/postprocess.cc
 \end{lstlisting}
 
-原因分析：aka-rk3588 的 CMake 配置中将 YOLOv8/RKNN 依赖路径写为：
+\noindent 解决方式：拉取代码库到 \texttt{/yolov8} 目录
 
-\begin{lstlisting}
-../yolov8
-\end{lstlisting}
-
-但当前工作区中没有该目录。缺少该目录会导致 RKNN 示例源码、后处理源码、3rdparty 依赖和工具库全部无法被 CMake 找到。
-
-解决方案：将 RKNN model zoo 放置到工程期望路径：
-
-\begin{lstlisting}
-cd ~/contest
+\begin{lstlisting}[language=Bash]
 git clone https://github.com/airockchip/rknn_model_zoo.git yolov8
 \end{lstlisting}
 
-\section{GLIBC 版本不匹配}
+\noindent 3.编译时缺少 libuvc 头文件
 
-问题现象：
+\noindent 虽然 \texttt{test-image} 本身不需要摄像头，但主程序和 UVC capture 模块仍然包含该头文件，因此完整编译仍需要安装对应开发包。报错中缺少的头文件路径为 libuvc/libuvc.h。安装命令如下：
 
-\begin{lstlisting}
-./tennis: /lib/aarch64-linux-gnu/libc.so.6:
-version `GLIBC_2.38' not found
-\end{lstlisting}
-
-原因分析：PC Ubuntu 24.04 交叉编译器生成的程序依赖较新的 GLIBC，而板端 Linux 为 Ubuntu 22.04，GLIBC 版本为 2.35。虽然二者都是 AArch64 目标，但用户态 ABI 依赖不同，导致程序无法在板端启动。
-
-解决方案：改用板端本地编译，或使用 Ubuntu 22.04 Docker/sysroot 进行交叉编译。初赛阶段采用板端本地编译，以确保可执行文件与板端 GLIBC、libusb、libuvc、libturbojpeg 等库版本一致。
-
-\section{板端网络不可访问外网}
-
-问题现象：
-
-\begin{lstlisting}
-ping: repo.huaweicloud.com: Name or service not known
-ping: connect: Network is unreachable
-\end{lstlisting}
-
-原因分析：板子仅配置了静态 IP，能够与 PC 互通，但缺少默认网关和 DNS；若板子通过 PC 上网，还需要 PC 开启 NAT。实际调试中，板子可以通过 \texttt{192.168.1.101} 与 PC 互传文件，但无法直接访问软件源，因此 \texttt{apt update} 和依赖安装会失败。
-
-解决方案：将板子默认网关设置为 PC 有线口 IP，并在 PC 开启 IP 转发与 NAT。
-
-\section{缺少 libuvc 头文件}
-
-问题现象：
-
-\begin{lstlisting}
-fatal error: libuvc/libuvc.h: No such file or directory
-\end{lstlisting}
-
-解决方案：安装开发包：
-
-\begin{lstlisting}
+\begin{lstlisting}[language=Bash]
 sudo apt install -y libuvc-dev libusb-1.0-0-dev
 \end{lstlisting}
 
-\section{板端误装交叉编译器的澄清}
+\noindent 上述问题解决后，PC 端能够生成 AArch64 可执行文件。但该产物在板端运行时出现 GLIBC 版本不匹配，因此最终没有继续采用 Ubuntu 24.04 PC 交叉编译产物作为板端运行文件。
 
-实际操作中曾在板端执行：
+\screenshot{figures/pc-cross-build.png}{PC 端交叉编译}
 
-\begin{lstlisting}
-sudo apt install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+\section{切换为板端本地编译}
+
+由于板端 Linux 的 GLIBC 版本为 2.35，而 Ubuntu 24.04 PC 交叉编译产物依赖 \texttt{GLIBC\_2.38}，因此切换为 RK3588 板端本地编译。板端本地编译的优势是编译产物直接链接板端系统库，与当前 rootfs ABI 保持一致。
+
+首先在 PC 端打包源码和依赖：
+
+\begin{lstlisting}[language=Bash]
+cd ~/contest
+tar --exclude='aka-rk3588/build' \
+  -czf /tmp/aka_src.tar.gz aka-rk3588 yolov8
+scp /tmp/aka_src.tar.gz orangepi@192.168.1.101:/home/orangepi/
 \end{lstlisting}
 
-APT 输出提示选择了普通 \texttt{gcc/g++}，并未真正安装 PC 侧所需的交叉工具链。该现象不影响板端环境，因为 RK3588 板子本身就是 AArch64 架构，本地编译只需要普通 \texttt{gcc/g++}。因此无需回退该操作，后续直接采用板端 native build 即可。
+\noindent 板端解压源码：
+
+\begin{lstlisting}[language=Bash]
+mkdir -p /home/orangepi/contest
+tar -xzf /home/orangepi/aka_src.tar.gz -C /home/orangepi/contest
+\end{lstlisting}
+
+\noindent 安装板端编译依赖：
+
+\begin{lstlisting}[language=Bash]
+sudo apt update
+sudo apt install -y build-essential cmake pkg-config \
+  libusb-1.0-0-dev libuvc-dev libturbojpeg0-dev libsndfile1-dev
+\end{lstlisting}
+
+\noindent 在板端执行构建：
+
+\begin{lstlisting}[language=Bash]
+cd /home/orangepi/contest/aka-rk3588
+rm -rf build
+./build_rk3588.sh
+\end{lstlisting}
+
+\noindent 当脚本检测到当前机器为 \texttt{aarch64} 时，会自动进入 native 模式，使用板端的 \texttt{gcc/g++} 编译：
+
+\begin{lstlisting}
+MODE       : native (running on board)
+CXX        : g++
+\end{lstlisting}
+
+\screenshot{figures/board-native-build.png}{RK3588 板端本地编译 tennis 程序}
+
+\section{板端 test-image 运行流程}
+
+编译完成后，在板端设置 RKNN Runtime 动态库路径，并执行单张图片推理：
+
+\begin{lstlisting}[language=Bash]
+cd /home/orangepi/contest/aka-rk3588/build
+
+export LD_LIBRARY_PATH=/home/orangepi/contest/yolov8/3rdparty/rknpu2/Linux/aarch64:$LD_LIBRARY_PATH
+
+./tennis test-image \
+  /home/orangepi/tennis.rknn \
+  /home/orangepi/frames/000001.jpg
+\end{lstlisting}
+
+\noindent 运行成功后，当前目录应生成 result.jpg。
+
+\noindent PC 端可通过 SCP 将结果图取回：
+
+\begin{lstlisting}[language=Bash]
+scp orangepi@192.168.1.101:/home/orangepi/contest/aka-rk3588/build/result.jpg \
+  ~/contest/result.jpg
+\end{lstlisting}
 

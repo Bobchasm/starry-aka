@@ -1,6 +1,6 @@
-\chapter{RK3588 板端 Linux 调试环境}
+\chapter{板端 Linux 调试环境}
 
-\section{板端 Linux 的作用}
+\section{目标}
 
 板端 Linux 并不是最终目标系统，但在开发阶段非常重要。它用于：
 
@@ -16,16 +16,16 @@
 
 板端网络用于 SSH、SCP、APT 安装依赖以及文件同步。在实际调试中，板子通过网线与 PC 连接，PC 通过无线网络访问外网。板端可先配置临时静态 IP：
 
-\begin{lstlisting}
+\begin{lstlisting}[language=Bash]
 sudo ip addr flush dev enP3p49s0
 sudo ip link set enP3p49s0 up
 sudo ip addr add 192.168.1.101/24 dev enP3p49s0
 ip -br addr
 \end{lstlisting}
 
-PC 有线口配置为 \texttt{192.168.1.100} 后，可通过 SSH/SCP 与板子通信：
+\noindent PC 有线口配置为 \texttt{192.168.1.100} 后，可通过 SSH/SCP 与板子通信：
 
-\begin{lstlisting}
+\begin{lstlisting}[language=Bash]
 ping -c 3 192.168.1.101
 ssh orangepi@192.168.1.101
 scp file orangepi@192.168.1.101:/home/orangepi/
@@ -37,13 +37,13 @@ scp file orangepi@192.168.1.101:/home/orangepi/
 
 在板端安装编译依赖时，需要访问外网。若板子无法解析域名，例如：
 
-\begin{lstlisting}
+\begin{lstlisting}[language=Bash]
 ping: repo.huaweicloud.com: Name or service not known
 \end{lstlisting}
 
-说明 DNS 或默认网关未配置。若板子通过 PC 间接联网，则 PC 需要开启 IP 转发与 NAT，板子默认网关应指向 PC 有线口地址：
+\noindent 说明 DNS 或默认网关未配置。若板子通过 PC 间接联网，则 PC 需要开启 IP 转发与 NAT，板子默认网关应指向 PC 有线口地址：
 
-\begin{lstlisting}
+\begin{lstlisting}[language=Bash]
 # PC 端
 sudo sysctl -w net.ipv4.ip_forward=1
 sudo iptables -t nat -A POSTROUTING -o wlp0s20f3 -j MASQUERADE

@@ -29,7 +29,14 @@
 \usepackage[below]{placeins}    %允许上一个section的浮动图形出现在下一个section的开始部分,还提供\FloatBarrier命令,使所有未处理的浮动图形立即被处理
 \usepackage{multirow}                       % 使用Multirow宏包，使得表格可以合并多个row格
 \usepackage{booktabs}                       % 表格，横的粗线；\specialrule{1pt}{0pt}{0pt}
+\setlength{\heavyrulewidth}{1.1pt}
+\setlength{\lightrulewidth}{0.45pt}
+\setlength{\cmidrulewidth}{0.45pt}
 \usepackage{longtable}                      % 支持跨页的表格。
+\setlength{\LTleft}{\fill}
+\setlength{\LTright}{\fill}
+\setlength{\LTpre}{0.4\baselineskip}
+\setlength{\LTpost}{0.2\baselineskip}
 \usepackage{tabularx}                       % 自动设置表格的列宽
 \usepackage{subfigure}                      % 支持子图 %centerlast 设置最后一行是否居中
 \usepackage[subfigure]{ccaption}            % 支持子图的中文标题
@@ -56,33 +63,111 @@
 \usepackage{xcolor}
 %支持代码环境
 \usepackage{listings}
-\lstset{numbers=left,
-language=[ANSI]{C},
-numberstyle=\tiny,
-extendedchars=false,
-showstringspaces=false,
-breakatwhitespace=false,
-breaklines=true,
-captionpos=b,
-keywordstyle=\color{blue!70},
-commentstyle=\color{red!50!green!50!blue!50},
-frame=shadowbox,
-rulesepcolor=\color{red!20!green!20!blue!20}
-}
-
 \definecolor{codebg}{RGB}{248,248,248}
-\definecolor{codeframe}{RGB}{210,210,210}
-\lstdefinestyle{shell}{
+\definecolor{codeframe}{RGB}{207,216,226}
+\definecolor{codenumber}{RGB}{112,128,144}
+\definecolor{codekeyword}{RGB}{0,86,179}
+\definecolor{codestring}{RGB}{168,93,0}
+\definecolor{codecomment}{RGB}{85,130,88}
+\definecolor{codebuiltin}{RGB}{140,73,181}
+\definecolor{codeoption}{RGB}{192,76,34}
+\definecolor{codevariable}{RGB}{196,52,86}
+\definecolor{coderule}{RGB}{232,236,241}
+\lstdefinelanguage{Bash}{
+  sensitive=true,
+  morekeywords={
+    sudo,apt,apt-get,install,update,curl,git,cmake,pkg-config,source,
+    cargo,rustup,rustc,mkdir,chmod,cp,mv,rm,ls,cd,echo,cat,export,
+    docker,make,scp,ssh,tftp,bootm,setenv,saveenv,if,then,else,fi,
+    for,in,do,done,while,true,false
+  },
+  morekeywords=[2]{
+    --proto,--tlsv1.2,-sSf,-y,-p,-R,-Force,-Recurse,-ErrorAction,
+    --name,--restart,-d,-v,-Uri,-OutFile,-f
+  },
+  morekeywords=[3]{
+    env,USERPROFILE,RUSTUP_HOME,CARGO_HOME,TEMP,workspaceFolder,
+    workspaceFolderBasename,PATH,HOME
+  },
+  morecomment=[l]{\#},
+  morestring=[b]",
+  morestring=[b]',
+  alsoletter={-}
+}
+\lstdefinelanguage{json}{
+  basicstyle=\ttfamily\footnotesize,
+  showstringspaces=false,
+  breaklines=true,
+  moredelim=[s][\color{codestring}]{"}{"},
+  morecomment=[l]{//},
+  commentstyle=\itshape\color{codecomment},
+  literate=
+   *{0}{{{\color{codekeyword}0}}}{1}
+    {1}{{{\color{codekeyword}1}}}{1}
+    {2}{{{\color{codekeyword}2}}}{1}
+    {3}{{{\color{codekeyword}3}}}{1}
+    {4}{{{\color{codekeyword}4}}}{1}
+    {5}{{{\color{codekeyword}5}}}{1}
+    {6}{{{\color{codekeyword}6}}}{1}
+    {7}{{{\color{codekeyword}7}}}{1}
+    {8}{{{\color{codekeyword}8}}}{1}
+    {9}{{{\color{codekeyword}9}}}{1}
+    {:}{{{\color{codeframe}{:}}}}{1}
+    {,}{{{\color{codeframe}{,}}}}{1}
+    {\{}{{{\color{codekeyword}{\{}}}}{1}
+    {\}}{{{\color{codekeyword}{\}}}}}{1}
+    {[}{{{\color{codekeyword}{[}}}}{1}
+    {]}{{{\color{codekeyword}{]}}}}{1},
+}
+\lstdefinelanguage{Rust}{
+  sensitive=true,
+  morekeywords={
+    as,async,await,break,const,continue,crate,dyn,else,enum,extern,
+    false,fn,for,if,impl,in,let,loop,match,mod,move,mut,pub,ref,
+    return,self,Self,static,struct,super,trait,true,type,unsafe,use,
+    where,while
+  },
+  morekeywords=[2]{
+    u8,u16,u32,u64,u128,usize,i8,i16,i32,i64,i128,isize,f32,f64,bool,
+    str,char,Option,Result,Some,None,Ok,Err,Box,Vec,String
+  },
+  morecomment=[l]{//},
+  morecomment=[s]{/*}{*/},
+  morestring=[b]",
+  morestring=[b]',
+  alsoletter={!,:,_},
+}
+\lstdefinestyle{reportcode}{
   backgroundcolor=\color{codebg},
   frame=single,
   rulecolor=\color{codeframe},
-  basicstyle=\ttfamily\small,
+  framerule=0.4pt,
+  framesep=7pt,
+  framexleftmargin=10pt,
+  xleftmargin=1.8em,
+  xrightmargin=0.2em,
+  numbers=left,
+  numberstyle=\tiny\color{codenumber},
+  numbersep=1.4em,
+  basicstyle=\linespread{1.2}\ttfamily\footnotesize,
+  keywordstyle=\bfseries\color{codekeyword},
+  keywordstyle={[2]\bfseries\color{codeoption}},
+  keywordstyle={[3]\bfseries\color{codebuiltin}},
+  stringstyle=\color{codestring},
+  commentstyle=\itshape\color{codecomment},
+  identifierstyle=\color{black},
+  breakatwhitespace=false,
   breaklines=true,
   columns=fullflexible,
   keepspaces=true,
-  showstringspaces=false
+  showstringspaces=false,
+  tabsize=2,
+  captionpos=b,
+  aboveskip=0.5\baselineskip,
+  belowskip=0.5\baselineskip,
+  extendedchars=false
 }
-\lstset{style=shell}
+\lstset{style=reportcode}
 
 \newcommand{\screenshot}[3][0.88\textwidth]{%
   \begin{figure}[H]
@@ -108,9 +193,15 @@ rulesepcolor=\color{red!20!green!20!blue!20}
 
 \usepackage{array}
 \newcommand{\PreserveBackslash}[1]{\let\temp=\\#1\let\\=\temp}
+\renewcommand{\arraystretch}{1.08}
+\setlength{\tabcolsep}{6pt}
+\newcolumntype{p}[1]{>{\PreserveBackslash\centering\arraybackslash}m{#1}}
 \newcolumntype{C}[1]{>{\PreserveBackslash\centering}p{#1}}
 \newcolumntype{R}[1]{>{\PreserveBackslash\raggedleft}p{#1}}
 \newcolumntype{L}[1]{>{\PreserveBackslash\raggedright}p{#1}}
+\newcolumntype{P}[1]{>{\PreserveBackslash\raggedright\arraybackslash}m{#1}}
+\newcolumntype{M}[1]{>{\PreserveBackslash\centering\arraybackslash}m{#1}}
+\newcommand{\tablehead}{\bfseries}
 
 % 生成有书签的 pdf 及其生成方式。通常可以在 tjumain.tex 文件的第一行选择 pdflatex 或者是 dvipdfmx 编译手段。如果选择前者，则使用 pdflatex + pdflatex 编译; 如果选择后者，在编译的时候选择 latex + bibtex + latex + latex 编译。出现混淆的时候，系统会报错。
 % 如果您的pdf制作中文书签有乱码使用如下命令，就可以解决了

@@ -5,25 +5,25 @@
 PC 端需要安装 C/C++、Rust相关构建工具、镜像制作工具和必要的网络服务相关环境。基础工具用于构建 StarryOS、生成 U-Boot 可识别的镜像格式。
 \subsection{Linux 系统}
 
-1.基础开发工具：
+\noindent 1.基础开发工具：
 \begin{lstlisting}[language=Bash]
 sudo apt update
 sudo apt install -y curl git cmake pkg-config
 \end{lstlisting}
 
-2.C/C++ 构建工具:
+\noindent 2.C/C++ 构建工具:
 \begin{lstlisting}[language=Bash]
 sudo apt install -y build-essential
 \end{lstlisting}
 
-3.Rust 环境：
+\noindent 3.Rust 环境：
 \begin{lstlisting}[language=Bash]
 curl --proto '=https' --tlsv1.2 https://sh.rustup.rs -sSf | sh
 source ~/.cargo/env
 \end{lstlisting}
 
-4.在 VS Code 搭建 Rust 开发环境：
-\begin{lstlisting}
+\noindent 4.在 VS Code 搭建 Rust 开发环境：
+\begin{lstlisting}[language=json]
 // ./vscode/launch.json
 {
     "version": "0.2.0",
@@ -44,7 +44,7 @@ source ~/.cargo/env
 
 \subsection{Windows 系统}
 
-1.以管理员打开 PowerShell，配置 Rust 环境 (先确保存在 C/C++ 环境)：
+\noindent1.以管理员打开 PowerShell，配置 Rust 环境 (先确保存在 C/C++ 环境)：
 \begin{lstlisting}[language=Bash]
 # 删除旧的Rust配置（如果存在）
 Remove-Item -Recurse -Force "$env:USERPROFILE\.rustup" -ErrorAction SilentlyContinue
@@ -61,7 +61,7 @@ Invoke-WebRequest -Uri "https://static.rust-lang.org/rustup/dist/x86_64-pc-windo
 & "$env:TEMP\rustup-init.exe"
 \end{lstlisting}
 
-运行后看到如下提示安装选项，输入1并回车:
+\noindent 运行后看到如下提示安装选项，输入1并回车:
 \begin{lstlisting}
   Current installation options:
 
@@ -76,7 +76,7 @@ Invoke-WebRequest -Uri "https://static.rust-lang.org/rustup/dist/x86_64-pc-windo
 >
 \end{lstlisting}
 
-看到 "Rust is installed now. Great!" 即安装完成。可选设置环境变量。随后安装工具链：
+\noindent 看到 "Rust is installed now. Great!" 即完成。可选设置环境变量。随后安装工具链：
 \begin{lstlisting}[language=Bash]
 rustup default stable
 
@@ -92,15 +92,16 @@ cargo --version
 
 在 RK3588 开发板处于 MASKROM 模式时，通过 rkdeveloptool 工具与板子通信。该工具主要用于底层烧录、加载 MiniLoader 以及检查设备是否被主机识别。
 
-\begin{lstlisting}
+\begin{lstlisting}[language=Bash]
 sudo apt install -y rkdeveloptool
 sudo rkdeveloptool ld
 \end{lstlisting}
 
+\noindent 若系统源中缺少 rkdeveloptool，也可以从 Rockchip 官方仓库编译安装。
+
 \subsection{Windows 系统}
 
 下载烧录软件 balenaEtcher，下载地址 https://etcher.balena.io/。
-
 虽然 rkdeveloptool 同样在 Windows 上可以使用，但由于开发环境位于 WSL 中，中间存在一层虚拟化，会导致复杂的设备识别问题，如板子与PC中的USB设备不稳定，无法支持整个烧录过程。因此在 Windows 环境下推荐使用 balenaEtcher 进行烧录。
 
 \screenshot{figures/balenaEtcher.png}{balenaEtcher 烧录软件}
@@ -111,7 +112,7 @@ PC 端 TFTP 服务用于在重新部署板端 StarryOS 时在 U-Boot 阶段从 P
 \subsection{Linux 系统}
 在 Linux 环境下可使用 Docker 容器化部署TFTP 服务。首先需确保系统已安装 Docker，并且当前用户具有运行 Docker 的权限。然后执行以下命令创建 TFTP 服务：
 
-\begin{lstlisting}
+\begin{lstlisting}[language=Bash]
 # 创建 TFTP 挂载的根目录并设置权限
 mkdir -p ~/tftpboot
 chmod -R 777 ~/tftpboot
@@ -127,13 +128,9 @@ sudo docker run -d --name tftp-server --restart unless-stopped \
 \screenshot{figures/tftp-server.png}{Linux PC 端 TFTP 服务}
 
 \subsection{Windows 系统}
-在 Windows 环境下可以使用 Tftpd64 作为 TFTP 服务器。
-
-\noindent 1.下载 Tftpd64 软件
-下载地址：https://tftpd64.apponic.com/download/.
-
-\noindent 2.准备挂载目录
-创建一个目录用于存放 TFTP 文件，并确保该目录具有读写权限。如：
+在 Windows 环境下可以使用 Tftpd64 作为 TFTP 服务器。首先下载 Tftpd64 软件
+下载地址为：https://tftpd64.apponic.com/download/.
+然后准备挂载目录，创建一个目录用于存放 TFTP 文件，并确保该目录具有读写权限。如：
 
 \begin{lstlisting}[language=Bash]
 # wsl

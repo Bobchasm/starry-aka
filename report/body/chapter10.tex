@@ -1,172 +1,103 @@
-\chapter{实际实验过程记录}
+\chapter{RKNN/NPU 推理验证}
 
-\section{板端图片输入准备}
+\section{模型与运行时依赖}
 
-由于初赛阶段暂时没有完整真实摄像头硬件，用户态程序的第一阶段测试采用 JPEG 图片作为输入。图片可以来自已有样例、视频抽帧或其他测试素材。准备好图片后，通过 SCP 传输到 RK3588 板端。
-
-PC 端创建板端目录并传输图片：
+项目使用的模型文件为：
 
 \begin{lstlisting}
-ssh orangepi@192.168.1.101 "mkdir -p /home/orangepi/frames"
-scp ~/contest/sim_test/frames/*.jpg \
-  orangepi@192.168.1.101:/home/orangepi/frames/
+tennis.rknn
 \end{lstlisting}
 
-板端确认图片已经存在：
+该模型面向网球目标检测场景，部署到板端后由 RKNN Runtime 加载执行。程序侧通过
+\texttt{detect\_init()} 调用 YOLOv8/RKNN 初始化接口，并从 RKNN 模型上下文中读取模型输入宽高、输入通道数、输出 tensor 数量及输出维度。模型加载成功后，程序会打印这些信息，用于确认 \texttt{tennis.rknn}、\texttt{librknnrt.so} 以及相关运行库能够被正确访问。
+
+由于本项目模型只检测网球目标，构建时将 YOLOv8 后处理的类别数配置为单类：
 
 \begin{lstlisting}
-ls -lh /home/orangepi/frames
+add_definitions(-DOBJ_CLASS_NUM=1)
 \end{lstlisting}
 
-该步骤的意义是先将摄像头输入问题拆开，在没有真实 UVC 摄像头的情况下，仍然能够验证后续的 JPEG 解码、图像预处理、RKNN 推理和结果图输出链路。
+该配置用于避免后处理仍按默认多类别模型解析输出，导致检测结果维度和类别含义不匹配。
 
-\screenshot{figures/scp-frames.png}{PC 端通过 SCP 将测试图片传输到 RK3588 板端截图}
+\section{关键运行参数}
 
-\section{test-image 功能扩展}
+根据板端运行日志和当前程序配置，RKNN 推理阶段涉及的主要参数如下：
 
-原始 \texttt{tennis} 程序主要面向 UVC 摄像头输入，已有 \texttt{test-uvc} 和 \texttt{test-yolo} 两类测试入口。其中 \texttt{test-yolo} 会直接打开摄像头抓取一帧图像，然后运行 RKNN 推理。由于当前没有摄像头，必须新增从文件读取图片的入口。
+\begin{longtable}{p{0.28\textwidth}p{0.25\textwidth}p{0.37\textwidth}}
+\toprule
+参数 & 当前值 & 说明 \\
+\midrule
+模型文件 & \texttt{tennis.rknn} & 网球检测 RKNN 模型。 \\
+模型输入尺寸 & \texttt{640x640x3} & 由 RKNN context 读取，日志中显示 \texttt{w=640 h=640 ch=3}。 \\
+输入 tensor 类型 & \texttt{UINT8} & 程序调用 \texttt{rknn\_inputs\_set} 时设置。 \\
+输入数据布局 & \texttt{NHWC} & 即高度、宽度、通道顺序。 \\
+输出 tensor 数量 & \texttt{1} & 日志中显示 \texttt{n\_out=1}。 \\
+输出维度 & \texttt{[1,5,27600,0]} & 单类 YOLOv8 检测输出，按 \texttt{[5,N]} 解析。 \\
+输出数据类型 & \texttt{FP16} & 日志中显示输出 tensor 类型为 \texttt{FP16}。 \\
+候选框数量 & \texttt{27600} & 对应输出中的 \texttt{N=27600}。 \\
+置信度阈值 & \texttt{0.50} & 低于该阈值的检测结果会被过滤。 \\
+NMS IoU 阈值 & \texttt{0.45} & 用于去除重叠候选框。 \\
+\bottomrule
+\end{longtable}
 
-新增命令形式如下：
+上述参数主要用于说明当前模型和程序之间的接口关系。其中阈值参数来自程序实现，后续如果更换模型、类别数或测试场景，需要重新检查输出维度、类别数和阈值设置是否匹配。
+
+\section{输入预处理}
+
+摄像头输入或测试图片输入在进入 RKNN 前，需要先转换为模型可接受的 RGB 图像。当前程序中的处理路径为：
 
 \begin{lstlisting}
-./tennis test-image tennis.rknn /home/orangepi/frames/000001.jpg
+MJPEG/JPEG 图像
+  -> libjpeg-turbo 解码为 RGB
+  -> 等比例 letterbox 缩放
+  -> 填充到模型输入尺寸
+  -> 作为 RKNN 输入 tensor
 \end{lstlisting}
 
-新增逻辑主要复用现有 \texttt{test-yolo} 中已经验证过的图像解码、letterbox、RKNN 推理和画框保存流程，只是将输入源从 UVC 摄像头替换为 JPEG 文件。实现后的处理流程为：
+程序默认摄像头采集尺寸为 \texttt{640x480}，模型输入按照 RKNN context 读取到的宽高进行适配。letterbox 处理会保持原图宽高比例，不直接拉伸图像；空白区域使用固定填充值填充，并记录 \texttt{pad\_x}、\texttt{pad\_y} 和缩放比例，后续用于将检测框坐标映射回原始图像坐标。
 
-\begin{lstlisting}
-fopen/fread 读取 JPEG 文件
-  -> decode_mjpeg 解码并 letterbox 到模型输入尺寸
-  -> detect_init 加载 tennis.rknn
-  -> detect_run 执行 RKNN 推理
-  -> draw_box_rgb 绘制检测框
-  -> save_rgb_as_jpeg 保存 result.jpg
-\end{lstlisting}
+\section{RKNN 调用流程}
 
-这样可以将板端测试拆解成更容易验证的单帧推理任务，先确认模型和动态库能工作，再逐步接入真实摄像头。
+RKNN 推理链路如下：
 
-\screenshot{figures/test-image-code.png}{tennis.cpp 中新增 test-image 分支截图}
+\begin{enumerate}
+  \item 加载 \texttt{tennis.rknn}。
+  \item 设置输入 tensor，输入类型为 \texttt{UINT8}，数据布局为 \texttt{NHWC}。
+  \item 将预处理后的 RGB 图像传入 RKNN Runtime。
+  \item 调用 \texttt{rknn\_run} 执行 NPU 推理。
+  \item 通过 \texttt{rknn\_outputs\_get} 读取输出 tensor。
+  \item 执行置信度筛选与 NMS。
+  \item 将检测框映射回原始图像坐标。
+\end{enumerate}
 
-\section{PC 端交叉编译尝试}
+\screenshot{figures/rknn-output.png}{RKNN 模型加载与输出 tensor 信息截图}
 
-最初尝试在 PC 上交叉编译 \texttt{/aka-rk3588}。构建脚本会根据主机架构自动选择交叉编译模式：
+\section{输出解析与后处理}
 
-\begin{lstlisting}
-./build_rk3588.sh
-\end{lstlisting}
+当前程序将 RKNN 输出按单类检测结果解析。输出 tensor 读取时设置 \texttt{want\_float=1}，便于在后处理阶段按浮点数处理检测框和置信度。
 
-\noindent 该流程先后遇到三个问题:
+后处理主要包括：
 
-\noindent 1.PC 缺少 AArch64 交叉编译器：
+\begin{itemize}
+  \item 解析检测框中心点、宽高和置信度。
+  \item 使用置信度阈值过滤低可信结果，当前代码中阈值为 \texttt{0.5}。
+  \item 对候选框按置信度排序，并使用 NMS 去除重叠框，当前 IoU 阈值为 \texttt{0.45}。
+  \item 根据 letterbox 的缩放比例和填充偏移，将检测框从模型输入坐标系还原到原始图像坐标系。
+\end{itemize}
 
-\begin{lstlisting}
-ERROR: aarch64-linux-gnu-g++ not found.
-\end{lstlisting}
+该部分的目标不是单独评估模型精度，而是确认从图像输入、RKNN Runtime 调用到检测框输出的基本链路可以跑通。
 
-\noindent 解决方式：在 PC 上安装交叉工具链：
+\section{性能关注点}
 
-\begin{lstlisting}
-sudo apt install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
-\end{lstlisting}
+当前阶段尚未形成完整性能统计，因此报告中暂不对 RKNN 推理耗时或 FPS 给出定量结论。后续接入稳定输入源后，建议记录以下指标：
 
-\noindent 2.工程依赖的 \texttt{/yolov8} 目录不存在。根据 \texttt{CMakeLists.txt}，\texttt{aka-rk3588} 需要从该目录读取 RKNN YOLOv8 示例代码、后处理代码、3rdparty 依赖和工具库：
-
-\begin{lstlisting}
-/yolov8/3rdparty
-/yolov8/utils
-/yolov8/examples/yolov8/cpp/rknpu2/yolov8.cc
-/yolov8/examples/yolov8/cpp/postprocess.cc
-\end{lstlisting}
-
-\noindent 解决方式：拉取代码库到 \texttt{/yolov8} 目录
-
-\begin{lstlisting}
-git clone https://github.com/airockchip/rknn_model_zoo.git yolov8
-\end{lstlisting}
-
-\noindent 3.编译时缺少 libuvc 头文件
-
-\noindent 虽然 \texttt{test-image} 本身不需要摄像头，但主程序和 UVC capture 模块仍然包含该头文件，因此完整编译仍需要安装对应开发包。报错中缺少的头文件路径为 libuvc/libuvc.h。安装命令如下：
-
-\begin{lstlisting}
-sudo apt install -y libuvc-dev libusb-1.0-0-dev
-\end{lstlisting}
-
-\noindent 上述问题解决后，PC 端能够生成 AArch64 可执行文件。但该产物在板端运行时出现 GLIBC 版本不匹配，因此最终没有继续采用 Ubuntu 24.04 PC 交叉编译产物作为板端运行文件。
-
-\screenshot{figures/pc-cross-build.png}{PC 端交叉编译}
-
-\section{切换为板端本地编译}
-
-由于板端 Linux 的 GLIBC 版本为 2.35，而 Ubuntu 24.04 PC 交叉编译产物依赖 \texttt{GLIBC\_2.38}，因此切换为 RK3588 板端本地编译。板端本地编译的优势是编译产物直接链接板端系统库，与当前 rootfs ABI 保持一致。
-
-首先在 PC 端打包源码和依赖：
-
-\begin{lstlisting}
-cd ~/contest
-tar --exclude='aka-rk3588/build' \
-  -czf /tmp/aka_src.tar.gz aka-rk3588 yolov8
-scp /tmp/aka_src.tar.gz orangepi@192.168.1.101:/home/orangepi/
-\end{lstlisting}
-
-\noindent 板端解压源码：
-
-\begin{lstlisting}
-mkdir -p /home/orangepi/contest
-tar -xzf /home/orangepi/aka_src.tar.gz -C /home/orangepi/contest
-\end{lstlisting}
-
-\noindent 安装板端编译依赖：
-
-\begin{lstlisting}
-sudo apt update
-sudo apt install -y build-essential cmake pkg-config \
-  libusb-1.0-0-dev libuvc-dev libturbojpeg0-dev libsndfile1-dev
-\end{lstlisting}
-
-\noindent 在板端执行构建：
-
-\begin{lstlisting}
-cd /home/orangepi/contest/aka-rk3588
-rm -rf build
-./build_rk3588.sh
-\end{lstlisting}
-
-\noindent 当脚本检测到当前机器为 \texttt{aarch64} 时，会自动进入 native 模式，使用板端的 \texttt{gcc/g++} 编译：
-
-\begin{lstlisting}
-MODE       : native (running on board)
-CXX        : g++
-\end{lstlisting}
-
-\screenshot{figures/board-native-build.png}{RK3588 板端本地编译 tennis 程序}
-
-\section{板端 test-image 运行流程}
-
-编译完成后，在板端设置 RKNN Runtime 动态库路径，并执行单张图片推理：
-
-\begin{lstlisting}
-cd /home/orangepi/contest/aka-rk3588/build
-
-export LD_LIBRARY_PATH=/home/orangepi/contest/yolov8/3rdparty/rknpu2/Linux/aarch64:$LD_LIBRARY_PATH
-
-./tennis test-image \
-  /home/orangepi/tennis.rknn \
-  /home/orangepi/frames/000001.jpg
-\end{lstlisting}
-
-\noindent 运行成功后，当前目录应生成：
-
-\begin{lstlisting}
-result.jpg
-\end{lstlisting}
-
-\noindent PC 端可通过 SCP 将结果图取回：
-
-\begin{lstlisting}
-scp orangepi@192.168.1.101:/home/orangepi/contest/aka-rk3588/build/result.jpg \
-  ~/contest/result.jpg
-\end{lstlisting}
-
-\screenshot{figures/result-scp-back.png}{将板端 result.jpg 拷回 PC 端截图}
+\begin{itemize}
+  \item 单帧总耗时。
+  \item JPEG 解码耗时。
+  \item 图像预处理耗时。
+  \item RKNN 推理耗时。
+  \item 后处理耗时。
+  \item 平均 FPS。
+  \item CPU 占用、内存占用和温度。
+\end{itemize}
 

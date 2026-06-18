@@ -1,48 +1,82 @@
-\chapter{UVC 摄像头验证方案}
+\chapter{用户态程序 tennis}
 
-\section{Linux 侧 UVC 测试}
+\section{程序功能}
 
-在接入真实摄像头后，首先在板端 Linux 中确认 USB 和视频设备：
+\texttt{tennis} 是本项目的机器人用户态程序，主要功能包括：
 
-\begin{lstlisting}
-lsusb
-ls /dev/video*
-v4l2-ctl --list-devices
-v4l2-ctl -d /dev/video0 --list-formats-ext
+\begin{itemize}
+  \item 通过 UVC 摄像头采集 MJPEG 图像。
+  \item 使用 libjpeg-turbo 将 MJPEG 解码为 RGB。
+  \item 对图像进行 letterbox 缩放，适配 YOLOv8/RKNN 模型输入。
+  \item 调用 RKNN Runtime 在 RK3588 NPU 上运行 \texttt{tennis.rknn}。
+  \item 对检测结果进行后处理，得到网球目标位置。
+  \item 根据目标位置输出追踪、转向、抓取等控制指令。
+\end{itemize}
+
+\section{测试命令}
+
+为便于分阶段验证，程序提供多个测试入口：
+
+\begin{longtable}{M{0.28\textwidth}M{0.59\textwidth}}
+\caption{tennis 测试命令}\\
+\toprule
+\tablehead 命令 & \tablehead 作用 \\
+\midrule
+\endfirsthead
+\toprule
+\tablehead 命令 & \tablehead 作用 \\
+\midrule
+\endhead
+\texttt{test-uvc} & 打开 UVC 摄像头，抓取一帧并保存为 \texttt{capture.jpg}。 \\
+\texttt{test-yolo} & 从 UVC 摄像头抓取一帧，运行 RKNN 推理并保存 \texttt{result.jpg}。 \\
+\texttt{test-image} & 从 JPEG 文件读取图片，运行 RKNN 推理并保存 \texttt{result.jpg}。 \\
+\texttt{test-motor} & 测试 UART 电机控制协议与左右轮转速指令。 \\
+\bottomrule
+\end{longtable}
+
+\section{test-image 的意义}
+
+由于初赛阶段真实摄像头等硬件不完整，我们新增 \texttt{test-image} 命令，用图片代替摄像头输入：
+
+\begin{lstlisting}[language=Bash]
+./tennis test-image tennis.rknn /home/orangepi/frames/000001.jpg
 \end{lstlisting}
 
-随后运行程序自带的 UVC 测试：
+\noindent 该命令执行流程如下：
 
 \begin{lstlisting}
-./tennis test-uvc 0
+JPEG 文件
+  -> libjpeg-turbo 解码
+  -> RGB letterbox
+  -> RKNN 推理
+  -> 检测结果后处理
+  -> 绘制检测框
+  -> 保存 result.jpg
 \end{lstlisting}
 
-若成功，将得到：
+\texttt{test-image} 的价值在于：即使没有真实 UVC 摄像头，也可以在 RK3588 板端验证 RKNN 模型、动态库、后处理和输出图片链路。
+
+\screenshot{figures/test-image-run.png}{板端运行 test-image 命令}
+\screenshot{figures/test-image-result.png}{test-image 输出 result.jpg 检测结果}
+
+\section{用户态程序迁移验证}
+
+在 StarryOS 成功挂载 rootfs 后，需要确认用户态程序已经被部署到正确位置。实验中曾出现 \texttt{/usr/bin/tennis} 不存在的情况，说明 StarryOS 已经进入 shell，但用户态程序尚未放入 rootfs 的目标路径：
+
+\screenshot{figures/usr-bin-tennis-missing.png}{StarryOS 中 /usr/bin/tennis 尚未部署的错误}
+
+随后将 \texttt{tennis}、\texttt{tennis.rknn} 以及运行库部署到 rootfs 后，StarryOS 中可以看到：
 
 \begin{lstlisting}
-capture.jpg
+/usr/bin/tennis
+/root/tennis.rknn
+/opt/starry/lib
 \end{lstlisting}
 
-\section{StarryOS 侧 uvc-fps}
+\screenshot{figures/user-assets-deployed.png}{StarryOS 中 tennis、模型文件和运行库部署}
 
-tgoskits 中提供了 Orange Pi 5 Plus UVC 示例，该示例运行 \texttt{uvc-fps} 程序，统计 UVC 摄像头帧率、吞吐量，并保存最后一帧 MJPEG 图片。预期输出形态如下：
+该截图说明用户态主要资产已经迁移完成。后续运行程序时，需要确保动态库搜索路径指向项目库目录：
 
 \begin{lstlisting}
-uvc-fps: frames=30 fps=30.00 bytes=1124960 saved=0 \
-throughput_mib_s=1.07 elapsed_sec=1.0
-uvc-fps: final frame saved id=1 \
-path=/root/uvc-frames/frame-000001.jpg
+LD_LIBRARY_PATH=/opt/starry/lib
 \end{lstlisting}
-
-该测试用于验证 StarryOS 下 USB/UVC 设备访问能力。
-
-在当前无真实 UVC 摄像头接入的阶段，至少可以先验证 \texttt{uvc-fps} 程序本身已经部署成功，并能正常打印帮助信息：
-
-\begin{lstlisting}
-/usr/bin/uvc-fps --help
-\end{lstlisting}
-
-\screenshot{figures/uvc-fps-help.png}{StarryOS 中 uvc-fps --help 正常输出截图}
-
-当程序能够启动但显示未发现 UVC 设备时，说明用户态程序和基础库路径基本可用，剩余问题集中在真实摄像头硬件接入、USB 设备枚举或 StarryOS UVC 驱动能力上。
-

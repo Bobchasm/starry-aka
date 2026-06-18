@@ -26,14 +26,16 @@
 	\makeatletter
 	\fancypagestyle{plain}{                              % 设置正文眉页脚风格
 		\fancyhf{}
-		\fancyhead[C]{\song\wuhao \@cheading}            % 页眉格式
+		\fancyhead[L]{\song\wuhao \@lheading}            % 页眉格式
+		\fancyhead[C]{\song\wuhao \@cheading}
+		\fancyhead[R]{\song\wuhao \@rheading}
 		\fancyfoot[C]{\song\xiaowu ~\thepage~}           % 页脚格式
 		\renewcommand{\headrulewidth}{0.5pt}
 		\renewcommand{\footrulewidth}{0pt}
 	}
 	\makeatother
 	\setcounter{page}{1}                                 % 单独从 1 开始编页码
-	\titleformat{\chapter}{\centering\xiaosan\hei}{\chaptername}{2em}{} % 恢复chapter标题格式要求
+	\titleformat{\chapter}{\centering\xiaosan\hei}{\chaptername}{0.5em}{} % 恢复chapter标题格式要求
 
 	%%%%%% 这里是正文，每个文件对应正文中的一章 %%%%%%
 	\input{body/chapter1}
@@ -45,8 +47,6 @@
 	\input{body/chapter4}
 	\clearpage
 	\input{body/chapter5}
-	\clearpage
-	\input{body/mem}
 	\clearpage
 	\input{body/chapter6}
 	\clearpage
@@ -63,7 +63,8 @@
 	\input{body/chapter12}
 	\clearpage
 	\input{body/chapter13}
-
+	\clearpage
+	\input{body/chapter14}
 	% \clearpage
 
 % \end{CJK*}                                     % 结束中文字体使用

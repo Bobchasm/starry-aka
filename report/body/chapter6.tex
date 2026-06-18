@@ -1,85 +1,108 @@
-\chapter{rootfs 准备}
+\chapter{StarryOS 构建与启动}
 
-\section{rootfs 的内容}
+\section{构建 StarryOS}
 
-rootfs 是用户态程序运行的基础，需要包含 shell、基础命令、动态库、模型文件和项目程序。对于本项目，rootfs 重点关注以下内容：
+在 /tgoskits 下构建 tgoskits 中的 StarryOS 系统，使用 xtask 构建 Orange Pi 5 Plus 目标：
+
+\begin{lstlisting}[language=Bash]
+cargo xtask starry quick-start orangepi-5-plus build
+\end{lstlisting}
+
+\noindent 构建产物通常位于：
+
+\begin{lstlisting}
+/target/aarch64-unknown-none-softfloat/release/starryos.bin
+\end{lstlisting}
+
+\screenshot{figures/starry-build.png}{StarryOS 构建}
+
+\section{生成 uImage}
+
+U-Boot 不能直接加载普通裸二进制文件，需要使用 \texttt{mkimage} 生成带有 U-Boot 头部的 \texttt{uImage}：
+
+\begin{lstlisting}[language=Bash]
+mkimage -A arm64 -O linux -T kernel -C none \
+  -a 0x40000000 -e 0x40000000 \
+  -n "StarryOS" \
+  -d target/aarch64-unknown-none-softfloat/release/starryos.bin \
+  ~/tftpboot/uImage
+\end{lstlisting}
+
+\noindent 同时需要复制 Orange Pi 5 Plus 的设备树：
+
+\begin{lstlisting}[language=Bash]
+cp os/StarryOS/configs/board/orangepi-5-plus.dtb ~/tftpboot/
+\end{lstlisting}
+
+\screenshot{figures/uimage-dtb.png}{uImage 与 dtb 生成并放入 TFTP 目录}
+
+\section{U-Boot TFTP 加载}
+
+板子上电后，在 U-Boot 提示 \texttt{Hit any key to stop autoboot} 时中断自动启动，配置网络参数：
+
+\begin{lstlisting}[language=Bash]
+setenv ethact eth1
+setenv ipaddr 192.168.137.2
+setenv serverip 192.168.137.1
+setenv netmask 255.255.255.0
+\end{lstlisting}
+
+\noindent  互通检验：
+\begin{lstlisting}[language=Bash]
+# 板子 ping PC
+ping 192.168.137.1
+\end{lstlisting}
+
+\noindent 通过 TFTP 加载内核和设备树：
+
+\begin{lstlisting}[language=Bash]
+tftp 0x40000000 uImage
+tftp 0x48000000 orangepi-5-plus.dtb
+bootm 0x40000000 - 0x48000000
+\end{lstlisting}
+
+\section{bootargs 与 rootfs}
+
+StarryOS 启动时需要通过 bootargs 指定 rootfs 位置、串口、文件系统类型等参数。典型配置如下：
+
+\begin{lstlisting}[language=Bash]
+setenv bootargs root=/dev/mmcblk1p2 rootwait rootfstype=ext4 \
+  earlycon=uart8250,mmio32,0xfeb50000 console=ttyS2,1500000
+\end{lstlisting}
+
+\noindent 如果 rootfs 位于 SD 卡或 eMMC 的不同分区，需要根据实际设备名调整：
 
 \begin{itemize}
-  \item \texttt{/usr/bin/uvc-fps}：UVC 摄像头帧率测试程序。
-  \item \texttt{/usr/bin/tennis}：机器人用户态程序。
-  \item \texttt{tennis.rknn}：RKNN 模型文件。
-  \item \texttt{/opt/starry/lib}：项目所需动态库目录。
-  \item \texttt{LD\_LIBRARY\_PATH}：运行时动态库搜索路径。
+  \item \texttt{/dev/mmcblk0p2}：常见于 SD 卡第二分区。
+  \item \texttt{/dev/mmcblk1p2}：常见于 eMMC 或另一块 MMC 设备。
+  \item \texttt{PARTUUID=}：更稳定，适合设备名不固定时使用。
 \end{itemize}
 
-\screenshot{figures/rootfs-tree.png}{rootfs 目录结构截图}
+\section{StarryOS 启动}
 
-\section{kernel 与 rootfs 的关系}
+当 \texttt{uImage} 和 \texttt{dtb} 均通过 TFTP 加载成功后，串口会进入 StarryOS 启动日志。启动成功时可以看到系统识别为 AArch64 架构，并进入 StarryOS 运行环境。
 
-StarryOS 内核通过 TFTP 下载后只能提供 CPU、内存、进程、驱动、文件系统挂载和设备管理等核心能力。用户态程序、动态库、模型文件、配置文件和 shell 命令仍然需要存放在 rootfs 中。
+\screenshot{figures/starry-arch-aarch64.png}{StarryOS 启动时串口输出}
+\screenshot{figures/starry-shell-welcome.png}{StarryOS shell 启动成功}
 
-可以将系统拆成两部分理解：
+实际调试中也遇到过存储设备初始化失败的情况，例如 eMMC 或 SD 控制器超时、命令响应失败等。这类问题会导致 rootfs 无法按预期挂载：
 
-\begin{longtable}{p{0.25\textwidth}p{0.65\textwidth}}
-\toprule
-部分 & 作用 \\
-\midrule
-kernel & 管理 CPU、内存、进程、驱动、设备和文件系统挂载。 \\
-rootfs & 提供 \texttt{/bin}、\texttt{/usr/bin}、\texttt{/usr/lib}、\texttt{/etc}、\texttt{/root}、\texttt{/dev} 等用户态文件环境。 \\
-\bottomrule
-\end{longtable}
+\screenshot{figures/mmc-sd-init-failed.png}{StarryOS 启动 eMMC/SD 初始化失败}
 
-因此，即使 StarryOS 内核已经通过 TFTP 启动，仍然必须挂载 SD 卡或 eMMC （我们在第一次调试的时候使用的是SD卡）中的 rootfs。我们先在 Orange Pi Linux 中验证用户态程序、模型和动态库，再把这些内容部署到 StarryOS 将要挂载的同一份 rootfs 中。StarryOS 启动后挂载该 rootfs，即可看到同样的 \texttt{/usr/bin}、\texttt{/root} 和 \texttt{/opt/starry/lib}。
+最初使用 \texttt{root=/dev/mmcblk0p2} 或 \texttt{root=/dev/mmcblk1p2} 时，设备名会受到启动顺序和驱动识别顺序影响。为提高稳定性，后续改用 \texttt{PARTUUID} 指定 rootfs：
 
-\section{动态库准备}
-
-用户态程序依赖多种动态库，包括 glibc、libusb、libuvc、libturbojpeg、librknnrt 等。为避免系统库路径混乱，建议将项目相关库集中放入：
-
-\begin{lstlisting}
-/opt/starry/lib
+\begin{lstlisting}[language=Bash]
+setenv bootargs root=PARTUUID=b85ecc15-abaf-1a40-947a-9f19432a6f21 \
+  rootwait rootfstype=ext4 \
+  earlycon=uart8250,mmio32,0xfeb50000 console=ttyS2,1500000
 \end{lstlisting}
 
-运行前设置：
+\noindent 使用 \texttt{PARTUUID} 的好处是分区标识不依赖 Linux 设备枚举顺序，适合 SD/eMMC 设备名不稳定的场景。
 
-\begin{lstlisting}
-export LD_LIBRARY_PATH=/opt/starry/lib:$LD_LIBRARY_PATH
-\end{lstlisting}
+\section{双线验证}
 
-实际调试中需要特别注意 GLIBC 版本。我们曾在 Ubuntu 24.04 PC 上交叉编译出依赖 \texttt{GLIBC\_2.38} 的程序，而板端 Linux 为 \texttt{GLIBC 2.35}，导致程序无法启动：
+为避免启动验证只依赖单一存储介质，本项目同时使用 eMMC 和 SD 卡两条路径进行了 StarryOS 启动验证。两种介质均可作为 rootfs 的承载位置，通过调整 bootargs 中的 root 参数或使用 \texttt{PARTUUID} 指定目标分区，可以分别完成 StarryOS 的挂载和进入 shell 验证。
 
-\begin{lstlisting}
-./tennis: /lib/aarch64-linux-gnu/libc.so.6:
-version `GLIBC_2.38' not found
-\end{lstlisting}
+从实际串口交互体验看，eMMC 路径下 StarryOS 进入系统后的命令响应更快，目录查看、程序启动和基础文件访问的等待时间更短；SD 卡路径也能够完成启动验证，但在文件系统访问和命令回显上相对更慢。因此，后续调试中优先采用 eMMC 作为主要验证路径，SD 卡作为备用启动和对照验证方案。
 
-该问题说明交叉编译环境必须与板端 rootfs ABI 兼容。解决策略包括：
-
-\begin{itemize}
-  \item 在 RK3588 板子上本地编译。
-  \item 使用 Ubuntu 22.04 Docker 或匹配板端的 sysroot 交叉编译。
-  \item 避免直接使用 Ubuntu 24.04 交叉工具链生成面向旧 rootfs 的 glibc 程序。
-\end{itemize}
-
-\screenshot{figures/glibc-mismatch.png}{GLIBC 版本不匹配问题截图}
-
-\section{用户态程序与动态库部署}
-
-用户态迁移时，主要部署内容包括：
-
-\begin{itemize}
-  \item \texttt{tennis} 主程序部署到 \texttt{/usr/bin/tennis}。
-  \item \texttt{uvc-fps} 部署到 \texttt{/usr/bin/uvc-fps}。
-  \item \texttt{tennis.rknn} 模型部署到 \texttt{/root/tennis.rknn}。
-  \item RKNN、UVC、USB、JPEG 等运行库部署到 \texttt{/opt/starry/lib}。
-\end{itemize}
-
-选择 \texttt{/opt/starry/lib} 的原因是避免覆盖 Linux rootfs 中原有的 \texttt{/usr/lib}。如果直接覆盖系统库，可能破坏板端 Linux 原有运行环境，严重时会导致系统启动失败或用户态程序异常。因此本项目采用更安全的隔离路径，并在运行程序前显式设置：
-
-\begin{lstlisting}
-export LD_LIBRARY_PATH=/opt/starry/lib:$LD_LIBRARY_PATH
-\end{lstlisting}
-
-实验中已经确认 \texttt{/opt/starry/lib} 中包含主要第三方库：
-
-\screenshot{figures/opt-starry-lib-list.png}{/opt/starry/lib 中部署的 RKNN、UVC、USB、JPEG 动态库截图}
-
+\screenshot{figures/emmc.png}{eMMc实物验证图}

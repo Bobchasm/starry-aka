@@ -1,108 +1,272 @@
-\chapter{StarryOS 构建与启动}
+\chapter{板端内存布局适配}
 
-\section{构建 StarryOS}
+针对 Orange Pi 5 Plus 8GB 内存布局中存在 4GB 以上高地址 RAM 的情况，需要在原有系统基础上适配更大容量的内存布局，以使得 StarryOS 能正常启动，同时这里的适配可以推广到更大的内存布局，兼容不同配置的开发板，形成一个兼容范式。
 
-在 /tgoskits 下构建 tgoskits 中的 StarryOS 系统，使用 xtask 构建 Orange Pi 5 Plus 目标：
 
-\begin{lstlisting}[language=Bash]
-cargo xtask starry quick-start orangepi-5-plus build
-\end{lstlisting}
 
-构建产物通常位于：
+\section{Allocator Panic}
+
+初始版本 StarryOS 主要针对 4GB 内存布局，而比赛用 Orange Pi 5 Plus 开发板为 8GB 内存，从启动日志里可以看到高地址内存区域，例如：
 
 \begin{lstlisting}
-/target/aarch64-unknown-none-softfloat/release/starryos.bin
+Free 0x00000100000000 - 0x00000200000000
+Free 0x000002f0000000 - 0x00000300000000
 \end{lstlisting}
 
-\screenshot{figures/starry-build.png}{StarryOS 构建}
+其中 0x00000100000000 = 4 GiB，即开发板上存在物理地址超过 4GB 的 RAM。原始系统配置更接近 4GB 内存板子，从 /tgoskits/os/StarryOS/kernel/Cargo.toml 中可以看到
+ax-feat 配置中设置了 "page-alloc-4g"，这使得底层 bitmap page allocator 只具备管理 4GB 页范围的能力。对于 8GB 布局，高地址 RAM 可能超出 allocator 的管理范围，导致启动阶段在内存初始化或加入内存区域时失败。最终导致直接在开发板启动 StarryOS 会导致 panic：
 
-\section{生成 uImage}
+\screenshot{figures/dtb-panic.png}{内存布局 Panic}
 
-U-Boot 不能直接加载普通裸二进制文件，需要使用 \texttt{mkimage} 生成带有 U-Boot 头部的 \texttt{uImage}：
 
-\begin{lstlisting}[language=Bash]
-mkimage -A arm64 -O linux -T kernel -C none \
-  -a 0x40000000 -e 0x40000000 \
-  -n "StarryOS" \
-  -d target/aarch64-unknown-none-softfloat/release/starryos.bin \
-  ~/tftpboot/uImage
+\section{内存布局分析}
+
+\subsection{StarryOS 内存管理}
+
+内核启动后，需要管理 RAM。内核会扫描设备树中定义的内存区域，获取真正 free 的RAM区域，其需要知道已被占用而不能被分配器使用的内存：
+\begin{itemize}
+  \item 已经被内核代码占用的内存：内核代码和数据在物理地址空间中占用一定范围
+  \item 设备 MMIO：设备寄存器映射的内存区域
+  \item bootloader / DTB / reserved 区域：启动加载器、设备树和其他保留区域占用的内存
+\end{itemize}
+
+StarryOS/ArceOS 会把这些内存区域整理成 memory regions，然后从 free memory 里初始化全局 allocator。内核有两层 allocator：
+\begin{itemize}
+  \item page allocator：按页分配内存，适合页表、用户内存、DMA buffer、大块内存
+  \item byte allocator：按字节分配内存，如 Box、Vec、Arc、String、小对象，类似内核里的 malloc
+\end{itemize}
+
+本系统中，全局 allocator 分 palloc(page allocator)，balloc(byte allocator)。RK3588 AArch64 环境中页大小 4KiB，
+bitmap page allocator 用 1 bit 表示 1 个 page，bit = 1 表示该页可用，否则该页已分配或不可用，故 bitmap 能管理多少内存，取决于 bitmap 有多少 bit。
+
+
+\subsection{Bitmap Allocator}
+
+位于 /tgoskits/components/axallocator/src/bitmap.rs，allocator 是按页粒度工作：
+
+\begin{lstlisting}[language=Rust]
+use bitmap_allocator::BitAlloc;
 \end{lstlisting}
 
-\noindent 同时需要复制 Orange Pi 5 Plus 的设备树：
+\noindent 引入底层 bitmap allocator trait：
 
+\begin{lstlisting}[language=Rust]
+use crate::{AllocError, AllocResult, BaseAllocator, PageAllocator};
+\end{lstlisting}
+
+\noindent 引入本 crate 里的 allocator 抽象
+\begin{itemize}
+  \item AllocError：分配错误
+  \item AllocResult：分配结果
+  \item BaseAllocator：基础 allocator 接口
+  \item PageAllocator：页分配器接口
+\end{itemize}
+
+\noindent \texttt{0x4000\_0000} 为 1GiB， allocator 最大支持 1GiB 对齐。
+
+\begin{lstlisting}[language=Rust]
+const MAX_ALIGN_1GB: usize = 0x4000_0000;
+\end{lstlisting}
+
+\noindent \texttt{feature} 决定 bitmap 大小，根据 Cargo feature 选择实际 bitmap 类型：
+
+\begin{lstlisting}[language=Rust]
+cfg_if::cfg_if! {
+    if #[cfg(test)] {
+        /// Use 4GB memory for testing.
+        type BitAllocUsed = bitmap_allocator::BitAlloc1M;
+    } else if #[cfg(feature = "page-alloc-1t")] {
+        /// Support max 256M * PAGE_SIZE = 1TB memory (assume that PAGE_SIZE = 4KB).
+        type BitAllocUsed = bitmap_allocator::BitAlloc256M;
+    } else if #[cfg(feature = "page-alloc-64g")] {
+        /// Support max 16M * PAGE_SIZE = 64GB memory (assume that PAGE_SIZE = 4KB).
+        type BitAllocUsed = bitmap_allocator::BitAlloc16M;
+    } else if #[cfg(feature = "page-alloc-4g")] {
+        /// Support max 1M * PAGE_SIZE = 4GB memory (assume that PAGE_SIZE = 4KB).
+        type BitAllocUsed = bitmap_allocator::BitAlloc1M;
+    } else {
+        /// Support max 64K * PAGE_SIZE = 256MB memory (assume that PAGE_SIZE = 4KB).
+        type BitAllocUsed = bitmap_allocator::BitAlloc64K;
+    }
+}
+\end{lstlisting}
+
+\noindent 即：
 \begin{lstlisting}
-cp os/StarryOS/configs/board/orangepi-5-plus.dtb ~/tftpboot/
+page-alloc-4g:
+  BitAlloc1M
+  1M pages * 4KiB = 4GiB
+
+page-alloc-64g:
+  BitAlloc16M
+  16M pages * 4KiB = 64GiB
+
+page-alloc-1t:
+  BitAlloc256M
+  256M pages * 4KiB = 1TiB
 \end{lstlisting}
 
-\screenshot{figures/uimage-dtb.png}{uImage 与 dtb 生成并放入 TFTP 目录}
-
-\section{U-Boot TFTP 加载}
-
-板子上电后，在 U-Boot 提示 \texttt{Hit any key to stop autoboot} 时中断自动启动，配置网络参数：
-
-\begin{lstlisting}
-setenv ethact eth1
-setenv ipaddr 192.168.137.2
-setenv serverip 192.168.137.1
-setenv netmask 255.255.255.0
+\noindent 对于 BitmapPageAllocator 结构体：
+\begin{lstlisting}[language=Rust]
+pub struct BitmapPageAllocator<const PAGE_SIZE: usize> {
+    base: usize,           // allocator 管理区域的基准地址
+    total_pages: usize,    // 当前 allocator 管理的总页数
+    used_pages: usize,     // 已分配的页数
+    inner: BitAllocUsed,   // bitmap allocator 实例
+}
 \end{lstlisting}
 
-\noindent  互通检验：
-\begin{lstlisting}
-# 板子 ping PC
-ping 192.168.137.1
+\noindent 其中 BitAllocUsed 由 page-alloc-4g / page-alloc-64g 等 feature 决定。
+
+\subsection{初始化}
+
+在 BaseAllocator::init 中进行。要求页大小是 2 的幂，4KiB 满足条件：
+
+\begin{lstlisting}[language=Rust]
+fn init(&mut self, start: usize, size: usize) {
+    assert!(PAGE_SIZE.is_power_of_two());
 \end{lstlisting}
 
-\noindent 通过 TFTP 加载内核和设备树：
 
-\begin{lstlisting}
-tftp 0x40000000 uImage
-tftp 0x48000000 orangepi-5-plus.dtb
-bootm 0x40000000 - 0x48000000
+\noindent page allocator 只能管理完整页，不能管理半页，需要把内存区间对齐到页边界，start 向上对齐，end 向下对齐：
+\begin{lstlisting}[language=Rust]
+let end = crate::align_down(start + size, PAGE_SIZE);
+let start = crate::align_up(start, PAGE_SIZE);
 \end{lstlisting}
+
+\noindent 计算这段区域里有多少页：
+
+\begin{lstlisting}[language=Rust]
+self.total_pages = (end - start) / PAGE_SIZE;
+\end{lstlisting}
+
+\noindent 把 base 向下对齐到 1GiB 边界，使得能够支持后续最大 1GiB 对齐的连续内存分配：
+
+\begin{lstlisting}[language=Rust]
+self.base = crate::align_down(start, MAX_ALIGN_1GB);
+\end{lstlisting}
+
+\noindent 把真实地址转换成 bitmap 下标：
+
+\begin{lstlisting}[language=Rust]
+let start_idx = (start - self.base) / PAGE_SIZE;
+let end_idx = start_idx + self.total_pages;
+\end{lstlisting}
+
+\noindent 最后检查如果 bitmap 容量不够，就发生了 panic：
+
+\begin{lstlisting}[language=Rust]
+assert!(
+    end_idx <= BitAllocUsed::CAP,
+    "bitmap capacity exceeded: need {} pages but CAP is {} (start={:#x}, size={:#x})",
+    end_idx,
+    BitAllocUsed::CAP,
+    start,
+    size
+);
+\end{lstlisting}
+
+\section{实现}
+
+针对前文分析得到的两类失效机理，内存布局适配的实现包含两个核心方面：其一，将内核页分配器容量由 4GiB 扩展至 64GiB；其二，将大块 free memory 接入 byte allocator 的过程改为按 1GiB 粒度分块完成。前者用于消除 \texttt{bitmap capacity exceeded} 所对应的页框表示能力不足问题，使 page allocator 能覆盖 4GiB 以上的高地址 RAM；后者用于缓解在 8GiB 内存布局下一次性向 byte allocator 注入多 GiB 连续内存区可能诱发的初始化异常，从而保证全局堆能够稳定接管剩余可用内存。
+
+\subsection{换 page-alloc-64g}
+
+在 \texttt{/tgoskits/os/StarryOS/kernel/Cargo.toml} 中，原始配置使用 \texttt{page-alloc-4g}，其对应的 bitmap allocator 只能管理 1M 个 page，在 4KiB 页大小下最大覆盖 4GiB 地址空间。对于 Orange Pi 5 Plus 这类存在高地址 RAM 的 8GiB 板子，4GiB 以上的物理页无法被完整纳入管理范围，因此需要将该 feature 替换为 \texttt{page-alloc-64g}：
+
+\begin{lstlisting}[language=Rust]
+ax-feat = { workspace = true, features = [
+    "fp-simd",
+    "irq",
+    "uspace",
+
+    "page-alloc-64g",  // <= 从 page-alloc-4g 切换为 page-alloc-64g
+    "alloc-slab",
+
+    "multitask",
+    "task-ext",
+    "sched-rr",
+
+    "rtc",
+
+    "fs-ng-ext4",
+    "net-ng",
+] }
+\end{lstlisting}
+
+\noindent 该修改沿着 \texttt{ax-feat -> ax-alloc -> ax-allocator} 的依赖链向下传递，最终使 \texttt{bitmap.rs} 中选择的底层 bitmap 类型从：
+
+\begin{lstlisting}[language=Rust]
+type BitAllocUsed = bitmap_allocator::BitAlloc1M;
+\end{lstlisting}
+
+\noindent 切换为：
+
+\begin{lstlisting}[language=Rust]
+type BitAllocUsed = bitmap_allocator::BitAlloc16M;
+\end{lstlisting}
+
+\noindent 系统从最多管理 1M 个页框扩展为 16M 个页框。以 4KiB 页大小计算，其容量从 1M pages * 4KiB = 4GiB 提升为 16M pages * 4KiB = 64GiB
+因而前文在 \texttt{BaseAllocator::init()} 中出现的：
+
+\begin{lstlisting}[language=Rust]
+assert!(end_idx <= BitAllocUsed::CAP)
+\end{lstlisting}
+
+\noindent 不再因高地址 RAM 超出 bitmap 容量而失败，解决 page allocator 容量不足导致启动期 panic 的问题，使 4GiB 以上的物理页可以被正常表示和管理。
+
+\subsection{按 1GiB 分块加入 Byte Allocator}
+
+在 \texttt{/tgoskits/os/arceos/modules/axalloc/src/default\_impl.rs} 的目标函数 \texttt{GlobalAllocator::add\_memory()} 中。基础实现逻辑当 \texttt{axruntime} 遍历到额外的 free memory region 时，会通过 \texttt{global\_add\_memory()} 调用此函数，然后把整段内存一次性加入 \texttt{balloc}：
 
 \section{bootargs 与 rootfs}
 
 StarryOS 启动时需要通过 bootargs 指定 rootfs 位置、串口、文件系统类型等参数。典型配置如下：
 
-\begin{lstlisting}
-setenv bootargs root=/dev/mmcblk1p2 rootwait rootfstype=ext4 \
-  earlycon=uart8250,mmio32,0xfeb50000 console=ttyS2,1500000
+\begin{lstlisting}[language=Rust]
+self.balloc
+    .lock()
+    .add_memory(start_vaddr, size)
+    .map_err(Into::into)
 \end{lstlisting}
 
-\noindent 如果 rootfs 位于 SD 卡或 eMMC 的不同分区，需要根据实际设备名调整：
+\noindent 对于较小内存布局，上述实现通常可行；但在 8GiB 板子上，启动日志中可以观察到多个大块 free memory 区域，其中单段区域可能达到数 GiB。若仍然一次性将整段区域交给 byte allocator，底层堆分配器在管理跨度过大的区间时更容易出现边界、元数据组织或初始化上的问题。因此，\texttt{add\_memory()} 被重构为按 1GiB 粒度分块加入：
 
-\begin{itemize}
-  \item \texttt{/dev/mmcblk0p2}：常见于 SD 卡第二分区。
-  \item \texttt{/dev/mmcblk1p2}：常见于 eMMC 或另一块 MMC 设备。
-  \item \texttt{PARTUUID=}：更稳定，适合设备名不固定时使用。
-\end{itemize}
+\begin{lstlisting}[language=Rust]
+const MAX_BALLOC_CHUNK: usize = 0x4000_0000; // 1 GiB
 
-\section{StarryOS 启动}
+let mut balloc = self.balloc.lock();
+let mut start = start_vaddr;
+let mut remaining = size;
 
-当 \texttt{uImage} 和 \texttt{dtb} 均通过 TFTP 加载成功后，串口会进入 StarryOS 启动日志。启动成功时可以看到系统识别为 AArch64 架构，并进入 StarryOS 运行环境。
-
-\screenshot{figures/starry-arch-aarch64.png}{StarryOS 启动时串口输出}
-\screenshot{figures/starry-shell-welcome.png}{StarryOS shell 启动成功}
-
-实际调试中也遇到过存储设备初始化失败的情况，例如 eMMC 或 SD 控制器超时、命令响应失败等。这类问题会导致 rootfs 无法按预期挂载：
-
-\screenshot{figures/mmc-sd-init-failed.png}{StarryOS 启动 eMMC/SD 初始化失败}
-
-最初使用 \texttt{root=/dev/mmcblk0p2} 或 \texttt{root=/dev/mmcblk1p2} 时，设备名会受到启动顺序和驱动识别顺序影响。为提高稳定性，后续改用 \texttt{PARTUUID} 指定 rootfs：
-
-\begin{lstlisting}
-setenv bootargs root=PARTUUID=b85ecc15-abaf-1a40-947a-9f19432a6f21 \
-  rootwait rootfstype=ext4 \
-  earlycon=uart8250,mmio32,0xfeb50000 console=ttyS2,1500000
+while remaining > 0 {
+    let chunk = remaining.min(MAX_BALLOC_CHUNK);
+    balloc.add_memory(start, chunk).map_err(Into::into)?;
+    start += chunk;
+    remaining -= chunk;
+}
+Ok(())
 \end{lstlisting}
 
-\noindent 使用 \texttt{PARTUUID} 的好处是分区标识不依赖 Linux 设备枚举顺序，适合 SD/eMMC 设备名不稳定的场景。
+\noindent 其中 \texttt{0x4000\_0000} 即 1GiB，因此一段例如 4GiB 的 free memory 不再以一次调用加入，而是会被拆解为：
 
-\section{双线验证}
+\begin{lstlisting}[language=Rust]
+add_memory(1GiB)
+add_memory(1GiB)
+add_memory(1GiB)
+add_memory(1GiB)
+\end{lstlisting}
 
-为避免启动验证只依赖单一存储介质，本项目同时使用 eMMC 和 SD 卡两条路径进行了 StarryOS 启动验证。两种介质均可作为 rootfs 的承载位置，通过调整 bootargs 中的 root 参数或使用 \texttt{PARTUUID} 指定目标分区，可以分别完成 StarryOS 的挂载和进入 shell 验证。
+\noindent 这种做法并不改变系统最终可用的总内存量，只改变给 byte allocator 的粒度，这是一种更保守的初始化策略，相比一次接收一个跨度巨大的连续内存区，分块加入能显著降低单次元数据组织和边界计算的压力，从而避免由大区间带来的堆初始化异常。
 
-从实际串口交互体验看，eMMC 路径下 StarryOS 进入系统后的命令响应更快，目录查看、程序启动和基础文件访问的等待时间更短；SD 卡路径也能够完成启动验证，但在文件系统访问和命令回显上相对更慢。因此，后续调试中优先采用 eMMC 作为主要验证路径，SD 卡作为备用启动和对照验证方案。
+\subsection{实现效果}
 
-\screenshot{figures/emmc.png}{eMMc实物验证图}
+系统在开发板上的启动日志中能够继续识别并保留高地址内存区域，例如：
+
+\begin{lstlisting}
+Free 0x00000100000000 - 0x00000200000000
+Free 0x000002f0000000 - 0x00000300000000
+\end{lstlisting}
+
+\noindent 并且 StarryOS 可以从此前的 allocator panic 进一步推进到用户态启动阶段，最终成功进入 shell。
+
