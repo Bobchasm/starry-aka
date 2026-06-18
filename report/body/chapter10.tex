@@ -23,9 +23,10 @@ add_definitions(-DOBJ_CLASS_NUM=1)
 
 根据板端运行日志和当前程序配置，RKNN 推理阶段涉及的主要参数如下：
 
-\begin{longtable}{p{0.28\textwidth}p{0.25\textwidth}p{0.37\textwidth}}
+\begin{longtable}{p{0.25\textwidth}p{0.16\textwidth}p{0.50\textwidth}}
+\caption{RKNN 推理关键运行参数}\\
 \toprule
-参数 & 当前值 & 说明 \\
+\tablehead 参数 & \tablehead 当前值 & \tablehead 说明 \\
 \midrule
 模型文件 & \texttt{tennis.rknn} & 网球检测 RKNN 模型。 \\
 模型输入尺寸 & \texttt{640x640x3} & 由 RKNN context 读取，日志中显示 \texttt{w=640 h=640 ch=3}。 \\
@@ -70,7 +71,7 @@ RKNN 推理链路如下：
   \item 将检测框映射回原始图像坐标。
 \end{enumerate}
 
-\screenshot{figures/rknn-output.png}{RKNN 模型加载与输出 tensor 信息截图}
+\screenshot{figures/rknn-output.png}{RKNN 模型加载与输出 tensor 信息}
 
 \section{输出解析与后处理}
 
@@ -100,4 +101,3 @@ RKNN 推理链路如下：
   \item 平均 FPS。
   \item CPU 占用、内存占用和温度。
 \end{itemize}
-

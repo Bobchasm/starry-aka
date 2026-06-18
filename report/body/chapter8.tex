@@ -17,7 +17,7 @@
 
 为便于分阶段验证，程序提供多个测试入口：
 
-\begin{longtable}{M{0.28\textwidth}M{0.59\textwidth}}
+\begin{longtable}{M{0.15\textwidth}M{0.80\textwidth}}
 \caption{tennis 测试命令}\\
 \toprule
 \tablehead 命令 & \tablehead 作用 \\
@@ -27,10 +27,10 @@
 \tablehead 命令 & \tablehead 作用 \\
 \midrule
 \endhead
-\texttt{test-uvc} & 打开 UVC 摄像头，抓取一帧并保存为 \texttt{capture.jpg}。 \\
-\texttt{test-yolo} & 从 UVC 摄像头抓取一帧，运行 RKNN 推理并保存 \texttt{result.jpg}。 \\
-\texttt{test-image} & 从 JPEG 文件读取图片，运行 RKNN 推理并保存 \texttt{result.jpg}。 \\
-\texttt{test-motor} & 测试 UART 电机控制协议与左右轮转速指令。 \\
+\texttt{test-uvc} & 打开 UVC 摄像头，抓取一帧并保存为 \texttt{capture.jpg} \\
+\texttt{test-yolo} & 从 UVC 摄像头抓取一帧，运行 RKNN 推理并保存 \texttt{result.jpg} \\
+\texttt{test-image} & 从 JPEG 文件读取图片，运行 RKNN 推理并保存 \texttt{result.jpg} \\
+\texttt{test-motor} & 测试 UART 电机控制协议与左右轮转速指令 \\
 \bottomrule
 \end{longtable}
 
@@ -65,7 +65,7 @@ JPEG 文件
 
 \screenshot{figures/usr-bin-tennis-missing.png}{StarryOS 中 /usr/bin/tennis 尚未部署的错误}
 
-随后将 \texttt{tennis}、\texttt{tennis.rknn} 以及运行库部署到 rootfs 后，StarryOS 中可以看到：
+\noindent 随后将 \texttt{tennis}、\texttt{tennis.rknn} 以及运行库部署到 rootfs 后，StarryOS 中可以看到：
 
 \begin{lstlisting}
 /usr/bin/tennis
@@ -75,7 +75,7 @@ JPEG 文件
 
 \screenshot{figures/user-assets-deployed.png}{StarryOS 中 tennis、模型文件和运行库部署}
 
-该截图说明用户态主要资产已经迁移完成。后续运行程序时，需要确保动态库搜索路径指向项目库目录：
+\noindent 说明用户态主要资产已经迁移完成。后续运行程序时，需要确保动态库搜索路径指向项目库目录：
 
 \begin{lstlisting}
 LD_LIBRARY_PATH=/opt/starry/lib

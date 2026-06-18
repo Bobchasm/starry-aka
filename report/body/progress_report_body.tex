@@ -15,8 +15,9 @@
 进展按三条主线整理如下：
 
 \begin{longtable}{p{0.22\textwidth}p{0.35\textwidth}p{0.28\textwidth}}
+\caption{当前阶段总体进展}\\
 \toprule
-主线 & 已完成内容 & 当前状态 \\
+\tablehead 主线 & \tablehead 已完成内容 & \tablehead 当前状态 \\
 \midrule
 系统启动链路 & PC 构建 StarryOS，生成 \texttt{uImage} 和 dtb，通过 TFTP 在 RK3588 板端启动。 & 已打通基础启动流程，继续优化 rootfs 挂载稳定性。 \\
 用户态运行环境 & 准备 \texttt{/usr/bin/tennis}、\texttt{/usr/bin/uvc-fps}、\texttt{tennis.rknn} 和 \texttt{/opt/starry/lib} 动态库目录。 & 主要资产已部署，运行时库路径已明确。 \\
@@ -152,8 +153,9 @@ JPEG 测试图片
 本阶段遇到的问题并不是单一编译错误，而是涉及开发环境、板端 ABI、rootfs、启动参数和输入设备的组合问题。处理思路是先拆分链路，再逐段验证，避免在系统、库、模型和硬件之间来回猜测。
 
 \begin{longtable}{p{0.18\textwidth}p{0.25\textwidth}p{0.25\textwidth}p{0.17\textwidth}}
+\caption{关键问题处理与当前结果}\\
 \toprule
-问题 & 判断依据 & 采取方案 & 当前结果 \\
+\tablehead 问题 & \tablehead 判断依据 & \tablehead 采取方案 & \tablehead 当前结果 \\
 \midrule
 反复烧录效率低 & StarryOS 镜像仍需频繁更新，直接写入介质成本较高。 & 使用 TFTP 从 U-Boot 加载 \texttt{uImage} 和 dtb。 & 启动链路已打通。 \\
 rootfs 设备名不稳定 & MMC/SD 设备枚举顺序可能变化，写死 \texttt{/dev/mmcblkXpY} 风险较高。 & 改用 \texttt{PARTUUID} 指定 rootfs。 & 后续作为优先启动参数方案。 \\

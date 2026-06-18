@@ -42,7 +42,7 @@ bitmap page allocator 用 1 bit 表示 1 个 page，bit = 1 表示该页可用�
 
 \subsection{Bitmap Allocator}
 
-位于 /tgoskits/components/axallocator/src/bitmap.rs，allocator 是按页粒度工作：
+位于 /tgoskits/components/axallocator/src/bitmap.rs，allocator 按页粒度工作：
 
 \begin{lstlisting}[language=Rust]
 use bitmap_allocator::BitAlloc;

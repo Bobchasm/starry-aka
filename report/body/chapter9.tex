@@ -11,13 +11,11 @@ v4l2-ctl --list-devices
 v4l2-ctl -d /dev/video0 --list-formats-ext
 \end{lstlisting}
 
-\noindent 随后运行程序自带的 UVC 测试：
+\noindent 随后运行程序自带的 UVC 测试,若成功，将得到 capture.jpg。
 
 \begin{lstlisting}[language=Bash]
 ./tennis test-uvc 0
 \end{lstlisting}
-
-\noindent 若成功，将得到 capture.jpg
 
 \section{StarryOS 侧 uvc-fps}
 
