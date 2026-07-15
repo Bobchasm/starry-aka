@@ -16,6 +16,7 @@ extern crate log;
 use core::{
     ops::{Deref, DerefMut},
     ptr::NonNull,
+    time::Duration,
 };
 
 mod config;
@@ -45,6 +46,32 @@ use crate::{data::RknpuData, registers::RknpuCore};
 const VERSION_MAJOR: u32 = 0;
 const VERSION_MINOR: u32 = 9;
 const VERSION_PATCH: u32 = 8;
+
+/// Stable event extracted from an RKNPU interrupt.
+///
+/// The portable driver reports what happened. Platform/OS glue decides how to
+/// wake a blocked task or schedule follow-up work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RknpuIrqEvent {
+    pub core_idx: usize,
+    pub status: u32,
+}
+
+/// OS-provided completion waiting capability.
+///
+/// `prepare` is called immediately before a job is submitted, so an old event
+/// cannot be mistaken for the new job's completion. `wait` may block the
+/// current task and must return the interrupt status or a timeout/error.
+pub trait RknpuCompletionWait {
+    fn prepare(&self, core_idx: usize);
+
+    fn wait(
+        &self,
+        core_idx: usize,
+        expected_status: u32,
+        timeout: Duration,
+    ) -> Result<u32, RknpuError>;
+}
 
 const fn version(major: u32, minor: u32, patch: u32) -> u32 {
     major * 10000 + minor * 100 + patch
@@ -351,18 +378,27 @@ impl Rknpu {
     }
 
     pub fn new_irq_handler(&self, core_idx: usize) -> RknpuIrqHandler {
-        RknpuIrqHandler(self.base[core_idx].clone())
+        RknpuIrqHandler {
+            core_idx,
+            core: self.base[core_idx].clone(),
+        }
     }
 }
 
-pub struct RknpuIrqHandler(RknpuCore);
+pub struct RknpuIrqHandler {
+    core_idx: usize,
+    core: RknpuCore,
+}
 
 unsafe impl Send for RknpuIrqHandler {}
 unsafe impl Sync for RknpuIrqHandler {}
 
 impl RknpuIrqHandler {
-    pub fn handle(&self) -> u32 {
-        self.0.handle_interrupt()
+    pub fn handle(&self) -> RknpuIrqEvent {
+        RknpuIrqEvent {
+            core_idx: self.core_idx,
+            status: self.core.handle_interrupt(),
+        }
     }
 }
 

@@ -1,9 +1,10 @@
-use core::hint::spin_loop;
+use core::{hint::spin_loop, time::Duration};
 
 use tock_registers::interfaces::Readable;
 
 use crate::{
-    JobMode, Rknpu, RknpuError, RknpuTask, SubmitBase, SubmitRef, registers::rknpu_fuzz_status,
+    JobMode, Rknpu, RknpuCompletionWait, RknpuError, RknpuTask, SubmitBase, SubmitRef,
+    registers::rknpu_fuzz_status,
 };
 
 /// 子核心任务索引结构体
@@ -177,6 +178,26 @@ impl Rknpu {
     //     Ok(())
     // }
     pub fn submit_ioctrl(&mut self, args: &mut RknpuSubmit) -> Result<(), RknpuError> {
+        self.submit_ioctrl_inner(args, None)
+    }
+
+    /// Submit work and use an OS-provided wait capability for completion.
+    ///
+    /// This keeps task blocking/wakeup APIs out of the portable driver while
+    /// allowing kernels to replace the polling fallback with IRQ-driven waits.
+    pub fn submit_ioctrl_with_completion(
+        &mut self,
+        args: &mut RknpuSubmit,
+        completion: &dyn RknpuCompletionWait,
+    ) -> Result<(), RknpuError> {
+        self.submit_ioctrl_inner(args, Some(completion))
+    }
+
+    fn submit_ioctrl_inner(
+        &mut self,
+        args: &mut RknpuSubmit,
+        completion: Option<&dyn RknpuCompletionWait>,
+    ) -> Result<(), RknpuError> {
         self.gem.comfirm_write_all()?;
 
         if args.flags & 1 << 1 > 0 {
@@ -207,7 +228,7 @@ impl Rknpu {
                 continue;
             }
             debug!("Submitting subcore task index: {}", idx);
-            let submitted_tasks = self.submit_one(idx, args)?;
+            let submitted_tasks = self.submit_one(idx, args, completion)?;
             completed_tasks = completed_tasks.saturating_add(submitted_tasks);
             debug!(
                 "Submitted {} tasks for subcore index {}",
@@ -231,7 +252,12 @@ impl Rknpu {
 
         Ok(())
     }
-    fn submit_one(&mut self, idx: usize, args: &mut RknpuSubmit) -> Result<usize, RknpuError> {
+    fn submit_one(
+        &mut self,
+        idx: usize,
+        args: &mut RknpuSubmit,
+        completion: Option<&dyn RknpuCompletionWait>,
+    ) -> Result<usize, RknpuError> {
         let task_ptr = args.task_obj_addr as *mut RknpuTask;
         let subcore = &args.subcore_task[idx];
 
@@ -257,49 +283,58 @@ impl Rknpu {
                 regcmd_base_addr: submit_tasks[0].regcmd_addr as _,
             };
             debug!("Submit {task_number} jobs: {job:#x?}");
-            let mut clear_count: u64 = 0;
-            while self.base[idx].handle_interrupt() != 0 {
-                clear_count += 1;
-                if clear_count.is_multiple_of(1_000_000) {
-                    warn!(
-                        "rknpu submit_one: stuck clearing interrupts, cleared {} times",
-                        clear_count
-                    );
-                }
-                spin_loop();
+            // Clear a stale hardware status before arming the software event.
+            // `prepare` must happen before submit_pc to avoid a lost wakeup if
+            // the NPU completes immediately after the command is issued.
+            self.base[idx].handle_interrupt();
+            if let Some(completion) = completion {
+                completion.prepare(idx);
             }
             debug!("Pending interrupts cleared, submitting PC job...");
-            self.base[idx].submit_pc(&self.data, &job).unwrap();
+            self.base[idx].submit_pc(&self.data, &job)?;
             debug!(
                 "PC job submitted, waiting for completion (int_mask={:#x})...",
                 job.base.int_mask
             );
-            let int_status;
-            // Wait for completion
-            let mut wait_count: u64 = 0;
-            loop {
-                let status = self.base[idx].pc().interrupt_status.get();
-                let status = rknpu_fuzz_status(status);
-
-                if status & job.base.int_mask > 0 {
-                    int_status = job.base.int_mask & status;
-                    break;
-                }
-                if status != 0 {
+            let int_status = if let Some(completion) = completion {
+                let timeout_ms = if args.timeout == 0 {
+                    5_000
+                } else {
+                    args.timeout
+                };
+                let status = completion.wait(
+                    idx,
+                    job.base.int_mask,
+                    Duration::from_millis(timeout_ms.into()),
+                )?;
+                if status & job.base.int_mask == 0 {
                     warn!(
                         "Unexpected interrupt status: {:#x}, int_mask={:#x}",
                         status, job.base.int_mask
                     );
                     return Err(RknpuError::TaskError);
                 }
-                wait_count += 1;
-                if wait_count.is_multiple_of(1_000_000) {
-                    warn!(
-                        "rknpu submit_one: still waiting, int_status=0x{:x}, polled {} times",
-                        status, wait_count
-                    );
+                status & job.base.int_mask
+            } else {
+                // Portable fallback for bare tests and kernels that have not
+                // installed an IRQ-backed completion waiter.
+                loop {
+                    let status = self.base[idx].pc().interrupt_status.get();
+                    let status = rknpu_fuzz_status(status);
+
+                    if status & job.base.int_mask > 0 {
+                        break job.base.int_mask & status;
+                    }
+                    if status != 0 {
+                        warn!(
+                            "Unexpected interrupt status: {:#x}, int_mask={:#x}",
+                            status, job.base.int_mask
+                        );
+                        return Err(RknpuError::TaskError);
+                    }
+                    spin_loop();
                 }
-            }
+            };
             self.base[idx].pc().clean_interrupts();
             debug!("Job completed");
             submit_tasks.last_mut().unwrap().int_status = int_status;

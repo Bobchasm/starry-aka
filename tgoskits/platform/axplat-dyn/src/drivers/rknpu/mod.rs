@@ -48,9 +48,33 @@ fn probe(info: FdtInfo<'_>, plat_dev: PlatformDevice) -> Result<(), OnProbeError
 
     let dma = DeviceDma::new(u32::MAX as u64, &DMA);
     let npu = Rknpu::new(&base_regs, config, dma);
+
+    let irq_lines = info
+        .interrupts()
+        .iter()
+        .filter_map(|interrupt| decode_irq_cells(&interrupt.specifier))
+        .zip(0..base_regs.len())
+        .map(|(irq_num, core_idx)| (irq_num, npu.new_irq_handler(core_idx)))
+        .collect();
+    crate::rknpu::init_irq_runtime(irq_lines).map_err(|err| {
+        OnProbeError::other(alloc::format!("failed to prepare RKNPU IRQs: {err:?}"))
+    })?;
+
     plat_dev.register(npu);
     info!("NPU registered successfully");
     Ok(())
+}
+
+fn decode_irq_cells(specifier: &[u32]) -> Option<usize> {
+    match specifier {
+        [irq] => Some(*irq as usize),
+        [kind, irq, ..] => match *kind {
+            0 => Some(*irq as usize + 32),
+            1 => Some(*irq as usize + 16),
+            _ => Some(*irq as usize),
+        },
+        _ => None,
+    }
 }
 
 fn enable_pm() {

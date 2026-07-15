@@ -117,8 +117,8 @@ mod tests {
         let irq_ref = node.interrupts().into_iter().next().unwrap();
         let irq_id = IrqId::from(gic_irq_id(&irq_ref.specifier));
         register_handler(irq_id, move || {
-            let status = irq_handler0.handle();
-            IRQ_STATUS.store(status, core::sync::atomic::Ordering::SeqCst);
+            let event = irq_handler0.handle();
+            IRQ_STATUS.store(event.status, core::sync::atomic::Ordering::SeqCst);
         });
 
         rknpu

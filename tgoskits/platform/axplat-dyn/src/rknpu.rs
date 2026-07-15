@@ -1,7 +1,22 @@
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
+
 pub use rockchip_npu::{
-    RknpuAction,
+    RknpuAction, RknpuCompletionWait, RknpuError, RknpuIrqEvent,
     ioctrl::{RknpuMemCreate, RknpuMemMap, RknpuMemSync, RknpuSubmit},
 };
+use spin::Once;
+
+type IrqHandler = fn(usize);
+type IrqRegister = fn(usize, IrqHandler) -> bool;
+type IrqNotify = fn(RknpuIrqEvent);
+
+struct RknpuIrqRuntime {
+    lines: Vec<(usize, rockchip_npu::RknpuIrqHandler)>,
+}
+
+static IRQ_RUNTIME: Once<RknpuIrqRuntime> = Once::new();
+static IRQ_NOTIFY: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -20,6 +35,63 @@ pub fn obj_addr_and_size(handle: u32) -> Result<(usize, usize), Error> {
 
 pub fn submit(args: &mut RknpuSubmit) -> Result<(), Error> {
     with_npu(|npu| npu.submit_ioctrl(args).map_err(|_| Error::InvalidData))
+}
+
+pub fn submit_with_completion(
+    args: &mut RknpuSubmit,
+    completion: &dyn RknpuCompletionWait,
+) -> Result<(), Error> {
+    with_npu(|npu| {
+        npu.submit_ioctrl_with_completion(args, completion)
+            .map_err(|_| Error::InvalidData)
+    })
+}
+
+/// Install the OS IRQ registration and wakeup hooks.
+///
+/// Probe code owns the mapped register handlers; StarryOS supplies the actual
+/// IRQ table registration and task-wakeup callback.
+pub fn install_irq_handlers(register: IrqRegister, notify: IrqNotify) -> Result<(), Error> {
+    let runtime = IRQ_RUNTIME.get().ok_or(Error::NotFound)?;
+    IRQ_NOTIFY.store(notify as usize, Ordering::Release);
+
+    for (irq_num, _) in &runtime.lines {
+        if !register(*irq_num, rknpu_irq_handler) {
+            IRQ_NOTIFY.store(0, Ordering::Release);
+            return Err(Error::Busy);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn init_irq_runtime(
+    lines: Vec<(usize, rockchip_npu::RknpuIrqHandler)>,
+) -> Result<(), Error> {
+    if lines.is_empty() {
+        return Err(Error::NotFound);
+    }
+    IRQ_RUNTIME.call_once(|| RknpuIrqRuntime { lines });
+    Ok(())
+}
+
+fn rknpu_irq_handler(irq_num: usize) {
+    let Some(runtime) = IRQ_RUNTIME.get() else {
+        return;
+    };
+    let Some((_, handler)) = runtime.lines.iter().find(|(irq, _)| *irq == irq_num) else {
+        return;
+    };
+
+    let event = handler.handle();
+    if event.status == 0 {
+        return;
+    }
+
+    let notify = IRQ_NOTIFY.load(Ordering::Acquire);
+    if notify != 0 {
+        let notify: IrqNotify = unsafe { core::mem::transmute(notify) };
+        notify(event);
+    }
 }
 
 pub fn mem_create(args: &mut RknpuMemCreate) -> Result<(), Error> {
