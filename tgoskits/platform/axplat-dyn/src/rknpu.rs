@@ -9,6 +9,7 @@ use spin::Once;
 
 type IrqHandler = fn(usize);
 type IrqRegister = fn(usize, IrqHandler) -> bool;
+type IrqUnregister = fn(usize) -> Option<IrqHandler>;
 type IrqNotify = fn(RknpuIrqEvent);
 
 struct RknpuIrqRuntime {
@@ -22,7 +23,7 @@ static IRQ_NOTIFY: AtomicUsize = AtomicUsize::new(0);
 pub enum Error {
     NotFound,
     Busy,
-    InvalidData,
+    Driver(RknpuError),
 }
 
 pub fn is_available() -> bool {
@@ -34,7 +35,7 @@ pub fn obj_addr_and_size(handle: u32) -> Result<(usize, usize), Error> {
 }
 
 pub fn submit(args: &mut RknpuSubmit) -> Result<(), Error> {
-    with_npu(|npu| npu.submit_ioctrl(args).map_err(|_| Error::InvalidData))
+    with_npu(|npu| npu.submit_ioctrl(args).map_err(Error::Driver))
 }
 
 pub fn submit_with_completion(
@@ -43,7 +44,7 @@ pub fn submit_with_completion(
 ) -> Result<(), Error> {
     with_npu(|npu| {
         npu.submit_ioctrl_with_completion(args, completion)
-            .map_err(|_| Error::InvalidData)
+            .map_err(Error::Driver)
     })
 }
 
@@ -51,15 +52,24 @@ pub fn submit_with_completion(
 ///
 /// Probe code owns the mapped register handlers; StarryOS supplies the actual
 /// IRQ table registration and task-wakeup callback.
-pub fn install_irq_handlers(register: IrqRegister, notify: IrqNotify) -> Result<(), Error> {
+pub fn install_irq_handlers(
+    register: IrqRegister,
+    unregister: IrqUnregister,
+    notify: IrqNotify,
+) -> Result<(), Error> {
     let runtime = IRQ_RUNTIME.get().ok_or(Error::NotFound)?;
     IRQ_NOTIFY.store(notify as usize, Ordering::Release);
 
+    let mut registered_count = 0;
     for (irq_num, _) in &runtime.lines {
         if !register(*irq_num, rknpu_irq_handler) {
+            for (registered_irq, _) in runtime.lines[..registered_count].iter().rev() {
+                let _ = unregister(*registered_irq);
+            }
             IRQ_NOTIFY.store(0, Ordering::Release);
             return Err(Error::Busy);
         }
+        registered_count += 1;
     }
     Ok(())
 }
@@ -95,23 +105,23 @@ fn rknpu_irq_handler(irq_num: usize) {
 }
 
 pub fn mem_create(args: &mut RknpuMemCreate) -> Result<(), Error> {
-    with_npu(|npu| npu.create(args).map_err(|_| Error::InvalidData))
+    with_npu(|npu| npu.create(args).map_err(Error::Driver))
 }
 
 pub fn mem_sync(args: &mut RknpuMemSync) -> Result<(), Error> {
-    with_npu(|npu| npu.mem_sync(args).map_err(|_| Error::InvalidData))
+    with_npu(|npu| npu.mem_sync(args).map_err(Error::Driver))
 }
 
 pub fn mem_map_offset(handle: u32) -> Result<u64, Error> {
     with_npu(|npu| {
         npu.get_phys_addr_and_size(handle)
             .map(|_| (handle as u64) << 12)
-            .ok_or(Error::InvalidData)
+            .ok_or(Error::Driver(RknpuError::InvalidHandle))
     })
 }
 
 pub fn action(flags: RknpuAction) -> Result<u32, Error> {
-    with_npu(|npu| npu.action(flags).map_err(|_| Error::InvalidData))
+    with_npu(|npu| npu.action(flags).map_err(Error::Driver))
 }
 
 fn with_npu<F, R>(f: F) -> Result<R, Error>

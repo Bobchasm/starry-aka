@@ -262,20 +262,24 @@ mod tests {
 
         let mut job = Submit::new(npu.dma(), vec![Operation::MatMulu8(npu_matmul)]);
 
-        let bstatus = npu.handle_interrupt0();
+        npu.handle_interrupt0();
+        IRQ_STATUS.store(0, core::sync::atomic::Ordering::Release);
 
         npu.submit(&mut job).unwrap();
 
         info!("Submitted matmul job to NPU");
+        // This bare-metal test is an IRQ delivery smoke test. StarryOS task
+        // blocking/wakeup is validated through the /dev/rknpu ioctl path.
+        let deadline = since_boot() + Duration::from_secs(5);
         loop {
-            spin_delay(Duration::from_millis(500));
-            let status = IRQ_STATUS.load(core::sync::atomic::Ordering::SeqCst);
+            let status = IRQ_STATUS.load(core::sync::atomic::Ordering::Acquire);
 
-            // let status = npu.handle_interrupt0();
-            if status != bstatus {
+            if status != 0 {
                 info!("NPU interrupt status after matmul: 0x{:x}", status);
                 break;
             }
+            assert!(since_boot() < deadline, "timed out waiting for NPU IRQ");
+            spin_loop();
         }
 
         let Operation::MatMulu8(val) = &job.tasks[0];
@@ -326,13 +330,6 @@ mod tests {
             [1, num, ..] => *num as usize + 16,
             [kind, ..] => panic!("unsupported GIC interrupt specifier type: {kind}"),
             [] => panic!("empty interrupt specifier"),
-        }
-    }
-
-    fn spin_delay(duration: Duration) {
-        let deadline = since_boot() + duration;
-        while since_boot() < deadline {
-            spin_loop();
         }
     }
 }

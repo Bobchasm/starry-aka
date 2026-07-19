@@ -4,7 +4,7 @@ use core::{
     convert::TryFrom,
     ffi::{CStr, c_char, c_ulong},
     mem,
-    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    sync::atomic::{AtomicU8, AtomicU32, Ordering},
     task::Context,
     time::Duration,
 };
@@ -15,7 +15,7 @@ use ax_memory_addr::PhysAddrRange;
 use ax_task::WaitQueue;
 use axfs_ng_vfs::{DeviceId, NodeFlags, VfsError, VfsResult};
 use axplat_dyn::rknpu::{
-    self, RknpuAction, RknpuCompletionWait, RknpuIrqEvent, RknpuMemCreate, RknpuMemMap,
+    self, RknpuAction, RknpuCompletionWait, RknpuError, RknpuIrqEvent, RknpuMemCreate, RknpuMemMap,
     RknpuMemSync, RknpuSubmit,
 };
 use axpoll::{IoEvents, Pollable};
@@ -42,7 +42,10 @@ const DRM1_DATE: &CStr = c"20240828";
 const DRM1_DESC: &CStr = c"RKNPU driver";
 
 const RKNPU_CORE_COUNT: usize = 3;
-static RKNPU_IRQ_INSTALLED: AtomicBool = AtomicBool::new(false);
+const RKNPU_IRQ_UNINSTALLED: u8 = 0;
+const RKNPU_IRQ_INSTALLING: u8 = 1;
+const RKNPU_IRQ_INSTALLED: u8 = 2;
+static RKNPU_IRQ_STATE: AtomicU8 = AtomicU8::new(RKNPU_IRQ_UNINSTALLED);
 static RKNPU_IRQ_STATUS: [AtomicU32; RKNPU_CORE_COUNT] =
     [const { AtomicU32::new(0) }; RKNPU_CORE_COUNT];
 static RKNPU_WAIT_QUEUES: [WaitQueue; RKNPU_CORE_COUNT] =
@@ -87,26 +90,40 @@ fn rknpu_irq_notify(event: RknpuIrqEvent) {
         return;
     };
     status.fetch_or(event.status, Ordering::AcqRel);
-    RKNPU_WAIT_QUEUES[event.core_idx].notify_all(false);
+    RKNPU_WAIT_QUEUES[event.core_idx].notify_one(false);
 }
 
-fn install_rknpu_irq_handlers() {
-    if RKNPU_IRQ_INSTALLED.load(Ordering::Acquire) {
-        return;
+fn install_rknpu_irq_handlers() -> Result<(), rknpu::Error> {
+    match RKNPU_IRQ_STATE.compare_exchange(
+        RKNPU_IRQ_UNINSTALLED,
+        RKNPU_IRQ_INSTALLING,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        Ok(_) => {}
+        Err(RKNPU_IRQ_INSTALLED) => return Ok(()),
+        Err(_) => return Err(rknpu::Error::Busy),
     }
-    match rknpu::install_irq_handlers(ax_hal::irq::register, rknpu_irq_notify) {
-        Ok(()) => RKNPU_IRQ_INSTALLED.store(true, Ordering::Release),
-        Err(err) => warn!("failed to install RKNPU IRQ handlers, falling back to polling: {err:?}"),
+
+    match rknpu::install_irq_handlers(
+        ax_hal::irq::register,
+        ax_hal::irq::unregister,
+        rknpu_irq_notify,
+    ) {
+        Ok(()) => {
+            RKNPU_IRQ_STATE.store(RKNPU_IRQ_INSTALLED, Ordering::Release);
+            Ok(())
+        }
+        Err(err) => {
+            RKNPU_IRQ_STATE.store(RKNPU_IRQ_UNINSTALLED, Ordering::Release);
+            Err(err)
+        }
     }
 }
 
 fn submit_rknpu(args: &mut RknpuSubmit) -> Result<(), rknpu::Error> {
-    install_rknpu_irq_handlers();
-    if RKNPU_IRQ_INSTALLED.load(Ordering::Acquire) {
-        rknpu::submit_with_completion(args, &STARRY_RKNPU_COMPLETION)
-    } else {
-        rknpu::submit(args)
-    }
+    install_rknpu_irq_handlers()?;
+    rknpu::submit_with_completion(args, &STARRY_RKNPU_COMPLETION)
 }
 
 /// Device ID for /dev/dri/card1
@@ -167,7 +184,9 @@ pub struct Card1;
 impl Card1 {
     /// Creates a new /dev/dri/card1 device.
     pub fn new() -> Card1 {
-        install_rknpu_irq_handlers();
+        if let Err(err) = install_rknpu_irq_handlers() {
+            warn!("failed to install RKNPU IRQ handlers: {err:?}");
+        }
         Self
     }
 }
@@ -323,8 +342,25 @@ fn exported_gem_buffer(handle: u32) -> AxResult<ExportedGemBuffer> {
 fn map_rknpu_err(err: rknpu::Error) -> VfsError {
     match err {
         rknpu::Error::NotFound => VfsError::NotFound,
-        rknpu::Error::Busy => VfsError::AlreadyExists,
-        rknpu::Error::InvalidData => VfsError::InvalidData,
+        rknpu::Error::Busy => VfsError::ResourceBusy,
+        rknpu::Error::Driver(err) => match err {
+            RknpuError::InvalidParameter | RknpuError::InvalidHandle => VfsError::InvalidInput,
+            RknpuError::Timeout => VfsError::TimedOut,
+            RknpuError::OutOfMemory => VfsError::NoMemory,
+            RknpuError::NotSupported => VfsError::OperationNotSupported,
+            RknpuError::DeviceBusy => VfsError::ResourceBusy,
+            RknpuError::TryAgain => VfsError::WouldBlock,
+            RknpuError::Interrupted => VfsError::Interrupted,
+            RknpuError::PermissionDenied => VfsError::PermissionDenied,
+            RknpuError::DeviceNotReady => VfsError::NoSuchDevice,
+            RknpuError::DeviceError
+            | RknpuError::HardwareFault
+            | RknpuError::IommuError
+            | RknpuError::DmaError
+            | RknpuError::TaskError
+            | RknpuError::MemoryError
+            | RknpuError::InternalError => VfsError::Io,
+        },
     }
 }
 

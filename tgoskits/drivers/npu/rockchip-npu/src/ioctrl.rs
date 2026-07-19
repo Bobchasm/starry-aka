@@ -198,11 +198,16 @@ impl Rknpu {
         args: &mut RknpuSubmit,
         completion: Option<&dyn RknpuCompletionWait>,
     ) -> Result<(), RknpuError> {
-        self.gem.comfirm_write_all()?;
-
-        if args.flags & 1 << 1 > 0 {
-            debug!("Nonblock task");
+        let mode = JobMode::from_bits_retain(args.flags);
+        if mode.contains(JobMode::NONBLOCK) {
+            warn!("Non-blocking RKNPU submission is not implemented");
+            return Err(RknpuError::NotSupported);
         }
+        if args.task_obj_addr == 0 {
+            return Err(RknpuError::InvalidParameter);
+        }
+
+        self.gem.comfirm_write_all()?;
 
         let first_subcore = args
             .subcore_task
@@ -248,7 +253,9 @@ impl Rknpu {
                 .try_into()
                 .map_err(|_| RknpuError::InvalidParameter)?
         };
-        args.hw_elapse_time = (args.timeout / 2) as _;
+        // The portable driver has no clock capability. Do not report a
+        // fabricated duration; OS glue may fill this with a measured value.
+        args.hw_elapse_time = 0;
 
         Ok(())
     }
@@ -258,11 +265,17 @@ impl Rknpu {
         args: &mut RknpuSubmit,
         completion: Option<&dyn RknpuCompletionWait>,
     ) -> Result<usize, RknpuError> {
+        if idx >= self.base.len() {
+            return Err(RknpuError::InvalidParameter);
+        }
+
         let task_ptr = args.task_obj_addr as *mut RknpuTask;
         let subcore = &args.subcore_task[idx];
 
         let mut task_iter = subcore.task_start as usize;
-        let task_iter_end = task_iter + subcore.task_number as usize;
+        let task_iter_end = task_iter
+            .checked_add(subcore.task_number as usize)
+            .ok_or(RknpuError::InvalidParameter)?;
         let max_submit_number = self.data.max_submit_number as usize;
 
         while task_iter < task_iter_end {
@@ -282,6 +295,9 @@ impl Rknpu {
                 task_number,
                 regcmd_base_addr: submit_tasks[0].regcmd_addr as _,
             };
+            if job.base.int_mask == 0 {
+                return Err(RknpuError::InvalidParameter);
+            }
             debug!("Submit {task_number} jobs: {job:#x?}");
             // Clear a stale hardware status before arming the software event.
             // `prepare` must happen before submit_pc to avoid a lost wakeup if
