@@ -122,6 +122,82 @@ sudo rkdeveloptool cs 1
 
 ### 2.2.1 网络
 
+#### 推荐：一次配置，开机自动生效
+
+完整的首次配置、日常开机顺序、脚本功能和故障排查见 [`board-startup-guide.md`](board-startup-guide.md)。
+
+仓库根目录提供了两个脚本。它们通过 NetworkManager 保存持久连接配置，避免每次重启后重复执行 `ip addr flush/add`。默认网络固定为：
+
+- PC 有线口：`192.168.1.100/24`
+- 板端 Linux：`192.168.1.101/24`
+- 板端网关：`192.168.1.100`（PC 通过 NetworkManager `shared` 模式共享外网）
+
+第一次在 PC Linux 上执行：
+
+```bash
+cd /path/to/project3136859-381631
+chmod +x scripts/board-net-*.sh
+
+# 只有一个有线网卡时会自动识别
+./scripts/board-net-host.sh install
+
+# 有多个有线网卡时明确指定连接板子的网口
+HOST_IFACE=enp4s0 ./scripts/board-net-host.sh install
+```
+
+第一次在板端 Linux 本地或串口终端执行（若板子当前已经能 SSH，也可以先传过去）：
+
+```bash
+# PC 端（可选）
+scp scripts/board-net-device.sh orangepi@192.168.1.101:/home/orangepi/
+
+# 板端
+chmod +x board-net-device.sh
+./board-net-device.sh install
+
+# 板端存在多个有线网卡时：
+BOARD_IFACE=enP3p49s0 ./board-net-device.sh install
+```
+
+两边的连接配置都会设置为 `autoconnect`，正常情况下以后开机无需再输入配置 IP 的命令。PC 端日常需要启动/检查 TFTP 时，只需：
+
+```bash
+./scripts/board-net-host.sh start
+```
+
+其他常用命令：
+
+```bash
+./scripts/board-net-host.sh status  # 查看 PC 网卡、TFTP 和板子连通性
+./scripts/board-net-host.sh ssh     # 自动拉起网络后 SSH 到板子
+```
+
+脚本不会猜测多个有线网卡中的哪一个连接板子；检测到歧义时会列出网卡名，按提示设置 `HOST_IFACE` 或 `BOARD_IFACE` 即可。若之前已经按下文的临时方式配置过 IP，不需要手工清理，NetworkManager 激活新连接时会接管配置。
+
+#### U-Boot 参数也只配置一次
+
+进入 U-Boot 后执行一次以下命令，将 TFTP 启动流程保存为 `starry_boot`：
+
+```bash
+pci enum
+setenv ethact eth1
+setenv ipaddr 192.168.1.101
+setenv serverip 192.168.1.100
+setenv netmask 255.255.255.0
+setenv starry_boot 'pci enum; setenv ethact eth1; tftp 0x40000000 uImage; tftp 0x48000000 orangepi-5-plus.dtb; bootm 0x40000000 - 0x48000000'
+saveenv
+```
+
+以后进入 U-Boot 后只需要：
+
+```bash
+run starry_boot
+```
+
+先保留这一条手动选择，避免覆盖板子原有的 Linux 默认启动项。确认每次都要直接进入 StarryOS 后，才可执行 `setenv bootcmd 'run starry_boot'; saveenv` 实现完全自动启动；恢复原系统前需要还原原来的 `bootcmd`。
+
+#### 临时配置（仅用于排障）
+
 **Windows 操作**
 
 win上操作：
@@ -334,23 +410,24 @@ cp ~/tftpboot/uImage /mnt/g/os/tftpboot/
 cp ~/tftpboot/orangepi-5-plus.dtb /mnt/g/os/tftpboot/
 ```
 
-3.把构建产物通过tftp弄到板子(关本机代理、接网线)
+3.把构建产物通过tftp弄到板子（接网线）
 
 打开电源，当板子上出现 `Hit any key to stop autoboot` 时按任意键进入uboot (反正摁下电源键马上回车)
 
-然后板子中uboot设置：
+如果已经按 2.2.1 节执行过一次 `saveenv`，直接运行保存的启动命令：
 
-```markdown
-setenv ethact eth1
-setenv ipaddr 192.168.137.2
-setenv serverip 192.168.137.1  # 本机的wlan ip (和上面那个要在同一网段)
-setenv netmask 255.255.255.0
+```bash
+run starry_boot
 ```
 
-可以尝试ping本机
+尚未保存时，临时配置统一使用 PC 有线口和板子的固定地址：
 
-```markdown
-ping 192.168.137.1
+```bash
+setenv ethact eth1
+setenv ipaddr 192.168.1.101
+setenv serverip 192.168.1.100
+setenv netmask 255.255.255.0
+ping 192.168.1.100
 ```
 
 加载内核，等待，最后会出现bash，可以输入命令进入StarryOS
