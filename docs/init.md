@@ -81,15 +81,10 @@ sudo apt  install network-manager
 **方式一：MASKROM**
 
 1. 开发板断电
-  
 2. 按住 MASKROM 键
-  
 3. 上电
-  
 4. 等待 2 秒
-  
 5. 松开 MASKROM 键
-  
 
 ```bash
 # win powershell admin

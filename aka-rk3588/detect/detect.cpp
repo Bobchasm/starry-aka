@@ -49,6 +49,67 @@ void detect_deinit(rknn_app_context_t* ctx)
     release_yolov8_model(ctx);
 }
 
+int detect_run_npu_once(rknn_app_context_t* ctx,
+                        const uint8_t* input_data, size_t input_size,
+                        bool* output_valid)
+{
+    if (output_valid) *output_valid = false;
+    if (!ctx || !input_data || input_size == 0 || ctx->io_num.n_output == 0) {
+        return -1;
+    }
+
+    rknn_input input;
+    memset(&input, 0, sizeof(input));
+    input.index = 0;
+    input.type = RKNN_TENSOR_UINT8;
+    input.fmt = RKNN_TENSOR_NHWC;
+    input.size = static_cast<uint32_t>(input_size);
+    input.buf = const_cast<uint8_t*>(input_data);
+
+    int ret = rknn_inputs_set(ctx->rknn_ctx, 1, &input);
+    if (ret < 0) {
+        fprintf(stderr, "[detect] rknn_inputs_set %d\n", ret);
+        return ret;
+    }
+
+    ret = rknn_run(ctx->rknn_ctx, nullptr);
+    if (ret < 0) {
+        fprintf(stderr, "[detect] rknn_run %d\n", ret);
+        return ret;
+    }
+
+    const uint32_t output_count = ctx->io_num.n_output;
+    std::vector<rknn_output> outputs(output_count);
+    memset(outputs.data(), 0, outputs.size() * sizeof(outputs[0]));
+    for (uint32_t i = 0; i < output_count; i++) {
+        outputs[i].index = i;
+        outputs[i].want_float = 0;
+    }
+
+    ret = rknn_outputs_get(ctx->rknn_ctx, output_count, outputs.data(), nullptr);
+    if (ret < 0) {
+        fprintf(stderr, "[detect] rknn_outputs_get %d\n", ret);
+        return ret;
+    }
+
+    bool valid = true;
+    for (const rknn_output& output : outputs) {
+        if (!output.buf || output.size == 0) {
+            valid = false;
+            break;
+        }
+    }
+
+    const int release_ret =
+        rknn_outputs_release(ctx->rknn_ctx, output_count, outputs.data());
+    if (release_ret < 0) {
+        fprintf(stderr, "[detect] rknn_outputs_release %d\n", release_ret);
+        return release_ret;
+    }
+    if (output_valid) *output_valid = valid;
+    return valid ? 0 : -1;
+}
+
 // ── Inference ─────────────────────────────────────────────────────────────────
 // rgb_data : RGB888 letterboxed to model_w×model_h by decode_mjpeg().
 // pad_x/y  : pixel offset added during letterbox.

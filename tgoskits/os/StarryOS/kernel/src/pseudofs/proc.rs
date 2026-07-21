@@ -787,6 +787,12 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
         }),
     );
 
+    #[cfg(all(feature = "rknpu", not(any(windows, unix))))]
+    root.add(
+        "rknpu_stats",
+        SimpleFile::new_regular(fs.clone(), || Ok(super::dev::rknpu_stats())),
+    );
+
     root.add("sys", {
         let mut sys = DirMapping::new();
 

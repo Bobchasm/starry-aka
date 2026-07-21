@@ -14,6 +14,7 @@
 #include <sys/time.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <limits.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -339,6 +340,85 @@ static int cmd_test_yolo(const char* model_path, int uvc_index)
     return 0;
 }
 
+// ── test-npu: synthetic input loop, no camera or motor required ─────────────
+static int cmd_test_npu(const char* model_path, int iterations)
+{
+    if (iterations <= 0) {
+        LOGE("iterations must be a positive integer");
+        return 1;
+    }
+
+    rknn_app_context_t rknn_ctx;
+    if (detect_init(model_path, &rknn_ctx) != 0) {
+        LOGE("Failed to load model: %s", model_path);
+        return 1;
+    }
+
+    const int model_w = rknn_ctx.model_width;
+    const int model_h = rknn_ctx.model_height;
+    const int channels = rknn_ctx.model_channel;
+    if (model_w <= 0 || model_h <= 0 || channels <= 0) {
+        LOGE("Invalid model input shape: %dx%dx%d", model_w, model_h, channels);
+        detect_deinit(&rknn_ctx);
+        return 1;
+    }
+
+    const size_t input_size =
+        static_cast<size_t>(model_w) * model_h * channels;
+    std::vector<uint8_t> input(input_size, 114);
+
+    int success = 0;
+    int failed = 0;
+    bool all_outputs_valid = true;
+    long long total_us = 0;
+    long long min_us = LLONG_MAX;
+    long long max_us = 0;
+
+    LOGI("Synthetic NPU test: model=%s input=%dx%dx%d iterations=%d",
+         model_path, model_w, model_h, channels, iterations);
+
+    for (int i = 0; i < iterations; i++) {
+        input[static_cast<size_t>(i) % input.size()] =
+            static_cast<uint8_t>((114 + i) & 0xff);
+
+        struct timeval start, end;
+        gettimeofday(&start, nullptr);
+        bool output_valid = false;
+        const int ret =
+            detect_run_npu_once(&rknn_ctx, input.data(), input.size(), &output_valid);
+        gettimeofday(&end, nullptr);
+
+        const long long elapsed_us =
+            static_cast<long long>(end.tv_sec - start.tv_sec) * 1000000LL +
+            (end.tv_usec - start.tv_usec);
+        total_us += elapsed_us;
+        min_us = std::min(min_us, elapsed_us);
+        max_us = std::max(max_us, elapsed_us);
+
+        if (ret == 0 && output_valid) {
+            success++;
+        } else {
+            failed++;
+            all_outputs_valid = false;
+            LOGE("NPU iteration %d failed: ret=%d output_valid=%d",
+                 i + 1, ret, output_valid ? 1 : 0);
+            break;
+        }
+    }
+
+    const int attempted = success + failed;
+    const long long avg_us = attempted > 0 ? total_us / attempted : 0;
+    if (attempted == 0) min_us = 0;
+    printf("RKNPU_APP_STATS test_requested=%d test_total=%d test_success=%d "
+           "test_failed=%d output_valid=%d inference_total_us=%lld "
+           "inference_avg_us=%lld inference_min_us=%lld inference_max_us=%lld\n",
+           iterations, attempted, success, failed, all_outputs_valid ? 1 : 0,
+           total_us, avg_us, min_us, max_us);
+
+    detect_deinit(&rknn_ctx);
+    return success == iterations && failed == 0 && all_outputs_valid ? 0 : 1;
+}
+
 // ── test-motor: exercise the ESP32 UART motor controller ─────────────────────
 
 // Raw UART helpers (mirrors test_uart.py logic exactly)
@@ -586,6 +666,7 @@ static void usage(const char* prog) {
     LOGI("");
     LOGI("  %s test-uvc [uvc_device_index]          -- capture one frame → capture.jpg", prog);
     LOGI("  %s test-yolo <model.rknn> [uvc_index]   -- detect one frame  → result.jpg", prog);
+    LOGI("  %s test-npu <model.rknn> [iterations]   -- synthetic NPU loop, no camera", prog);
     LOGI("  %s test-motor [uart_dev] [m1=<rpm>] [m2=<rpm>]", prog);
     LOGI("      -- no m1/m2: run auto sequence");
     LOGI("      -- with m1/m2: hold that speed for 5s then stop");
@@ -610,6 +691,14 @@ int main(int argc, char** argv)
         }
         int idx = (argc >= 4) ? atoi(argv[3]) : 0;
         return cmd_test_yolo(argv[2], idx);
+    }
+    if (strcmp(argv[1], "test-npu") == 0) {
+        if (argc < 3) {
+            LOGE("test-npu requires <model.rknn>");
+            usage(argv[0]); return 1;
+        }
+        int iterations = (argc >= 4) ? atoi(argv[3]) : 100;
+        return cmd_test_npu(argv[2], iterations);
     }
     if (strcmp(argv[1], "test-motor") == 0) {
         const char* dev = (argc >= 3) ? argv[2] : "/dev/ttyUSB0";

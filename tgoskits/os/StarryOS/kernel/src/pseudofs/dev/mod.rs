@@ -25,6 +25,8 @@ use core::any::Any;
 use ax_errno::AxError;
 use ax_sync::Mutex;
 use axfs_ng_vfs::{DeviceId, Filesystem, NodeFlags, NodeType, VfsResult};
+#[cfg(all(feature = "rknpu", not(any(windows, unix))))]
+pub(crate) use card1::rknpu_stats;
 #[cfg(feature = "dev-log")]
 pub use log::bind_dev_log;
 use rand::{Rng, SeedableRng, rngs::SmallRng};
@@ -267,7 +269,6 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
             Arc::new(CpuDmaLatency),
         ),
     );
-
 
     // ── Serial TTY透传设备 ─────────────────────────────────────────────────────
     // Linux 标准：major=4，minor=64+n（ttyS0=64, ttyS1=65, ttyS3=67, …）

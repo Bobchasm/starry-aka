@@ -1,10 +1,10 @@
-use alloc::borrow::Cow;
+use alloc::{borrow::Cow, format, string::String};
 use core::{
     any::Any,
     convert::TryFrom,
     ffi::{CStr, c_char, c_ulong},
     mem,
-    sync::atomic::{AtomicU8, AtomicU32, Ordering},
+    sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering},
     task::Context,
     time::Duration,
 };
@@ -50,6 +50,16 @@ static RKNPU_IRQ_STATUS: [AtomicU32; RKNPU_CORE_COUNT] =
     [const { AtomicU32::new(0) }; RKNPU_CORE_COUNT];
 static RKNPU_WAIT_QUEUES: [WaitQueue; RKNPU_CORE_COUNT] =
     [const { WaitQueue::new() }; RKNPU_CORE_COUNT];
+static RKNPU_SUBMIT_COUNT: AtomicUsize = AtomicUsize::new(0);
+static RKNPU_SUBMIT_SUCCESS: AtomicUsize = AtomicUsize::new(0);
+static RKNPU_SUBMIT_ERROR: AtomicUsize = AtomicUsize::new(0);
+static RKNPU_IRQ_COUNT: AtomicUsize = AtomicUsize::new(0);
+static RKNPU_IRQ_CORE_COUNT: [AtomicUsize; RKNPU_CORE_COUNT] =
+    [const { AtomicUsize::new(0) }; RKNPU_CORE_COUNT];
+static RKNPU_WAIT_COUNT: AtomicUsize = AtomicUsize::new(0);
+static RKNPU_WAKEUP_COUNT: AtomicUsize = AtomicUsize::new(0);
+static RKNPU_TIMEOUT_COUNT: AtomicUsize = AtomicUsize::new(0);
+static RKNPU_UNEXPECTED_IRQ_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 struct StarryRknpuCompletion;
 
@@ -73,12 +83,15 @@ impl RknpuCompletionWait for StarryRknpuCompletion {
             .get(core_idx)
             .ok_or(axplat_dyn::rknpu::RknpuError::InvalidParameter)?;
 
+        RKNPU_WAIT_COUNT.fetch_add(1, Ordering::Relaxed);
         let timed_out = wait_queue.wait_timeout_until(timeout, || {
             status.load(Ordering::Acquire) & expected_status != 0
         });
         if timed_out {
+            RKNPU_TIMEOUT_COUNT.fetch_add(1, Ordering::Relaxed);
             return Err(axplat_dyn::rknpu::RknpuError::Timeout);
         }
+        RKNPU_WAKEUP_COUNT.fetch_add(1, Ordering::Relaxed);
         Ok(status.swap(0, Ordering::AcqRel))
     }
 }
@@ -87,8 +100,11 @@ static STARRY_RKNPU_COMPLETION: StarryRknpuCompletion = StarryRknpuCompletion;
 
 fn rknpu_irq_notify(event: RknpuIrqEvent) {
     let Some(status) = RKNPU_IRQ_STATUS.get(event.core_idx) else {
+        RKNPU_UNEXPECTED_IRQ_COUNT.fetch_add(1, Ordering::Relaxed);
         return;
     };
+    RKNPU_IRQ_COUNT.fetch_add(1, Ordering::Relaxed);
+    RKNPU_IRQ_CORE_COUNT[event.core_idx].fetch_add(1, Ordering::Relaxed);
     status.fetch_or(event.status, Ordering::AcqRel);
     RKNPU_WAIT_QUEUES[event.core_idx].notify_one(false);
 }
@@ -122,8 +138,35 @@ fn install_rknpu_irq_handlers() -> Result<(), rknpu::Error> {
 }
 
 fn submit_rknpu(args: &mut RknpuSubmit) -> Result<(), rknpu::Error> {
-    install_rknpu_irq_handlers()?;
-    rknpu::submit_with_completion(args, &STARRY_RKNPU_COMPLETION)
+    RKNPU_SUBMIT_COUNT.fetch_add(1, Ordering::Relaxed);
+    let result = install_rknpu_irq_handlers()
+        .and_then(|()| rknpu::submit_with_completion(args, &STARRY_RKNPU_COMPLETION));
+    if result.is_ok() {
+        RKNPU_SUBMIT_SUCCESS.fetch_add(1, Ordering::Relaxed);
+    } else {
+        RKNPU_SUBMIT_ERROR.fetch_add(1, Ordering::Relaxed);
+    }
+    result
+}
+
+pub(crate) fn rknpu_stats() -> String {
+    let irq_registered =
+        usize::from(RKNPU_IRQ_STATE.load(Ordering::Acquire) == RKNPU_IRQ_INSTALLED);
+    format!(
+        "RKNPU_STATS submit={} submit_success={} submit_error={} irq={} irq0={} irq1={} irq2={} wait={} wakeup={} fallback=0 timeout={} unexpected_irq={} irq_registered={} irq_mode=irq\n",
+        RKNPU_SUBMIT_COUNT.load(Ordering::Relaxed),
+        RKNPU_SUBMIT_SUCCESS.load(Ordering::Relaxed),
+        RKNPU_SUBMIT_ERROR.load(Ordering::Relaxed),
+        RKNPU_IRQ_COUNT.load(Ordering::Relaxed),
+        RKNPU_IRQ_CORE_COUNT[0].load(Ordering::Relaxed),
+        RKNPU_IRQ_CORE_COUNT[1].load(Ordering::Relaxed),
+        RKNPU_IRQ_CORE_COUNT[2].load(Ordering::Relaxed),
+        RKNPU_WAIT_COUNT.load(Ordering::Relaxed),
+        RKNPU_WAKEUP_COUNT.load(Ordering::Relaxed),
+        RKNPU_TIMEOUT_COUNT.load(Ordering::Relaxed),
+        RKNPU_UNEXPECTED_IRQ_COUNT.load(Ordering::Relaxed),
+        irq_registered,
+    )
 }
 
 /// Device ID for /dev/dri/card1
