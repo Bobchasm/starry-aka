@@ -1,9 +1,9 @@
 // Author: Zhihang Shao <dio_ro@outlook.com>
 // Source: aka-sg2002/tennis.cpp - ported to rk3588 / RKNN YOLOv8
-// Description: 追球抓取状态机 (两状态: chase / grab)
+// Description: 追球抓取状态机
 //   - UVC camera (MJPEG) → libjpeg-turbo decode → RKNN YOLOv8 inference
 //   - Motor driver abstraction: UART (ESP32-C3) or PWM
-//   - 差速脉冲转向 + 动态脉冲 + 太近后退
+//   - Search → Track → Pre-grab → Grab
 //   - Ctrl-C 安全退出
 
 #include <stdio.h>
@@ -28,6 +28,8 @@
 
 #include "logger.hpp"
 #include "motor/motor.hpp"
+#include "arm/arm_controller.hpp"
+#include "arm/zp10s_arm_driver.hpp"
 #include "capture/uvc_capture.hpp"
 #include "detect/detect.hpp"
 
@@ -43,49 +45,126 @@ static const int FRAME_HEIGHT = 480;
 static const int MODEL_W      = 640;
 static const int MODEL_H      = 640;
 
-// ── Control parameters (tuned for rk3588 + UVC camera) ───────────────────────
-static const float GRAB_AREA            = 0.40f;
-static const float GRAB_AREA_MAX        = 0.55f;
-static const int   CENTER_MARGIN        = 35;
-static const float K_TURN_PULSE         = 5000.0f;
-static const int   TURN_PULSE_MAX       = 500 * 1000;
-static const int   TURN_PULSE_MIN       = 75  * 1000;
-// Speed unit is Motor [-100,100] → RPM via speed_scale=250.
-// Measured: min usable ≈ 180 RPM (unit=72), full speed = 250 RPM (unit=100).
-static const int   CHASE_SPEED          = 100; // 250 RPM - full forward
-static const int   TURN_SPEED           = 80;  // 200 RPM - turn in place
-static const int   IDLE_SPEED           = 75;  // 188 RPM - search spin (just above min)
-static const int   GRAB_CONFIRM_THRESHOLD = 5;
-static const int   BACKWARD_SPEED       = 75;  // 188 RPM - back up
-static const int   BACKWARD_PULSE_US    = 200 * 1000;
-static const int   GRAB_LEFT_TURN_SPEED = 75;  // 188 RPM - alignment turns
-static const int   GRAB_LEFT_TURN_US    = 150 * 1000;
-static const int   GRAB_LEFT_TURN_COUNT = 4;
+// ── 控制参数：现场调车优先改这一块 ─────────────────────────────────────────────
+// 视觉中心补偿：
+//   检测框中心 cx 会和 FRAME_WIDTH/2 + CAMERA_TO_GRIPPER_OFFSET_PX 比较。
+//   这个参数用于补偿“摄像头中心”和“夹爪实际抓取中心”不重合的问题。
+//   如果车总是抓到球的左边：调大这个值，例如 0 -> 20 -> 40。
+//   如果车总是抓到球的右边：调小这个值，例如 0 -> -20 -> -40。
+static const int   CAMERA_TO_GRIPPER_OFFSET_PX = 0;
+
+// 距离判断：用检测框面积 / 整张图面积估算球远近。
+//   area 越大，说明球越近。
+//   撞到球才抓：降低 GRAB_AREA，让它更早停车抓取。
+//   球还很远就抓空气：提高 GRAB_AREA，让它更靠近再抓。
+//   经常贴脸/撞球：降低 TOO_CLOSE_AREA，让它更早执行后退保护。
+static const float GRAB_AREA            = 0.08f;
+static const float TOO_CLOSE_AREA       = 0.30f;
+
+// 横向对准阈值，单位是像素。
+//   TRACK_CENTER_MARGIN：追球时认为“已经居中”的范围。
+//   TRACK_SOFT_MARGIN：追球时允许直接前进的较宽范围，越大越不爱转向。
+//   GRAB_CENTER_MARGIN：抓取前允许的横向误差，越大越容易触发抓取，但可能抓偏。
+//   车追球时左右抖动：调大 TRACK_SOFT_MARGIN。
+//   车不太会朝球修正：调小 TRACK_SOFT_MARGIN 或 TRACK_CENTER_MARGIN。
+//   抓取前一直微调不抓：调大 GRAB_CENTER_MARGIN。
+//   抓取容易偏：调小 GRAB_CENTER_MARGIN，并优先调 CAMERA_TO_GRIPPER_OFFSET_PX。
+static const int   TRACK_CENTER_MARGIN  = 80;
+static const int   TRACK_SOFT_MARGIN    = 170;
+static const int   GRAB_CENTER_MARGIN   = 140;
+
+// 底盘速度，单位是 Motor [-100,100]，底层会按 speed_scale=250 转成 RPM。
+//   车整体太快/撞球：降低 CHASE_SPEED。
+//   车追不上球或地面摩擦大不动：提高 CHASE_SPEED。
+static const int   CHASE_SPEED          = 42;
+
+// 远距离追踪时的弧线转向速度。
+//   这里不是原地自旋，而是左右轮都向前，只是内侧慢、外侧快。
+//   转向太猛：提高 CURVE_INNER_SPEED 或降低 CURVE_OUTER_SPEED。
+//   转向不够：降低 CURVE_INNER_SPEED 或提高 CURVE_OUTER_SPEED。
+static const int   CURVE_INNER_SPEED    = 25;
+static const int   CURVE_OUTER_SPEED    = 46;
+
+// 没看到球时的搜索动作。
+//   SEARCH_SPEED：搜索旋转速度。
+//   SEARCH_PULSE_US：每次搜索转多久，单位微秒。
+//   SEARCH_PERIOD_FRAMES：多少帧换一次搜索方向。
+//   没球时转太大：降低 SEARCH_SPEED 或 SEARCH_PULSE_US。
+//   找球太慢：提高 SEARCH_SPEED 或减小 SEARCH_PERIOD_FRAMES。
+static const int   SEARCH_SPEED         = 24;
+static const int   SEARCH_PULSE_US      = 120 * 1000;
+static const int   SEARCH_PERIOD_FRAMES = 8;
+
+// 近距离抓取前的微调。
+//   球已经接近抓取距离，但 cx 还没落入 GRAB_CENTER_MARGIN 时，会短促原地微调。
+//   抓取前左右扭太厉害：降低 CLOSE_ALIGN_SPEED 或 CLOSE_ALIGN_PULSE_US。
+//   抓取前对不准：适当提高 CLOSE_ALIGN_PULSE_US，或调 CAMERA_TO_GRIPPER_OFFSET_PX。
+static const int   CLOSE_ALIGN_SPEED    = 22;
+static const int   CLOSE_ALIGN_PULSE_US = 60 * 1000;
+
+// 抓取确认帧数。
+//   太容易误抓：提高这个值。
+//   反应太慢：降低这个值。
+static const int   GRAB_CONFIRM_THRESHOLD = 3;
+
+// 太近时的后退保护。
+//   后退太多：降低 BACKWARD_PULSE_US。
+//   后退不够：提高 BACKWARD_PULSE_US。
+static const int   BACKWARD_SPEED       = 40;
+static const int   BACKWARD_PULSE_US    = 120 * 1000;
+
+// 抓取前固定补偿转向，默认关闭。
+//   只有当每次都稳定偏同一侧，而且 CAMERA_TO_GRIPPER_OFFSET_PX 调不回来时再打开。
+//   例如设置 GRAB_LEFT_TURN_COUNT=1，会在机械臂动作前左转一次。
+static const int   GRAB_LEFT_TURN_SPEED = 40;
+static const int   GRAB_LEFT_TURN_US    = 80 * 1000;
+static const int   GRAB_LEFT_TURN_COUNT = 0;
+
+// 启动和抓取后的节奏控制。
+//   STARTUP_WARMUP_FRAMES：启动前多少帧只推理不动，等曝光和缓冲稳定。
+//   NO_BALL_SLEEP_US：搜索动作之间的停顿。
+//   POST_GRAB_PAUSE_US：抓取完成后的停顿。
+static const int   STARTUP_WARMUP_FRAMES = 30;
+static const int   NO_BALL_SLEEP_US     = 40 * 1000;
+static const int   POST_GRAB_PAUSE_US   = 500 * 1000;
 
 // ── State machine ─────────────────────────────────────────────────────────────
 enum RobotStatus {
-    STATUS_CHASE_TENNIS,
-    STATUS_GRAB_TENNIS,
+    STATUS_SEARCH,
+    STATUS_TRACK,
+    STATUS_PRE_GRAB,
+    STATUS_GRAB,
+    STATUS_RECOVER,
 };
 
 static const char* status_name(RobotStatus s) {
-    return s == STATUS_CHASE_TENNIS ? "chase" : "grab";
+    switch (s) {
+    case STATUS_SEARCH:   return "search";
+    case STATUS_TRACK:    return "track";
+    case STATUS_PRE_GRAB: return "pre_grab";
+    case STATUS_GRAB:     return "grab";
+    case STATUS_RECOVER:  return "recover";
+    }
+    return "unknown";
 }
 
 struct RobotState {
-    RobotStatus status           = STATUS_CHASE_TENNIS;
+    RobotStatus status           = STATUS_SEARCH;
     float       area_ratio       = 0;
     int         ball_cx          = 0;
     int         grab_confirm_count = 0;
+    int         no_ball_count    = 0;
 };
 
 // ── Globals for signal handler ────────────────────────────────────────────────
 static Motor*      g_motor   = nullptr;
+static ArmController* g_arm  = nullptr;
 static UvcCapture* g_capture = nullptr;
 static rknn_app_context_t* g_rknn_ctx = nullptr;
 
 static void cleanup_and_exit() {
     if (g_motor)   g_motor->standby();
+    if (g_arm)     g_arm->disconnect();
     if (g_capture) g_capture->close();
     if (g_rknn_ctx) detect_deinit(g_rknn_ctx);
 }
@@ -656,13 +735,33 @@ static int cmd_test_motor(const char* uart_dev, int argc, char** argv)
     return 0;
 }
 
+// ── test-arm: exercise the ZP10S serial arm controller ────────────────────────
+static int cmd_test_arm(const char* arm_dev, const char* action)
+{
+    LOGI("=== test-arm: dev=%s action=%s ===", arm_dev, action);
+
+    Zp10sArmDriver arm_driver(arm_dev);
+    ArmController arm(&arm_driver);
+    if (!arm.connect()) {
+        LOGE("Failed to open arm UART: %s", arm_dev);
+        return 1;
+    }
+
+    bool ok = arm.execute_action_sequence(action);
+    arm.disconnect();
+
+    LOGI("=== test-arm %s ===", ok ? "DONE" : "FAILED");
+    return ok ? 0 : 1;
+}
+
 // ── Usage ─────────────────────────────────────────────────────────────────────
 static void usage(const char* prog) {
     LOGI("Usage:");
-    LOGI("  %s <model.rknn> [uart_dev] [uvc_device_index]", prog);
-    LOGI("  Example: %s tennis.rknn /dev/ttyS3 0", prog);
-    LOGI("  uart_dev default: /dev/ttyS3");
+    LOGI("  %s <model.rknn> [base_uart_dev] [uvc_device_index] [arm_uart_dev]", prog);
+    LOGI("  Example: %s tennis.rknn /dev/ttyS6 0 /dev/ttyS3", prog);
+    LOGI("  base_uart_dev default: /dev/ttyS6");
     LOGI("  uvc_device_index default: 0");
+    LOGI("  arm_uart_dev default: /dev/ttyS3");
     LOGI("");
     LOGI("  %s test-uvc [uvc_device_index]          -- capture one frame → capture.jpg", prog);
     LOGI("  %s test-yolo <model.rknn> [uvc_index]   -- detect one frame  → result.jpg", prog);
@@ -672,6 +771,7 @@ static void usage(const char* prog) {
     LOGI("      -- with m1/m2: hold that speed for 5s then stop");
     LOGI("      -- example: %s test-motor /dev/ttyUSB0 m1=200 m2=200", prog);
     LOGI("      -- example: %s test-motor /dev/ttyUSB0 m1=-150 m2=150", prog);
+    LOGI("  %s test-arm [arm_uart_dev] [origin|pick|put|open_gripper|close_gripper]", prog);
 }
 
 // ── Main ──────────────────────────────────────────────────────────────────────
@@ -704,10 +804,16 @@ int main(int argc, char** argv)
         const char* dev = (argc >= 3) ? argv[2] : "/dev/ttyUSB0";
         return cmd_test_motor(dev, argc, argv);
     }
+    if (strcmp(argv[1], "test-arm") == 0) {
+        const char* dev = (argc >= 3) ? argv[2] : "/dev/ttyS3";
+        const char* action = (argc >= 4) ? argv[3] : "pick";
+        return cmd_test_arm(dev, action);
+    }
 
     const char* model_path  = argv[1];
-    const char* uart_dev    = (argc >= 3) ? argv[2] : "/dev/ttyS3";
+    const char* uart_dev    = (argc >= 3) ? argv[2] : "/dev/ttyS6";
     int         uvc_index   = (argc >= 4) ? atoi(argv[3]) : 0;
+    const char* arm_dev     = (argc >= 5) ? argv[4] : "/dev/ttyS3";
 
     signal(SIGINT,  signal_handler);
     signal(SIGTERM, signal_handler);
@@ -716,6 +822,21 @@ int main(int argc, char** argv)
     Motor motor(MotorDriverType::UART, uart_dev);
     g_motor = &motor;
     LOGI("Motor initialized (UART %s)", uart_dev);
+    LOGI("Control params: chase=%d curve=(%d,%d) search=%d center=%d/%d grab_center=%d grab_area=%.3f offset_px=%d",
+         CHASE_SPEED, CURVE_INNER_SPEED, CURVE_OUTER_SPEED, SEARCH_SPEED,
+         TRACK_CENTER_MARGIN, TRACK_SOFT_MARGIN, GRAB_CENTER_MARGIN,
+         GRAB_AREA, CAMERA_TO_GRIPPER_OFFSET_PX);
+
+    // ── Arm ───────────────────────────────────────────────────────────────────
+    Zp10sArmDriver arm_driver(arm_dev);
+    ArmController arm(&arm_driver);
+    g_arm = &arm;
+    if (arm.connect()) {
+        LOGI("Arm initialized (UART %s)", arm_dev);
+        arm.move_origin();
+    } else {
+        LOGW("Arm UART %s unavailable; robot will chase but cannot grab", arm_dev);
+    }
 
     // ── Camera ────────────────────────────────────────────────────────────────
     UvcCapture capture;
@@ -787,11 +908,67 @@ int main(int argc, char** argv)
             close(saved_stdout);
         }
 
-        // 4. State machine
-        const int center = FRAME_WIDTH / 2;
+        // Let UVC auto-exposure and RKNN/camera buffers settle before any motor
+        // command is allowed. Without this guard, the first few low-confidence
+        // frames can trigger the no-ball branch and rotate the robot away from a
+        // ball that is already in front of the camera.
+        if (frame_idx <= STARTUP_WARMUP_FRAMES) {
+            motor.standby();
+            LOGD("[WARMUP] frame %d/%d: motors held", frame_idx, STARTUP_WARMUP_FRAMES);
+            continue;
+        }
+
+        // 4. 抓球状态机
+        //
+        // 这一段是整车行为的核心：每一帧都会重新根据 YOLO 检测结果做一次决策。
+        // 可以把它理解成“视觉闭环控制”：
+        //
+        //   摄像头图像
+        //      ↓
+        //   YOLO/RKNN 检测网球框
+        //      ↓
+        //   取最大框，得到球的横向位置 cx 和距离估计 area_ratio
+        //      ↓
+        //   根据 cx/area_ratio 选择底盘动作或机械臂动作
+        //
+        // 这里没有让底盘持续执行一个很长的动作，而是每帧发一个短决策。
+        // 好处是：下一帧如果球的位置变了，动作可以马上修正。
+        //
+        // 当前状态含义：
+        //
+        // SEARCH:
+        //   当前帧没有检测到球。底盘低速左/右交替扫视，希望重新看到球。
+        //
+        // TRACK:
+        //   当前帧检测到球，但球还比较远。底盘向前追球：
+        //   - 球大致在中间：直行；
+        //   - 球偏得很厉害：左右轮同向差速，走弧线靠过去。
+        //
+        // PRE_GRAB:
+        //   球已经接近抓取距离。底盘不再持续往前冲：
+        //   - 如果横向没对准：短促低速微调；
+        //   - 如果横向已经对准：停车并连续确认若干帧。
+        //
+        // GRAB:
+        //   确认球在抓取区内，底盘停车，执行机械臂 pick 序列。
+        //
+        // RECOVER:
+        //   太近保护或抓取后的恢复。主要动作是短暂停车，必要时后退一点。
+        //
+        // 调试时建议盯这几类日志：
+        //   [DETECT]    当前检测框面积、中心点、置信度、进入分支前的状态。
+        //   [TRACK]     远距离追球动作。
+        //   [PRE_GRAB]  近距离对准/抓取确认。
+        //   [GRAB]      机械臂抓取。
+        //   [SEARCH]    没看到球时的搜索。
+        const int aim_center = FRAME_WIDTH / 2 + CAMERA_TO_GRIPPER_OFFSET_PX;
 
         if (!dets.empty()) {
-            // Select largest (nearest) detection
+            // 当前帧至少检测到了一个网球候选框。
+            //
+            // 如果模型输出多个框，这里选面积最大的框作为目标。
+            // 原因：同一张图里，面积最大的球通常离车最近，也最应该优先抓。
+            // 如果后续场上会同时出现多个球，而且策略不是“抓最近的”，这里要改目标选择逻辑。
             int best = 0;
             for (int i = 1; i < (int)dets.size(); i++) {
                 if (dets[i].bbox.w * dets[i].bbox.h >
@@ -800,45 +977,148 @@ int main(int argc, char** argv)
             }
 
             const box& b = dets[best].bbox;
+
+            // area_ratio 是用检测框面积估算距离：
+            //   area_ratio = bbox_area / image_area
+            //
+            // 它不是物理距离，但足够作为“远 / 可抓 / 太近”的经验阈值。
+            // 现场调参时主要看串口里的 area：
+            //   - 球刚好在夹爪可抓位置时的 area，应该接近 GRAB_AREA；
+            //   - 球已经快撞到车时的 area，应该接近 TOO_CLOSE_AREA。
             float img_area  = FRAME_WIDTH * FRAME_HEIGHT;
             float area_ratio = (b.w * b.h) / img_area;
+
+            // ball_cx 是检测框中心点横坐标。
+            // detect 后处理里 bbox.x 已经表示框中心 x，不是左上角。
             int   ball_cx    = static_cast<int>(b.x);
 
             robot.area_ratio = area_ratio;
             robot.ball_cx    = ball_cx;
 
+            // 这条日志是调状态机最重要的观测点：
+            //   area 越大，球越近；
+            //   cx 越接近 aim_center，横向越对准；
+            //   conf 是模型置信度；
+            //   status 是进入本帧决策前上一轮留下的状态。
             LOGD("[DETECT] area=%.3f cx=%d conf=%.3f status=%s",
                  area_ratio, ball_cx, dets[best].score, status_name(robot.status));
 
-            int  offset   = ball_cx - center;
-            bool centered = abs(offset) <= CENTER_MARGIN;
+            // aim_center 是“希望球落在图像里的位置”。
+            // 默认是图像中心 FRAME_WIDTH/2。
+            // 如果摄像头和夹爪不在同一条中线，就用 CAMERA_TO_GRIPPER_OFFSET_PX 修正。
+            //
+            // offset < 0：球在目标中心左边。
+            // offset > 0：球在目标中心右边。
+            // offset 绝对值越大，横向偏差越大。
+            int  offset   = ball_cx - aim_center;
 
-            int pulse_us = std::max(TURN_PULSE_MIN,
-                           std::min(TURN_PULSE_MAX,
-                                    (int)(K_TURN_PULSE * area_ratio * 1000)));
+            // 三种横向容忍范围：
+            //
+            // centered:
+            //   很接近中心。远距离追球时可以放心直行。
+            //
+            // soft_centered:
+            //   偏差不小但还能接受。为了避免小车频繁左右扭，这种情况也继续直行。
+            //
+            // grab_centered:
+            //   抓取前的横向容忍范围。球已经很近时，是否允许机械臂出手看这个。
+            bool centered = abs(offset) <= TRACK_CENTER_MARGIN;
+            bool soft_centered = abs(offset) <= TRACK_SOFT_MARGIN;
+            bool grab_centered = abs(offset) <= GRAB_CENTER_MARGIN;
 
-            if (area_ratio >= GRAB_AREA && centered) {
-                robot.grab_confirm_count++;
-                LOGD("[GRAB] confirm %d/%d (area=%.3f)",
-                     robot.grab_confirm_count, GRAB_CONFIRM_THRESHOLD, area_ratio);
+            // 一旦重新看到球，就清零搜索计数。
+            // 这样下次丢球时，搜索动作会从固定方向重新开始，行为更可预测。
+            robot.no_ball_count = 0;
 
-                if (area_ratio >= GRAB_AREA_MAX) {
-                    LOGD("[GRAB] Too close, backing up");
-                    motor.backward(BACKWARD_SPEED);
-                    usleep(BACKWARD_PULSE_US);
+            if (area_ratio >= TOO_CLOSE_AREA) {
+                // 太近保护分支。
+                //
+                // 如果检测框面积已经非常大，说明球离车太近。
+                // 这时继续前进或直接下爪都可能把球顶走，所以先后退一个很短的脉冲。
+                //
+                // 如果实际现象是“经常还没抓就后退”：
+                //   提高 TOO_CLOSE_AREA，或者降低 GRAB_AREA 让它更早进入抓取。
+                //
+                // 如果实际现象是“已经撞球还没后退”：
+                //   降低 TOO_CLOSE_AREA。
+                robot.status = STATUS_RECOVER;
+                robot.grab_confirm_count = 0;
+                LOGD("[RECOVER] Too close area=%.3f cx=%d offset=%d; back up",
+                     area_ratio, ball_cx, offset);
+                motor.backward(BACKWARD_SPEED);
+                usleep(BACKWARD_PULSE_US);
+                motor.standby();
+
+            } else if (area_ratio >= GRAB_AREA) {
+                // 抓取准备分支。
+                //
+                // area_ratio 达到 GRAB_AREA，说明球已经到大致抓取距离。
+                // 这里开始不再持续追球前进，而是进入“对准 + 确认 + 抓取”。
+                //
+                // 为什么不一到 GRAB_AREA 就立刻抓？
+                //   因为单帧检测可能抖动，或者球横向还没对准夹爪。
+                //   所以这里要求连续 GRAB_CONFIRM_THRESHOLD 帧满足条件。
+                robot.status = STATUS_PRE_GRAB;
+
+                if (!grab_centered) {
+                    // 近距离横向未对准。
+                    //
+                    // 球已经比较近，这时不能再像远距离那样弧线前进，否则容易撞球。
+                    // 所以这里用很短的原地微调脉冲：
+                    //   offset < 0：球在左边，车头向左微调；
+                    //   offset > 0：球在右边，车头向右微调。
+                    //
+                    // 微调后马上 standby，把控制权交还给下一帧视觉结果。
+                    //
+                    // 如果这里来回抖：
+                    //   增大 GRAB_CENTER_MARGIN，或降低 CLOSE_ALIGN_SPEED/CLOSE_ALIGN_PULSE_US。
+                    //
+                    // 如果一直对不准：
+                    //   先调 CAMERA_TO_GRIPPER_OFFSET_PX，再考虑 CLOSE_ALIGN_PULSE_US。
+                    robot.grab_confirm_count = 0;
+                    LOGD("[PRE_GRAB] close align area=%.3f cx=%d offset=%d",
+                         area_ratio, ball_cx, offset);
+                    if (offset < 0) {
+                        motor.drive(-CLOSE_ALIGN_SPEED, CLOSE_ALIGN_SPEED);
+                    } else {
+                        motor.drive(CLOSE_ALIGN_SPEED, -CLOSE_ALIGN_SPEED);
+                    }
+                    usleep(CLOSE_ALIGN_PULSE_US);
                     motor.standby();
                 } else {
+                    // 近距离且横向对准。
+                    //
+                    // 这一帧不再移动底盘，只增加确认计数。
+                    // 连续确认的目的：
+                    //   1. 过滤偶发检测抖动；
+                    //   2. 给底盘一点停稳时间；
+                    //   3. 避免一闪而过的误框触发机械臂。
+                    robot.grab_confirm_count++;
+                    LOGD("[PRE_GRAB] confirm %d/%d area=%.3f cx=%d offset=%d",
+                         robot.grab_confirm_count, GRAB_CONFIRM_THRESHOLD,
+                         area_ratio, ball_cx, offset);
                     motor.standby();
                 }
 
                 if (robot.grab_confirm_count >= GRAB_CONFIRM_THRESHOLD) {
-                    if (area_ratio >= GRAB_AREA_MAX) {
+                    // 满足连续确认，正式进入抓取。
+                    //
+                    // 从这里开始，底盘必须保持停止，让机械臂动作在相对稳定的位置执行。
+                    // 机械臂 pick 的具体角度在 arm/arm_controller.cpp 顶部调。
+                    robot.status = STATUS_GRAB;
+
+                    if (area_ratio >= TOO_CLOSE_AREA) {
+                        LOGD("[GRAB] Too close before arm pick, backing up");
                         motor.backward(BACKWARD_SPEED);
                         usleep(BACKWARD_PULSE_US);
                         motor.standby();
                     }
 
-                    // 爪子偏右，连续左转补偿
+                    // 抓取前固定补偿。
+                    //
+                    // 默认 GRAB_LEFT_TURN_COUNT = 0，也就是不启用。
+                    // 只有当大量测试证明“每次都稳定偏同一侧”，而且通过
+                    // CAMERA_TO_GRIPPER_OFFSET_PX 还调不回来时，再打开这个补偿。
                     for (int i = 0; i < GRAB_LEFT_TURN_COUNT; i++) {
                         LOGD("[GRAB] Left turn compensation %d/%d", i + 1, GRAB_LEFT_TURN_COUNT);
                         motor.drive(-GRAB_LEFT_TURN_SPEED, GRAB_LEFT_TURN_SPEED);
@@ -847,51 +1127,87 @@ int main(int argc, char** argv)
                         usleep(100 * 1000);
                     }
 
-                    // TODO: trigger arm/gripper (no arm module on rk3588 yet)
-                    LOGI("[GRAB] Grab confirmed - trigger gripper here");
-                    usleep(2000 * 1000);
+                    // 执行机械臂抓球序列：
+                    //   open gripper -> 下探 -> close gripper -> 抬起
+                    //
+                    // 如果这里日志显示 arm disconnected，说明 /dev/ttyS3 或权限/接线有问题。
+                    // 如果动作执行了但抓不到，多半是 arm_controller.cpp 的 PICK_JOINT_*
+                    // 或 GRIPPER_* 需要调。
+                    LOGI("[GRAB] Grab confirmed - executing arm pick");
+                    if (arm.is_connected()) {
+                        bool arm_ok = arm.pick();
+                        LOGI("[GRAB] Arm pick %s", arm_ok ? "completed" : "failed");
+                    } else {
+                        LOGW("[GRAB] Arm is not connected; skip pick action");
+                    }
 
+                    // 抓取结束后进入恢复。
+                    // 当前实现只是停一小会儿，然后下一帧继续根据视觉结果决策。
+                    // 后续如果要“抓到后放入框里”，可以在这里接 put 或运输状态。
+                    robot.status = STATUS_RECOVER;
                     robot.grab_confirm_count = 0;
-                    robot.status = STATUS_CHASE_TENNIS;
+                    motor.standby();
+                    usleep(POST_GRAB_PAUSE_US);
                 }
 
-            } else if (area_ratio >= GRAB_AREA && !centered) {
-                robot.grab_confirm_count = 0;
-                LOGD("[ALIGN] Aligning cx=%d offset=%d pulse=%dms",
-                     ball_cx, offset, pulse_us / 1000);
-                if (offset < 0)
-                    motor.drive(-TURN_SPEED, TURN_SPEED);
-                else
-                    motor.drive(TURN_SPEED, -TURN_SPEED);
-                usleep(pulse_us);
-                motor.standby();
-
             } else {
-                // Chase
+                // 远距离追踪分支。
+                //
+                // area_ratio < GRAB_AREA，说明球还没到抓取距离。
+                // 这里的目标不是精细对准，而是平稳靠近球。
+                //
+                // 注意：这里尽量避免原地大转。
+                // 原地大转会让球迅速离开视野，所以用“同向差速”走弧线：
+                //   左转：左轮慢，右轮快；
+                //   右转：左轮快，右轮慢。
+                robot.status = STATUS_TRACK;
                 robot.grab_confirm_count = 0;
-                robot.status = STATUS_CHASE_TENNIS;
 
-                if (!centered) {
-                    if (offset < 0) {
-                        LOGD("[MOTOR] TURN LEFT cx=%d pulse=%dms", ball_cx, pulse_us / 1000);
-                        motor.drive(-TURN_SPEED, TURN_SPEED);
-                    } else {
-                        LOGD("[MOTOR] TURN RIGHT cx=%d pulse=%dms", ball_cx, pulse_us / 1000);
-                        motor.drive(TURN_SPEED, -TURN_SPEED);
-                    }
-                    usleep(pulse_us);
-                    motor.standby();
-                } else {
-                    LOGD("[MOTOR] FORWARD area=%.3f", area_ratio);
+                if (centered || soft_centered) {
+                    // 球在中心附近，或虽然有偏差但还在可接受范围内。
+                    // 直接前进，避免过度修正导致左右抖动。
+                    LOGD("[TRACK] forward area=%.3f cx=%d offset=%d", area_ratio, ball_cx, offset);
                     motor.forward(CHASE_SPEED);
+                } else if (offset < 0) {
+                    // 球明显在左侧：向左走弧线靠近。
+                    LOGD("[TRACK] curve left area=%.3f cx=%d offset=%d", area_ratio, ball_cx, offset);
+                    motor.drive(CURVE_INNER_SPEED, CURVE_OUTER_SPEED);
+                } else {
+                    // 球明显在右侧：向右走弧线靠近。
+                    LOGD("[TRACK] curve right area=%.3f cx=%d offset=%d", area_ratio, ball_cx, offset);
+                    motor.drive(CURVE_OUTER_SPEED, CURVE_INNER_SPEED);
                 }
             }
 
         } else {
-            LOGD("[DETECT] No ball, searching...");
+            // 当前帧没有检测到球。
+            //
+            // 这可能有几种原因：
+            //   1. 画面里确实没有球；
+            //   2. 球太近或太偏，已经出了摄像头视野；
+            //   3. 光照/曝光导致模型置信度过低；
+            //   4. 车刚运动完，画面模糊。
+            //
+            // 策略：不要高速乱转，而是低速左右交替扫视。
+            // 每次只转 SEARCH_PULSE_US，然后停一下，等待下一帧检测结果。
+            robot.status = STATUS_SEARCH;
             robot.grab_confirm_count = 0;
-            robot.status = STATUS_CHASE_TENNIS;
-            motor.drive(IDLE_SPEED, -IDLE_SPEED); // 原地右转搜索
+
+            // no_ball_count 每帧加 1。
+            // 每 SEARCH_PERIOD_FRAMES 帧切换一次搜索方向。
+            // phase == 0：左扫；phase == 1：右扫。
+            int phase = (robot.no_ball_count / SEARCH_PERIOD_FRAMES) % 2;
+            robot.no_ball_count++;
+            if (phase == 0) {
+                LOGD("[SEARCH] No ball, gentle left sweep frame=%d", robot.no_ball_count);
+                motor.drive(-SEARCH_SPEED, SEARCH_SPEED);
+            } else {
+                LOGD("[SEARCH] No ball, gentle right sweep frame=%d", robot.no_ball_count);
+                motor.drive(SEARCH_SPEED, -SEARCH_SPEED);
+            }
+            usleep(SEARCH_PULSE_US);
+            motor.standby();
+            usleep(NO_BALL_SLEEP_US);
         }
 
         // FPS — only print when a ball is detected

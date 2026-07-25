@@ -53,7 +53,7 @@ if(NATIVE_BUILD)
   set(STB_INCLUDES        ${YOLOV8_ROOT}/3rdparty/stb_image)
   set(LIBJPEG_INCLUDES    ${LIBJPEG_INCLUDE_DIRS})
   set(LIBJPEG             ${LIBJPEG_LIBRARIES})
-  set(LIBRGA              "")   # no RGA .so needed → CPU fallback
+  set(LIBRGA              ${YOLOV8_ROOT}/3rdparty/librga/Linux/aarch64/librga.so)
   set(LIBRGA_INCLUDES     ${YOLOV8_ROOT}/3rdparty/librga/include)  # headers still needed for im2d.h
   add_definitions(-DDISABLE_RGA)
 
@@ -81,6 +81,7 @@ if(NATIVE_BUILD)
   add_executable(tennis
       tennis.cpp
       motor/motor.cpp motor/pwm_motor_driver.cpp motor/uart_motor_driver.cpp
+      arm/arm_controller.cpp arm/zp10s_arm_driver.cpp
       capture/uvc_capture.cpp
       detect/detect.cpp
       ${RKNPU2_SRC}
@@ -89,6 +90,7 @@ if(NATIVE_BUILD)
   target_link_libraries(tennis
       imageutils fileutils imagedrawing
       ${LIBRKNNRT}
+      ${LIBRGA}
       ${LIBUVC_LIBRARIES}
       ${LIBUSB_LIBRARIES}
       ${LIBJPEG_LIBRARIES}
@@ -115,6 +117,7 @@ else()
   add_executable(tennis
       tennis.cpp
       motor/motor.cpp motor/pwm_motor_driver.cpp motor/uart_motor_driver.cpp
+      arm/arm_controller.cpp arm/zp10s_arm_driver.cpp
       capture/uvc_capture.cpp
       detect/detect.cpp
       ${RKNPU2_SRC}
