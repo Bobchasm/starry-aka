@@ -1,6 +1,12 @@
 #include "arm_controller.hpp"
 
+#include <cerrno>
+#include <cctype>
 #include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <limits.h>
+#include <string>
 #include <unistd.h>
 
 namespace {
@@ -20,41 +26,156 @@ namespace {
 
 // 原点/待机姿态：开机后会先移动到这里。
 // 如果这个姿态会撞车身或挡住摄像头，优先改 ORIGIN_JOINT_*。
-static const float ORIGIN_JOINT_0 = 200.0f;
-static const float ORIGIN_JOINT_1 = 30.0f;
-static const float ORIGIN_JOINT_2 = 90.0f;
+static float ORIGIN_JOINT_0 = 180.0f;
+static float ORIGIN_JOINT_1 = 120.0f;
+static float ORIGIN_JOINT_2 = 90.0f;
 
 // 抓球下探姿态：pick 动作中，夹爪打开后会移动到这里。
 // 这是最关键的一组机械臂参数。
-static const float PICK_JOINT_0 = 230.0f;
-static const float PICK_JOINT_1 = 70.0f;
-static const float PICK_JOINT_2 = 150.0f;
+static float PICK_JOINT_0 = 235.0f;
+static float PICK_JOINT_1 = 165.0f;
+static float PICK_JOINT_2 = 90.0f;
 
 // 抓住球后的抬起姿态。
 // 如果抓到后球会掉，先让 LIFT 动作慢一点，再看是否需要改角度。
-static const float LIFT_JOINT_0 = 130.0f;
-static const float LIFT_JOINT_1 = 30.0f;
-static const float LIFT_JOINT_2 = 90.0f;
+static float LIFT_JOINT_0 = 130.0f;
+static float LIFT_JOINT_1 = 30.0f;
+static float LIFT_JOINT_2 = 90.0f;
 
 // 放球姿态：put 动作使用。
-static const float PUT_JOINT_0 = 160.0f;
-static const float PUT_JOINT_1 = 110.0f;
-static const float PUT_JOINT_2 = 90.0f;
+static float PUT_JOINT_0 = 160.0f;
+static float PUT_JOINT_1 = 110.0f;
+static float PUT_JOINT_2 = 90.0f;
 
 // 夹爪角度。
 //   打不开：增大 GRIPPER_OPEN_ANGLE。
 //   闭合太松夹不住：根据实际方向调 GRIPPER_CLOSE_ANGLE。
 //   闭合太紧卡舵机：反向调 GRIPPER_CLOSE_ANGLE，避免长时间堵转。
-static const float GRIPPER_OPEN_ANGLE  = 150.0f;
-static const float GRIPPER_CLOSE_ANGLE = 90.0f;
+static float GRIPPER_OPEN_ANGLE  = 150.0f;
+static float GRIPPER_CLOSE_ANGLE = 90.0f;
 
 // 机械臂动作节奏。
 //   ARM_MOVE_MS：每一步舵机运动时间。
 //   ARM_SETTLE_MS：每一步完成后的等待时间。
 //   动作太急、球被推走：两个都调大。
 //   动作太慢影响流程：确认稳定后再逐步调小。
-static const int ARM_MOVE_MS = 1000;
-static const int ARM_SETTLE_MS = 1000;
+static int ARM_MOVE_MS = 1000;
+static int ARM_SETTLE_MS = 1000;
+
+static const char* DEFAULT_ARM_CONFIG_PATH = "/home/orangepi/starry/app/tennis.conf";
+
+static std::string trim_copy(const std::string& s)
+{
+    size_t begin = 0;
+    while (begin < s.size() && std::isspace(static_cast<unsigned char>(s[begin]))) begin++;
+
+    size_t end = s.size();
+    while (end > begin && std::isspace(static_cast<unsigned char>(s[end - 1]))) end--;
+
+    return s.substr(begin, end - begin);
+}
+
+static bool parse_int(const std::string& text, int* out)
+{
+    errno = 0;
+    char* end = nullptr;
+    long v = std::strtol(text.c_str(), &end, 0);
+    if (errno != 0 || end == text.c_str()) return false;
+    while (*end) {
+        if (!std::isspace(static_cast<unsigned char>(*end))) return false;
+        end++;
+    }
+    if (v < INT_MIN || v > INT_MAX) return false;
+    *out = static_cast<int>(v);
+    return true;
+}
+
+static bool parse_float(const std::string& text, float* out)
+{
+    errno = 0;
+    char* end = nullptr;
+    float v = std::strtof(text.c_str(), &end);
+    if (errno != 0 || end == text.c_str()) return false;
+    while (*end) {
+        if (!std::isspace(static_cast<unsigned char>(*end))) return false;
+        end++;
+    }
+    *out = v;
+    return true;
+}
+
+static bool set_arm_config_value(const std::string& key, const std::string& value)
+{
+#define SET_ARM_FLOAT(name) \
+    if (key == #name) { \
+        float parsed = 0.0f; \
+        if (!parse_float(value, &parsed)) return false; \
+        name = parsed; \
+        return true; \
+    }
+
+#define SET_ARM_INT(name) \
+    if (key == #name) { \
+        int parsed = 0; \
+        if (!parse_int(value, &parsed)) return false; \
+        name = parsed; \
+        return true; \
+    }
+
+    SET_ARM_FLOAT(ORIGIN_JOINT_0)
+    SET_ARM_FLOAT(ORIGIN_JOINT_1)
+    SET_ARM_FLOAT(ORIGIN_JOINT_2)
+    SET_ARM_FLOAT(PICK_JOINT_0)
+    SET_ARM_FLOAT(PICK_JOINT_1)
+    SET_ARM_FLOAT(PICK_JOINT_2)
+    SET_ARM_FLOAT(LIFT_JOINT_0)
+    SET_ARM_FLOAT(LIFT_JOINT_1)
+    SET_ARM_FLOAT(LIFT_JOINT_2)
+    SET_ARM_FLOAT(PUT_JOINT_0)
+    SET_ARM_FLOAT(PUT_JOINT_1)
+    SET_ARM_FLOAT(PUT_JOINT_2)
+    SET_ARM_FLOAT(GRIPPER_OPEN_ANGLE)
+    SET_ARM_FLOAT(GRIPPER_CLOSE_ANGLE)
+    SET_ARM_INT(ARM_MOVE_MS)
+    SET_ARM_INT(ARM_SETTLE_MS)
+
+    return false;
+
+#undef SET_ARM_FLOAT
+#undef SET_ARM_INT
+}
+
+static void load_arm_runtime_config_once()
+{
+    static bool loaded = false;
+    if (loaded) return;
+    loaded = true;
+
+    const char* env_path = std::getenv("TENNIS_CONFIG");
+    const char* path = env_path ? env_path : DEFAULT_ARM_CONFIG_PATH;
+    std::ifstream in(path);
+    if (!in.is_open()) return;
+
+    int applied = 0;
+    std::string line;
+    while (std::getline(in, line)) {
+        size_t comment = line.find('#');
+        if (comment != std::string::npos) line = line.substr(0, comment);
+        line = trim_copy(line);
+        if (line.empty()) continue;
+
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+
+        std::string key = trim_copy(line.substr(0, eq));
+        std::string value = trim_copy(line.substr(eq + 1));
+        if (!key.empty() && !value.empty() && set_arm_config_value(key, value)) {
+            applied++;
+        }
+    }
+
+    std::fprintf(stderr, "[ArmController] loaded %d arm parameter(s) from %s\n", applied, path);
+}
 
 ArmStep joint_step(float s0, float s1, float s2, int duration_ms = 1000)
 {
@@ -74,8 +195,10 @@ ArmStep delay_step(int duration_ms)
 } // namespace
 
 ArmController::ArmController(ArmDriver* driver)
-    : driver_(driver), current_positions_({ORIGIN_JOINT_0, ORIGIN_JOINT_1, ORIGIN_JOINT_2})
+    : driver_(driver), current_positions_({})
 {
+    load_arm_runtime_config_once();
+    current_positions_ = {ORIGIN_JOINT_0, ORIGIN_JOINT_1, ORIGIN_JOINT_2};
     load_default_sequences();
 }
 
@@ -146,7 +269,11 @@ void ArmController::load_default_sequences()
     sequences_["pick"] = {
         gripper_step(GRIPPER_OPEN_ANGLE, ARM_MOVE_MS),
         delay_step(ARM_SETTLE_MS),
-        joint_step(PICK_JOINT_0, PICK_JOINT_1, PICK_JOINT_2, ARM_MOVE_MS),
+        // Keep the gripper open while the arm moves down to the ball.
+        // servo2 is the gripper on this robot, so using PICK_JOINT_2 here can
+        // make the claw close during the reach motion. The close command must
+        // happen only after the reach has completed and settled.
+        joint_step(PICK_JOINT_0, PICK_JOINT_1, GRIPPER_OPEN_ANGLE, ARM_MOVE_MS),
         delay_step(ARM_SETTLE_MS),
         gripper_step(GRIPPER_CLOSE_ANGLE, ARM_MOVE_MS),
         delay_step(ARM_SETTLE_MS),

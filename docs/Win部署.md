@@ -306,6 +306,7 @@ rm -rf build
 YOLOV8_ROOT=../yolov8 ./build_rk3588.sh -b Debug -l DEBUG
 
 cp build/tennis /home/orangepi/starry/app/tennis
+cp tennis.conf /home/orangepi/starry/app/tennis.conf
 ```
 
 板子测试全流程:
@@ -345,5 +346,5 @@ sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis test-mot
 sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis test-arm /dev/ttyS3 origin
 
 # 机械臂抓取动作
-sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis test-arm /dev/ttyS3 p
+sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis test-arm /dev/ttyS3 pick
 ```
