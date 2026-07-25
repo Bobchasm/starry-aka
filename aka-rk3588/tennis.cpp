@@ -394,19 +394,16 @@ static void handle_no_valid_target(RobotState& robot, Motor& motor, const char* 
         LOGD("[SEARCH] %s; hold for reacquire %d/%d",
              reason, robot.no_ball_count, LOST_HOLD_FRAMES);
         motor.standby();
-        usleep(NO_BALL_SLEEP_US);
         return;
     }
 
     int search_frame = robot.no_ball_count - LOST_HOLD_FRAMES;
-    int phase = (search_frame / SEARCH_PERIOD_FRAMES) % 2;
-    if (phase == 0) {
-        LOGD("[SEARCH] %s; gentle left sweep frame=%d", reason, search_frame);
-        motor.drive(-SEARCH_SPEED, SEARCH_SPEED);
-    } else {
-        LOGD("[SEARCH] %s; gentle right sweep frame=%d", reason, search_frame);
-        motor.drive(SEARCH_SPEED, -SEARCH_SPEED);
-    }
+    // 没球时单向慢速脉冲转圈搜索：
+    //   - 不左右来回摆头；
+    //   - 也不持续猛转；
+    //   - 每帧只给一个很短的左转脉冲，下一帧再看有没有重新看到球。
+    LOGD("[SEARCH] %s; pulsed left sweep frame=%d", reason, search_frame);
+    motor.drive(-SEARCH_SPEED, SEARCH_SPEED);
     usleep(SEARCH_PULSE_US);
     motor.standby();
     usleep(NO_BALL_SLEEP_US);
@@ -1346,10 +1343,6 @@ int main(int argc, char** argv)
             // 这样下次丢球时，搜索动作会从固定方向重新开始，行为更可预测。
             robot.no_ball_count = 0;
 
-            int pulse_us = std::max(TURN_PULSE_MIN,
-                           std::min(TURN_PULSE_MAX,
-                                    (int)(K_TURN_PULSE * area_ratio * 1000)));
-
             if (grab_ready) {
                 // 抓取准备分支。
                 //
@@ -1465,21 +1458,25 @@ int main(int argc, char** argv)
                 robot.status = STATUS_TRACK;
                 robot.grab_confirm_count = 0;
 
+                int turn_pulse_us = std::max(TURN_PULSE_MIN,
+                                     std::min(TURN_PULSE_MAX,
+                                              static_cast<int>(K_TURN_PULSE * area_ratio * 1000)));
+
                 if (centered) {
                     // 球已经在追踪中心范围内。
-                    // 直接前进，避免过度修正导致左右抖动。
-                    LOGD("[TRACK] forward pulse area=%.3f bottom_y=%d cx=%d track_offset=%d pulse=%dms conf=%.3f",
+                    // 用短前进脉冲，既不会卡得太明显，也避免连续前冲过头。
+                    LOGD("[TRACK] forward pulse area=%.3f bottom_y=%d cx=%d track_offset=%d pulse=%dms speed=%d conf=%.3f",
                          area_ratio, ball_bottom_y, ball_cx, track_offset,
-                         FORWARD_PULSE_US / 1000, dets[best].score);
+                         FORWARD_PULSE_US / 1000, CHASE_SPEED, dets[best].score);
                     motor.forward(CHASE_SPEED);
                     usleep(FORWARD_PULSE_US);
                     motor.standby();
                 } else if (near_zone) {
                     // 球已经接近，但还没满足抓取条件。
                     // 这时不能再大幅转头，否则球会从视野里甩出去。
-                    LOGD("[TRACK] near small-align area=%.3f bottom_y=%d cx=%d track_offset=%d pulse=%dms conf=%.3f",
+                    LOGD("[TRACK] near small-align area=%.3f bottom_y=%d cx=%d track_offset=%d pulse=%dms speed=%d conf=%.3f",
                          area_ratio, ball_bottom_y, ball_cx, track_offset,
-                         CLOSE_ALIGN_PULSE_US / 1000, dets[best].score);
+                         CLOSE_ALIGN_PULSE_US / 1000, CLOSE_ALIGN_SPEED, dets[best].score);
                     if (track_offset < 0) {
                         motor.drive(-CLOSE_ALIGN_SPEED, CLOSE_ALIGN_SPEED);
                     } else {
@@ -1490,7 +1487,7 @@ int main(int argc, char** argv)
                 } else if (abs_track_offset <= TRACK_SOFT_MARGIN) {
                     // 中距离柔和追踪：
                     // 球已经基本在前方，只是还有一点左右偏差。
-                    // 这里不要原地转，而是边走边修，让球持续留在视野中央附近。
+                    // 这里不要原地猛转，而是给一个很短的弧线脉冲，边走边修。
                     int steer = static_cast<int>(abs_track_offset * TRACK_STEER_KP);
                     steer = std::max(TRACK_STEER_MIN, std::min(TRACK_STEER_MAX, steer));
                     int left_speed = CHASE_SPEED;
@@ -1498,34 +1495,34 @@ int main(int argc, char** argv)
                     if (track_offset < 0) {
                         left_speed = std::max(1, CHASE_SPEED - steer);
                         right_speed = CHASE_SPEED + steer;
-                        LOGD("[TRACK] soft arc left area=%.3f bottom_y=%d cx=%d track_offset=%d steer=%d speed=(%d,%d) pulse=%dms conf=%.3f",
+                        LOGD("[TRACK] soft arc left area=%.3f bottom_y=%d cx=%d track_offset=%d steer=%d pulse=%dms speed=(%d,%d) conf=%.3f",
                              area_ratio, ball_bottom_y, ball_cx, track_offset,
-                             steer, left_speed, right_speed, FORWARD_PULSE_US / 1000, dets[best].score);
+                             steer, FORWARD_PULSE_US / 1000, left_speed, right_speed, dets[best].score);
                     } else {
                         left_speed = CHASE_SPEED + steer;
                         right_speed = std::max(1, CHASE_SPEED - steer);
-                        LOGD("[TRACK] soft arc right area=%.3f bottom_y=%d cx=%d track_offset=%d steer=%d speed=(%d,%d) pulse=%dms conf=%.3f",
+                        LOGD("[TRACK] soft arc right area=%.3f bottom_y=%d cx=%d track_offset=%d steer=%d pulse=%dms speed=(%d,%d) conf=%.3f",
                              area_ratio, ball_bottom_y, ball_cx, track_offset,
-                             steer, left_speed, right_speed, FORWARD_PULSE_US / 1000, dets[best].score);
+                             steer, FORWARD_PULSE_US / 1000, left_speed, right_speed, dets[best].score);
                     }
                     motor.drive(left_speed, right_speed);
                     usleep(FORWARD_PULSE_US);
                     motor.standby();
                 } else {
                     // 偏得比较厉害时，再用老式原地短脉冲转向。
-                    // 这样能快速把球拉回前方，但又不会像长时间原地旋转那样把球甩丢。
+                    // 这里只给短一下，避免像连续转向那样过激。
                     if (track_offset < 0) {
-                        LOGD("[TRACK] turn left area=%.3f bottom_y=%d cx=%d track_offset=%d pulse=%dms conf=%.3f",
+                        LOGD("[TRACK] turn left area=%.3f bottom_y=%d cx=%d track_offset=%d pulse=%dms speed=%d conf=%.3f",
                              area_ratio, ball_bottom_y, ball_cx, track_offset,
-                             pulse_us / 1000, dets[best].score);
+                             turn_pulse_us / 1000, TURN_SPEED, dets[best].score);
                         motor.drive(-TURN_SPEED, TURN_SPEED);
                     } else {
-                        LOGD("[TRACK] turn right area=%.3f bottom_y=%d cx=%d track_offset=%d pulse=%dms conf=%.3f",
+                        LOGD("[TRACK] turn right area=%.3f bottom_y=%d cx=%d track_offset=%d pulse=%dms speed=%d conf=%.3f",
                              area_ratio, ball_bottom_y, ball_cx, track_offset,
-                             pulse_us / 1000, dets[best].score);
+                             turn_pulse_us / 1000, TURN_SPEED, dets[best].score);
                         motor.drive(TURN_SPEED, -TURN_SPEED);
                     }
-                    usleep(pulse_us);
+                    usleep(turn_pulse_us);
                     motor.standby();
                 }
             }

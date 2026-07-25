@@ -279,6 +279,8 @@ sudo ip addr add 192.168.137.250/24 dev enP3p49s0
 sudo ip route flush default
 sudo ip route add default via 192.168.137.1 dev enP3p49s0
 printf "nameserver 223.5.5.5\nnameserver 8.8.8.8\n" | sudo tee /etc/resolv.conf
+ping -c 3 192.168.137.1
+ping -c 3 8.8.8.8
 ```
 
 板子检查网络：
