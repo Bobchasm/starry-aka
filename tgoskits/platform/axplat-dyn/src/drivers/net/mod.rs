@@ -134,6 +134,9 @@ impl Net {
 }
 
 pub(super) fn pci_legacy_irq_for_address(address: rdrive::probe::pci::PciAddress) -> usize {
+    // Prefer host-provided legacy IRQ routing when the board enables PCI host
+    // probing; otherwise keep the old architecture fallback for endpoint code.
+    #[cfg(feature = "pci-host")]
     if let Some(irq) = super::pci::legacy_irq_for_address(address) {
         return irq;
     }

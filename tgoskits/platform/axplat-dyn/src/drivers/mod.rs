@@ -13,6 +13,9 @@ use heapless::Vec;
 use rdrive::probe::OnProbeError;
 use spin::Mutex;
 
+// PCI endpoint support can be useful without touching the RK3588 host
+// controller. Probe the host only when a board config opts into it.
+#[cfg(feature = "pci-host")]
 mod pci;
 #[cfg(feature = "rknpu")]
 mod rknpu;

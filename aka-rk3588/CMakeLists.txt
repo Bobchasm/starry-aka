@@ -21,7 +21,8 @@ else()
 endif()
 
 # ── yolov8 tree: 3rdparty sets LIBRKNNRT, LIBRKNNRT_INCLUDES, LIBJPEG_INCLUDES ─
-set(YOLOV8_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/../yolov8)
+set(YOLOV8_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../yolov8" CACHE PATH
+    "Path to the rknn_model_zoo/yolov8 source tree")
 
 if(NOT DEFINED TARGET_SOC)
   set(TARGET_SOC rk3588)
@@ -52,7 +53,7 @@ if(NATIVE_BUILD)
   set(STB_INCLUDES        ${YOLOV8_ROOT}/3rdparty/stb_image)
   set(LIBJPEG_INCLUDES    ${LIBJPEG_INCLUDE_DIRS})
   set(LIBJPEG             ${LIBJPEG_LIBRARIES})
-  set(LIBRGA              "")   # no RGA .so needed → CPU fallback
+  set(LIBRGA              ${YOLOV8_ROOT}/3rdparty/librga/Linux/aarch64/librga.so)
   set(LIBRGA_INCLUDES     ${YOLOV8_ROOT}/3rdparty/librga/include)  # headers still needed for im2d.h
   add_definitions(-DDISABLE_RGA)
 
@@ -80,6 +81,7 @@ if(NATIVE_BUILD)
   add_executable(tennis
       tennis.cpp
       motor/motor.cpp motor/pwm_motor_driver.cpp motor/uart_motor_driver.cpp
+      arm/arm_controller.cpp arm/zp10s_arm_driver.cpp
       capture/uvc_capture.cpp
       detect/detect.cpp
       ${RKNPU2_SRC}
@@ -88,6 +90,7 @@ if(NATIVE_BUILD)
   target_link_libraries(tennis
       imageutils fileutils imagedrawing
       ${LIBRKNNRT}
+      ${LIBRGA}
       ${LIBUVC_LIBRARIES}
       ${LIBUSB_LIBRARIES}
       ${LIBJPEG_LIBRARIES}
@@ -114,6 +117,7 @@ else()
   add_executable(tennis
       tennis.cpp
       motor/motor.cpp motor/pwm_motor_driver.cpp motor/uart_motor_driver.cpp
+      arm/arm_controller.cpp arm/zp10s_arm_driver.cpp
       capture/uvc_capture.cpp
       detect/detect.cpp
       ${RKNPU2_SRC}
@@ -121,12 +125,20 @@ else()
 
   # Generate empty stub .so so the linker can resolve -luvc etc.
   foreach(STUBLIB uvc usb-1.0 turbojpeg)
+      if(STUBLIB STREQUAL "uvc")
+          set(STUB_SONAME "libuvc.so.0")
+      elseif(STUBLIB STREQUAL "usb-1.0")
+          set(STUB_SONAME "libusb-1.0.so.0")
+      else()
+          set(STUB_SONAME "libturbojpeg.so.0")
+      endif()
       set(STUB_SRC ${CMAKE_CURRENT_BINARY_DIR}/stub_${STUBLIB}.c)
       set(STUB_SO  ${CMAKE_CURRENT_BINARY_DIR}/lib${STUBLIB}.so)
       file(WRITE ${STUB_SRC} "/* stub */\n")
       add_custom_command(
           OUTPUT  ${STUB_SO}
-          COMMAND ${CMAKE_C_COMPILER} -shared -fPIC -o ${STUB_SO} ${STUB_SRC}
+          COMMAND ${CMAKE_C_COMPILER} -shared -fPIC
+                  -Wl,-soname,${STUB_SONAME} -o ${STUB_SO} ${STUB_SRC}
           DEPENDS ${STUB_SRC}
           COMMENT "Generating stub lib${STUBLIB}.so"
       )
@@ -151,5 +163,7 @@ else()
   )
 endif()
 
-set(CMAKE_INSTALL_RPATH "$ORIGIN/../lib")
+set_target_properties(tennis PROPERTIES
+    BUILD_WITH_INSTALL_RPATH TRUE
+    INSTALL_RPATH "$ORIGIN/../lib;/opt/starry/lib")
 install(TARGETS tennis DESTINATION bin)

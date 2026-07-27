@@ -4,6 +4,7 @@
 // Detection wrapper for rk3588 / RKNN YOLOv8.
 // Mirrors the aka-sg2002/detect.hpp interface so tennis.cpp compiles unchanged.
 
+#include <cstddef>
 #include <vector>
 #include "yolov8.h"        // rknn_app_context_t, inference_yolov8_model
 #include "postprocess.h"   // object_detect_result_list
@@ -42,5 +43,12 @@ int detect_run(rknn_app_context_t* ctx,
                int pad_x, int pad_y, float lbox_scale,
                float conf_thresh, float iou_thresh,
                std::vector<detection>& dets);
+
+// Run one inference and validate that every output tensor is available.
+// This path skips camera decoding and CPU post-processing so it can be used
+// to measure the RKNPU submit/wait path with synthetic input.
+int detect_run_npu_once(rknn_app_context_t* ctx,
+                        const uint8_t* input_data, size_t input_size,
+                        bool* output_valid);
 
 #endif // DETECT_HPP

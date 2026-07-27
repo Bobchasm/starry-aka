@@ -15,8 +15,7 @@ echo
 # Do your initialization here!
 
 cd "$HOME" || cd /
-cat > /tmp/starry-shrc <<'EOF'
-export PS1='${USER}@${HOSTNAME}:${PWD} # '
-EOF
-export ENV=/tmp/starry-shrc
-exec /bin/sh -l -i
+export PS1='${USER}@${HOSTNAME}:\w # '
+# Use a clean interactive shell. The shared Ubuntu rootfs may contain login
+# scripts that assume fuller Linux syscall coverage than StarryOS has today.
+exec /bin/bash --noprofile --norc -i
