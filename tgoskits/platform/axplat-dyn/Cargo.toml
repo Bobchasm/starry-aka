@@ -26,6 +26,9 @@ usb = ["dep:crab-usb"]
 rockchip-dwc-xhci = ["usb", "rockchip-soc", "rockchip-pm"]
 xhci-mmio = ["usb"]
 xhci-pci = ["usb", "dep:pcie"]
+# RK3588 PCIe host probing is separate from PCI endpoint drivers and is kept
+# opt-in because it can stall early board bring-up.
+pci-host = []
 phytium-blk = ["dep:phytium-mci"]
 serial = ["dep:some-serial"]
 net = ["dep:ax-driver-net", "dep:rd-net"]

@@ -689,6 +689,23 @@ pub fn handle_syscall(uctx: &mut UserContext) {
 
         Sysno::fanotify_init | Sysno::inotify_init1 => Err(AxError::Unsupported),
 
+        // StarryOS does not persist extended attributes yet. Many GNU tools probe
+        // xattrs opportunistically; report "no data" instead of ENOSYS so they
+        // can continue walking files and pseudo-device nodes.
+        Sysno::getxattr
+        | Sysno::lgetxattr
+        | Sysno::fgetxattr
+        | Sysno::listxattr
+        | Sysno::llistxattr
+        | Sysno::flistxattr => Err(LinuxError::ENODATA.into()),
+
+        Sysno::setxattr
+        | Sysno::lsetxattr
+        | Sysno::fsetxattr
+        | Sysno::removexattr
+        | Sysno::lremovexattr
+        | Sysno::fremovexattr => Err(LinuxError::EOPNOTSUPP.into()),
+
         Sysno::timer_create => {
             sys_timer_create(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _)
         }

@@ -6,7 +6,9 @@ extern crate alloc;
 
 use alloc::{borrow::ToOwned, vec::Vec};
 
-pub const CMDLINE: &[&str] = &["/bin/sh", "-c", include_str!("init.sh")];
+// Use bash for the board init script; the Orange Pi Ubuntu rootfs links
+// /bin/sh to dash, which currently hits a userspace compatibility fault.
+pub const CMDLINE: &[&str] = &["/bin/bash", "-c", include_str!("init.sh")];
 
 #[unsafe(no_mangle)]
 fn main() {
