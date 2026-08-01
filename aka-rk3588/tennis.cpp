@@ -179,7 +179,7 @@ static int   GRAB_LEFT_TURN_COUNT = 0;
 //   STARTUP_WARMUP_FRAMES：启动前多少帧只推理不动，等曝光和缓冲稳定。
 //   NO_BALL_SLEEP_US：搜索动作之间的停顿。
 //   POST_GRAB_PAUSE_US：抓取完成后的停顿。
-static int   STARTUP_WARMUP_FRAMES = 30;
+static int   STARTUP_WARMUP_FRAMES = 5;
 static int   LOST_HOLD_FRAMES = 8;
 static int   NO_BALL_SLEEP_US     = 40 * 1000;
 static int   POST_GRAB_PAUSE_US   = 500 * 1000;
