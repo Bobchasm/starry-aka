@@ -286,6 +286,9 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
     //     GPIO3_B6 → UART3_TX  40-pin header Pin 32  → 接对端 RX
     //     GPIO3_B5 → UART3_RX  40-pin header Pin 33  → 接对端 TX
     //
+    // /dev/ttyS6 → UART6 @ 0xFEB90000, IRQ 369
+    //   pinmux uart6m1-xfer: GPIO1_A0=TX, GPIO1_A1=RX
+    //
     // !! UART2 (0xFEB50000) 已被板载 Type-C debug 口占用，不可使用 !!
     let tty_s1 = Arc::new(tty_serial::new_tty_s1(115200));
     root.add(
@@ -306,6 +309,17 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
             NodeType::CharacterDevice,
             DeviceId::new(4, 67),
             tty_s3,
+        ),
+    );
+
+    let tty_s6 = Arc::new(tty_serial::new_tty_s6(115200));
+    root.add(
+        "ttyS6",
+        Device::new(
+            fs.clone(),
+            NodeType::CharacterDevice,
+            DeviceId::new(4, 70),
+            tty_s6,
         ),
     );
 

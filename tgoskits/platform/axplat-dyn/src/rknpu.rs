@@ -3,7 +3,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 pub use rockchip_npu::{
     RknpuAction, RknpuCompletionWait, RknpuError, RknpuIrqEvent,
-    ioctrl::{RknpuMemCreate, RknpuMemMap, RknpuMemSync, RknpuSubmit},
+    ioctrl::{RknpuMemCreate, RknpuMemMap, RknpuMemSync, RknpuPendingSubmission, RknpuSubmit},
 };
 use spin::Once;
 
@@ -48,10 +48,37 @@ pub fn submit_with_completion(
     })
 }
 
-/// Install the OS IRQ registration and wakeup hooks.
-///
-/// Probe code owns the mapped register handlers; StarryOS supplies the actual
-/// IRQ table registration and task-wakeup callback.
+pub fn begin_submit_with_completion(
+    args: &RknpuSubmit,
+    completion: &dyn RknpuCompletionWait,
+) -> Result<RknpuPendingSubmission, Error> {
+    with_npu(|npu| {
+        npu.begin_ioctrl_with_completion(args, completion)
+            .map_err(Error::Driver)
+    })
+}
+
+pub fn submit_next_round(
+    submission: &mut RknpuPendingSubmission,
+    args: &RknpuSubmit,
+    completion: &dyn RknpuCompletionWait,
+) -> Result<(), Error> {
+    with_npu(|npu| {
+        npu.submit_next_round(submission, args, completion)
+            .map_err(Error::Driver)
+    })
+}
+
+pub fn finish_submit_with_completion(
+    args: &mut RknpuSubmit,
+    submission: RknpuPendingSubmission,
+) -> Result<(), Error> {
+    with_npu(|npu| {
+        npu.finish_ioctrl_with_completion(args, submission)
+            .map_err(Error::Driver)
+    })
+}
+
 pub fn install_irq_handlers(
     register: IrqRegister,
     unregister: IrqUnregister,
@@ -96,9 +123,10 @@ fn rknpu_irq_handler(irq_num: usize) {
     if event.status == 0 {
         return;
     }
-
     let notify = IRQ_NOTIFY.load(Ordering::Acquire);
     if notify != 0 {
+        // SAFETY: install_irq_handlers stores a function pointer with this
+        // exact signature for the lifetime of the kernel.
         let notify: IrqNotify = unsafe { core::mem::transmute(notify) };
         notify(event);
     }

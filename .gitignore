@@ -1,1 +1,32 @@
+# Build directories
+build/
+*/build/
 aka-rk3588/build/
+
+# CMake generated files
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+Makefile
+compile_commands.json
+
+# Native build artifacts
+*.o
+*.o.d
+aka-rk3588/tennis
+aka-rk3588/*.a
+aka-rk3588/*.so
+aka-rk3588/*.elf
+
+# Runtime logs and temporary files
+*.log
+*.tmp
+*.swp
+*.swo
+*.core
+core
+
+# Editor/OS metadata
+.vscode/
+.idea/
+.DS_Store

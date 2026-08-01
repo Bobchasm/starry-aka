@@ -34,8 +34,10 @@
 #include "motor/motor.hpp"
 #include "arm/arm_controller.hpp"
 #include "arm/zp10s_arm_driver.hpp"
+#include "capture/image_decode.hpp"
 #include "capture/uvc_capture.hpp"
 #include "detect/detect.hpp"
+#include "perf/bench_image.hpp"
 
 // ── Build-time tunables ───────────────────────────────────────────────────────
 #define ENABLE_DRAW_BBOX  0
@@ -73,7 +75,7 @@ static int   CAMERA_TO_GRIPPER_OFFSET_PX = 0;
 //   抓取在 area >= GRAB_AREA 后触发；TOO_CLOSE_AREA 当前只作为配置保留。
 //   球还很远就抓空气：提高 GRAB_AREA，让它更靠近再抓。
 //   到点还不抓：降低 GRAB_AREA。
-static float GRAB_AREA            = 0.25f;
+static float GRAB_AREA            = 0.50f;
 static float TOO_CLOSE_AREA       = 0.40f;
 
 // 抓取距离的第二个条件：检测框底边必须足够靠近画面下方。
@@ -81,7 +83,7 @@ static float TOO_CLOSE_AREA       = 0.40f;
 //   球离车越近，框底边通常越靠近画面底部。
 //   如果“球还很远就抓”，调大 GRAB_BOTTOM_Y，例如 360 -> 390。
 //   如果“已经很近还不抓”，调小 GRAB_BOTTOM_Y，例如 360 -> 330。
-static int   GRAB_BOTTOM_Y        = 330;
+static int   GRAB_BOTTOM_Y        = 445;
 
 // 抓取动作置信度阈值。
 //   detect_run 里的 0.5 只是“允许模型输出候选框”的阈值。
@@ -91,7 +93,7 @@ static int   GRAB_BOTTOM_Y        = 330;
 //   0.7 左右误触发抓取：提高 ACTION_CONF_THRESH，例如 0.85 -> 0.90。
 //   真球靠近后仍然不抓：降低 ACTION_CONF_THRESH，例如 0.85 -> 0.80。
 static float TRACK_CONF_THRESH    = 0.80f;
-static float ACTION_CONF_THRESH   = 0.85f;
+static float ACTION_CONF_THRESH   = 0.70f;
 
 // 允许进入追踪的最小框面积。
 //   日志里 area=0.002 这类通常是远处/背景小假框，不应该驱动车追踪。
@@ -115,8 +117,8 @@ static int   GRAB_CENTER_MARGIN   = 80;
 // 底盘速度，单位是 Motor [-100,100]，底层会按 speed_scale=250 转成 RPM。
 //   车整体太快/撞球：降低 CHASE_SPEED。
 //   车追不上球或地面摩擦大不动：提高 CHASE_SPEED。
-static int   CHASE_SPEED          = 12;
-static int   FORWARD_PULSE_US     = 30 * 1000;
+static int   CHASE_SPEED          = 44;
+static int   FORWARD_PULSE_US     = 95 * 1000;
 
 // 中距离弧线追踪。
 //   当球没有正好在中心、但也没偏得离谱时，不原地转，而是走一小段弧线。
@@ -125,18 +127,18 @@ static int   FORWARD_PULSE_US     = 30 * 1000;
 //   TRACK_STEER_MAX：上限，防止弧线转向又变成猛甩。
 //   调整太慢：提高 TRACK_STEER_KP 或 TRACK_STEER_MAX。
 //   调整太猛/还是容易把球甩丢：降低 TRACK_STEER_KP 或 TRACK_STEER_MAX。
-static float TRACK_STEER_KP       = 0.08f;
-static int   TRACK_STEER_MIN      = 4;
-static int   TRACK_STEER_MAX      = 10;
+static float TRACK_STEER_KP       = 0.16f;
+static int   TRACK_STEER_MIN      = 7;
+static int   TRACK_STEER_MAX      = 24;
 
 // Old-style pulse turning used by the simpler chase/grab state machine.
 //   TURN_SPEED: in-place turn speed.
 //   K_TURN_PULSE: area_ratio -> turn pulse scale.
 //   TURN_PULSE_MIN/MAX: clamp each turn pulse.
-static int   TURN_SPEED           = 14;
+static int   TURN_SPEED           = 28;
 static float K_TURN_PULSE         = 260.0f;
-static int   TURN_PULSE_MIN       = 20 * 1000;
-static int   TURN_PULSE_MAX       = 45 * 1000;
+static int   TURN_PULSE_MIN       = 35 * 1000;
+static int   TURN_PULSE_MAX       = 85 * 1000;
 
 // 没看到球时的搜索动作。
 //   SEARCH_SPEED：搜索旋转速度。
@@ -144,21 +146,21 @@ static int   TURN_PULSE_MAX       = 45 * 1000;
 //   SEARCH_PERIOD_FRAMES：多少帧换一次搜索方向。
 //   没球时转太大：降低 SEARCH_SPEED 或 SEARCH_PULSE_US。
 //   找球太慢：提高 SEARCH_SPEED 或减小 SEARCH_PERIOD_FRAMES。
-static int   SEARCH_SPEED         = 14;
-static int   SEARCH_PULSE_US      = 50 * 1000;
+static int   SEARCH_SPEED         = 24;
+static int   SEARCH_PULSE_US      = 80 * 1000;
 static int   SEARCH_PERIOD_FRAMES = 4;
 
 // 近距离抓取前的微调。
 //   球已经接近抓取距离，但 cx 还没落入 GRAB_CENTER_MARGIN 时，会短促原地微调。
 //   抓取前左右扭太厉害：降低 CLOSE_ALIGN_SPEED 或 CLOSE_ALIGN_PULSE_US。
 //   抓取前对不准：适当提高 CLOSE_ALIGN_PULSE_US，或调 CAMERA_TO_GRIPPER_OFFSET_PX。
-static int   CLOSE_ALIGN_SPEED    = 6;
-static int   CLOSE_ALIGN_PULSE_US = 15 * 1000;
+static int   CLOSE_ALIGN_SPEED    = 14;
+static int   CLOSE_ALIGN_PULSE_US = 38 * 1000;
 
 // 抓取确认帧数。
 //   太容易误抓：提高这个值。
 //   反应太慢：降低这个值。
-static int   GRAB_CONFIRM_THRESHOLD = 3;
+static int   GRAB_CONFIRM_THRESHOLD = 2;
 
 // 后退保护参数。
 //   当前主流程不会在抓取前主动后退，避免前进/后退振荡。
@@ -179,7 +181,7 @@ static int   GRAB_LEFT_TURN_COUNT = 0;
 //   STARTUP_WARMUP_FRAMES：启动前多少帧只推理不动，等曝光和缓冲稳定。
 //   NO_BALL_SLEEP_US：搜索动作之间的停顿。
 //   POST_GRAB_PAUSE_US：抓取完成后的停顿。
-static int   STARTUP_WARMUP_FRAMES = 30;
+static int   STARTUP_WARMUP_FRAMES = 5;
 static int   LOST_HOLD_FRAMES = 8;
 static int   NO_BALL_SLEEP_US     = 40 * 1000;
 static int   POST_GRAB_PAUSE_US   = 500 * 1000;
@@ -427,61 +429,6 @@ static void signal_handler(int /*sig*/) {
     exit(0);
 }
 
-// ── JPEG decode helper ────────────────────────────────────────────────────────
-// Decode MJPEG → native RGB, then letterbox-pad to (out_w × out_h).
-// pad_x, pad_y: pixels added on each side; scale: native→model scale factor.
-// Returns 0 on success.
-static int decode_mjpeg(const uint8_t* jpeg_data, size_t jpeg_len,
-                        uint8_t* rgb_out, int out_w, int out_h,
-                        int* pad_x = nullptr, int* pad_y = nullptr,
-                        float* scale_out = nullptr)
-{
-    tjhandle tj = tjInitDecompress();
-    if (!tj) return -1;
-
-    int w, h, subsamp, colorspace;
-    if (tjDecompressHeader3(tj, jpeg_data, jpeg_len,
-                            &w, &h, &subsamp, &colorspace) < 0) {
-        tjDestroy(tj); return -1;
-    }
-
-    uint8_t* tmp = static_cast<uint8_t*>(malloc(w * h * 3));
-    if (!tmp) { tjDestroy(tj); return -1; }
-    int ret = tjDecompress2(tj, jpeg_data, jpeg_len,
-                            tmp, w, 0, h, TJPF_RGB, TJFLAG_FASTDCT);
-    tjDestroy(tj);
-    if (ret < 0) { free(tmp); return -1; }
-
-    // Letterbox: scale uniformly so image fits in out_w × out_h, pad with 114
-    float scale = std::min((float)out_w / w, (float)out_h / h);
-    int new_w = (int)(w * scale + 0.5f);
-    int new_h = (int)(h * scale + 0.5f);
-    int off_x = (out_w - new_w) / 2;
-    int off_y = (out_h - new_h) / 2;
-    if (pad_x)     *pad_x = off_x;
-    if (pad_y)     *pad_y = off_y;
-    if (scale_out) *scale_out = scale;
-
-    // Fill background with 114
-    memset(rgb_out, 114, out_w * out_h * 3);
-
-    // Nearest-neighbour scale into the padded region
-    for (int y = 0; y < new_h; y++) {
-        int src_y = (int)(y / scale);
-        if (src_y >= h) src_y = h - 1;
-        for (int x = 0; x < new_w; x++) {
-            int src_x = (int)(x / scale);
-            if (src_x >= w) src_x = w - 1;
-            const uint8_t* src = tmp + (src_y * w + src_x) * 3;
-            uint8_t*       dst = rgb_out + ((y + off_y) * out_w + (x + off_x)) * 3;
-            dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2];
-        }
-    }
-
-    free(tmp);
-    return 0;
-}
-
 // ── Save raw JPEG to file ─────────────────────────────────────────────────────
 static int save_jpeg(const char* path, const uint8_t* data, size_t len)
 {
@@ -538,7 +485,7 @@ static int save_rgb_as_jpeg(const char* path, const uint8_t* rgb, int w, int h)
 }
 
 // ── test-uvc: capture one frame and save as JPEG ─────────────────────────────
-static int cmd_test_uvc(int uvc_index)
+static int cmd_test_uvc(int uvc_index, const char* output_path)
 {
     UvcCapture capture;
     if (capture.open(uvc_index, FRAME_WIDTH, FRAME_HEIGHT, 30) != 0) {
@@ -564,13 +511,17 @@ static int cmd_test_uvc(int uvc_index)
         return 1;
     }
     LOGI("Got MJPEG frame: %d bytes", len);
-    save_jpeg("capture.jpg", buf, len);
+    if (save_jpeg(output_path, buf, len) != 0) {
+        free(buf);
+        return 1;
+    }
     free(buf);
     return 0;
 }
 
 // ── test-yolo: capture one frame, run inference, draw bboxes, save result ────
-static int cmd_test_yolo(const char* model_path, int uvc_index)
+static int cmd_test_yolo(const char* model_path, int uvc_index,
+                         const char* capture_path, const char* result_path)
 {
     // Open camera
     UvcCapture capture;
@@ -608,14 +559,16 @@ static int cmd_test_yolo(const char* model_path, int uvc_index)
         free(mjpeg_buf); detect_deinit(&rknn_ctx); return 1;
     }
     LOGI("Got MJPEG frame: %d bytes", jpeg_len);
-    save_jpeg("capture.jpg", mjpeg_buf, jpeg_len);  // also save raw capture
+    if (save_jpeg(capture_path, mjpeg_buf, jpeg_len) != 0) {
+        free(mjpeg_buf); detect_deinit(&rknn_ctx); return 1;
+    }
 
     // Decode to RGB letterboxed to model resolution, get letterbox params
     uint8_t* rgb_model = static_cast<uint8_t*>(malloc(model_w * model_h * 3));
     int lb_pad_x = 0, lb_pad_y = 0;
     float lb_scale = 1.0f;
-    if (decode_mjpeg(mjpeg_buf, jpeg_len, rgb_model, model_w, model_h,
-                     &lb_pad_x, &lb_pad_y, &lb_scale) != 0) {
+    if (decode_mjpeg_letterbox(mjpeg_buf, jpeg_len, rgb_model, model_w, model_h,
+                               &lb_pad_x, &lb_pad_y, &lb_scale) != 0) {
         LOGE("JPEG decode failed");
         free(mjpeg_buf); free(rgb_model); detect_deinit(&rknn_ctx); return 1;
     }
@@ -667,7 +620,10 @@ static int cmd_test_yolo(const char* model_path, int uvc_index)
                      0, 255, 0);
     }
 
-    save_rgb_as_jpeg("result.jpg", rgb_disp, FRAME_WIDTH, FRAME_HEIGHT);
+    if (save_rgb_as_jpeg(result_path, rgb_disp, FRAME_WIDTH, FRAME_HEIGHT) != 0) {
+        free(rgb_disp);
+        return 1;
+    }
     free(rgb_disp);
     return 0;
 }
@@ -1024,9 +980,11 @@ static void usage(const char* prog) {
     LOGI("  config default: /home/orangepi/starry/app/tennis.conf");
     LOGI("  override config: TENNIS_CONFIG=/path/to/tennis.conf %s ...", prog);
     LOGI("");
-    LOGI("  %s test-uvc [uvc_device_index]          -- capture one frame → capture.jpg", prog);
-    LOGI("  %s test-yolo <model.rknn> [uvc_index]   -- detect one frame  → result.jpg", prog);
+    LOGI("  %s test-uvc [uvc_device_index] [output.jpg]", prog);
+    LOGI("  %s test-yolo <model.rknn> [uvc_index] [capture.jpg] [result.jpg]", prog);
     LOGI("  %s test-npu <model.rknn> [iterations]   -- synthetic NPU loop, no camera", prog);
+    LOGI("  %s bench-image <model.rknn> <image.jpg> [--warmup N] [--repeat N] [--mode inference|end-to-end] [--csv PATH]", prog);
+    LOGI("  %s bench-dir <model.rknn> <image_dir>   [--warmup N] [--repeat N] [--mode inference|end-to-end] [--csv PATH]", prog);
     LOGI("  %s test-motor [uart_dev] [m1=<rpm>] [m2=<rpm>]", prog);
     LOGI("      -- no m1/m2: run auto sequence");
     LOGI("      -- with m1/m2: hold that speed for 5s then stop");
@@ -1048,7 +1006,8 @@ int main(int argc, char** argv)
     // ── Sub-commands ──────────────────────────────────────────────────────────
     if (strcmp(argv[1], "test-uvc") == 0) {
         int idx = (argc >= 3) ? atoi(argv[2]) : 0;
-        return cmd_test_uvc(idx);
+        const char* output_path = (argc >= 4) ? argv[3] : "capture.jpg";
+        return cmd_test_uvc(idx, output_path);
     }
     if (strcmp(argv[1], "test-yolo") == 0) {
         if (argc < 3) {
@@ -1056,7 +1015,9 @@ int main(int argc, char** argv)
             usage(argv[0]); return 1;
         }
         int idx = (argc >= 4) ? atoi(argv[3]) : 0;
-        return cmd_test_yolo(argv[2], idx);
+        const char* capture_path = (argc >= 5) ? argv[4] : "capture.jpg";
+        const char* result_path = (argc >= 6) ? argv[5] : "result.jpg";
+        return cmd_test_yolo(argv[2], idx, capture_path, result_path);
     }
     if (strcmp(argv[1], "test-npu") == 0) {
         if (argc < 3) {
@@ -1065,6 +1026,20 @@ int main(int argc, char** argv)
         }
         int iterations = (argc >= 4) ? atoi(argv[3]) : 100;
         return cmd_test_npu(argv[2], iterations);
+    }
+    if (strcmp(argv[1], "bench-image") == 0) {
+        if (argc < 4) {
+            LOGE("bench-image requires <model.rknn> <image.jpg>");
+            usage(argv[0]); return 1;
+        }
+        return cmd_bench_image(argv[0], argv[2], argv[3], argc - 4, argv + 4);
+    }
+    if (strcmp(argv[1], "bench-dir") == 0) {
+        if (argc < 4) {
+            LOGE("bench-dir requires <model.rknn> <image_dir>");
+            usage(argv[0]); return 1;
+        }
+        return cmd_bench_dir(argv[0], argv[2], argv[3], argc - 4, argv + 4);
     }
     if (strcmp(argv[1], "test-motor") == 0) {
         const char* dev = (argc >= 3) ? argv[2] : "/dev/ttyUSB0";
@@ -1153,8 +1128,8 @@ int main(int argc, char** argv)
         // 2. Decode MJPEG → RGB letterboxed to model input, capture letterbox params
         int lb_pad_x = 0, lb_pad_y = 0;
         float lb_scale = 1.0f;
-        if (decode_mjpeg(mjpeg_buf, jpeg_len, rgb_buf, model_w, model_h,
-                         &lb_pad_x, &lb_pad_y, &lb_scale) != 0) {
+        if (decode_mjpeg_letterbox(mjpeg_buf, jpeg_len, rgb_buf, model_w, model_h,
+                                   &lb_pad_x, &lb_pad_y, &lb_scale) != 0) {
             LOGW("[Frame %d] JPEG decode failed", frame_idx);
             continue;
         }
@@ -1332,11 +1307,10 @@ int main(int argc, char** argv)
             bool area_too_far = area_ratio < GRAB_AREA;
             bool area_ready = !area_too_far;
             bool distance_ready = area_ready && bottom_ready;
-            // near_zone 表示“已经足够接近，需要从追球切到近距离微调”。
-            // 如果这个阈值开得太早，车会在还没真正靠近时就停止前冲，
-            // 然后只做很轻的左右修正，看起来像“停着不动”。
-            // 这里把触发点收紧到更接近抓取区，让车多往前追一点再进入微调。
-            bool near_zone = bottom_ready || area_ratio >= GRAB_AREA * 0.92f;
+            // near_zone 表示“已经比较接近，需要从距离脉冲切到保守微调”。
+            // 这个阈值不能太早，否则 1m 左右就会进入很短的 near nudge，
+            // 看起来像卡住；但也不能太晚，否则会恢复成撞球式前冲。
+            bool near_zone = bottom_ready || area_ratio >= GRAB_AREA * 0.88f;
             bool grab_ready = distance_ready && grab_centered && action_confident;
 
             // 一旦重新看到球，就清零搜索计数。
@@ -1462,51 +1436,74 @@ int main(int argc, char** argv)
                                      std::min(TURN_PULSE_MAX,
                                               static_cast<int>(K_TURN_PULSE * area_ratio * 1000)));
 
-                if (centered) {
-                    // 球已经在追踪中心范围内。
-                    // 用短前进脉冲，既不会卡得太明显，也避免连续前冲过头。
-                    LOGD("[TRACK] forward pulse area=%.3f bottom_y=%d cx=%d track_offset=%d pulse=%dms speed=%d conf=%.3f",
-                         area_ratio, ball_bottom_y, ball_cx, track_offset,
-                         FORWARD_PULSE_US / 1000, CHASE_SPEED, dets[best].score);
-                    motor.forward(CHASE_SPEED);
-                    usleep(FORWARD_PULSE_US);
-                    motor.standby();
-                } else if (near_zone) {
+                if (near_zone) {
                     // 球已经接近，但还没满足抓取条件。
-                    // 这时不能再大幅转头，否则球会从视野里甩出去。
-                    LOGD("[TRACK] near small-align area=%.3f bottom_y=%d cx=%d track_offset=%d pulse=%dms speed=%d conf=%.3f",
-                         area_ratio, ball_bottom_y, ball_cx, track_offset,
-                         CLOSE_ALIGN_PULSE_US / 1000, CLOSE_ALIGN_SPEED, dets[best].score);
-                    if (track_offset < 0) {
-                        motor.drive(-CLOSE_ALIGN_SPEED, CLOSE_ALIGN_SPEED);
+                    // 近处必须先限速限时，避免横向已经对准时仍然连续前冲撞球。
+                    if (grab_centered) {
+                        int near_forward_speed = std::min(CHASE_SPEED, CLOSE_ALIGN_SPEED + 8);
+                        int near_forward_pulse_us = std::min(FORWARD_PULSE_US,
+                                                             CLOSE_ALIGN_PULSE_US + 18 * 1000);
+                        LOGD("[TRACK] near forward nudge area=%.3f bottom_y=%d cx=%d grab_offset=%d pulse=%dms speed=%d conf=%.3f",
+                             area_ratio, ball_bottom_y, ball_cx, grab_offset,
+                             near_forward_pulse_us / 1000, near_forward_speed, dets[best].score);
+                        motor.forward(near_forward_speed);
+                        usleep(near_forward_pulse_us);
                     } else {
-                        motor.drive(CLOSE_ALIGN_SPEED, -CLOSE_ALIGN_SPEED);
+                        LOGD("[TRACK] near small-align area=%.3f bottom_y=%d cx=%d grab_offset=%d pulse=%dms speed=%d conf=%.3f",
+                             area_ratio, ball_bottom_y, ball_cx, grab_offset,
+                             CLOSE_ALIGN_PULSE_US / 1000, CLOSE_ALIGN_SPEED, dets[best].score);
+                        if (grab_offset < 0) {
+                            motor.drive(-CLOSE_ALIGN_SPEED, CLOSE_ALIGN_SPEED);
+                        } else {
+                            motor.drive(CLOSE_ALIGN_SPEED, -CLOSE_ALIGN_SPEED);
+                        }
+                        usleep(CLOSE_ALIGN_PULSE_US);
                     }
-                    usleep(CLOSE_ALIGN_PULSE_US);
+                    motor.standby();
+                } else if (centered) {
+                    // 横向对准后，根据球的远近决定前进速度和脉冲时间：
+                    //   - 远：速度更接近 CHASE_SPEED，脉冲更接近 FORWARD_PULSE_US；
+                    //   - 近：速度/脉冲逐步收短，避免一口气冲到球上。
+                    float approach = area_ratio / std::max(0.001f, GRAB_AREA * 0.88f);
+                    approach = std::max(0.0f, std::min(1.0f, approach));
+                    int forward_speed = static_cast<int>(
+                        CLOSE_ALIGN_SPEED + (CHASE_SPEED - CLOSE_ALIGN_SPEED) * (1.0f - approach));
+                    int forward_pulse_us = static_cast<int>(
+                        CLOSE_ALIGN_PULSE_US + (FORWARD_PULSE_US - CLOSE_ALIGN_PULSE_US) * (1.0f - approach));
+                    forward_speed = std::max(CLOSE_ALIGN_SPEED, std::min(CHASE_SPEED, forward_speed));
+                    forward_pulse_us = std::max(CLOSE_ALIGN_PULSE_US,
+                                                std::min(FORWARD_PULSE_US, forward_pulse_us));
+
+                    LOGD("[TRACK] forward distance-pulse area=%.3f bottom_y=%d cx=%d approach=%.2f pulse=%dms speed=%d conf=%.3f",
+                         area_ratio, ball_bottom_y, ball_cx, approach,
+                         forward_pulse_us / 1000, forward_speed, dets[best].score);
+                    motor.forward(forward_speed);
+                    usleep(forward_pulse_us);
                     motor.standby();
                 } else if (abs_track_offset <= TRACK_SOFT_MARGIN) {
-                    // 中距离柔和追踪：
-                    // 球已经基本在前方，只是还有一点左右偏差。
-                    // 这里不要原地猛转，而是给一个很短的弧线脉冲，边走边修。
-                    int steer = static_cast<int>(abs_track_offset * TRACK_STEER_KP);
-                    steer = std::max(TRACK_STEER_MIN, std::min(TRACK_STEER_MAX, steer));
-                    int left_speed = CHASE_SPEED;
-                    int right_speed = CHASE_SPEED;
+                    // 中距离方向修正：
+                    // 球还没正对时只原地转向，不向前走。等下一帧进入
+                    // centered 后再前进，避免“转一下走一下”导致越走越偏。
+                    float approach = area_ratio / std::max(0.001f, GRAB_AREA * 0.88f);
+                    approach = std::max(0.0f, std::min(1.0f, approach));
+                    int aim_turn_speed = static_cast<int>(TURN_SPEED * (0.75f + 0.25f * (1.0f - approach)));
+                    int aim_turn_pulse_us = static_cast<int>(
+                        TURN_PULSE_MIN + (TURN_PULSE_MAX - TURN_PULSE_MIN) * (1.0f - approach));
+                    aim_turn_speed = std::max(CLOSE_ALIGN_SPEED, std::min(TURN_SPEED, aim_turn_speed));
+                    aim_turn_pulse_us = std::max(TURN_PULSE_MIN,
+                                                 std::min(TURN_PULSE_MAX, aim_turn_pulse_us));
                     if (track_offset < 0) {
-                        left_speed = std::max(1, CHASE_SPEED - steer);
-                        right_speed = CHASE_SPEED + steer;
-                        LOGD("[TRACK] soft arc left area=%.3f bottom_y=%d cx=%d track_offset=%d steer=%d pulse=%dms speed=(%d,%d) conf=%.3f",
+                        LOGD("[TRACK] aim left area=%.3f bottom_y=%d cx=%d track_offset=%d approach=%.2f pulse=%dms speed=%d conf=%.3f",
                              area_ratio, ball_bottom_y, ball_cx, track_offset,
-                             steer, FORWARD_PULSE_US / 1000, left_speed, right_speed, dets[best].score);
+                             approach, aim_turn_pulse_us / 1000, aim_turn_speed, dets[best].score);
+                        motor.drive(-aim_turn_speed, aim_turn_speed);
                     } else {
-                        left_speed = CHASE_SPEED + steer;
-                        right_speed = std::max(1, CHASE_SPEED - steer);
-                        LOGD("[TRACK] soft arc right area=%.3f bottom_y=%d cx=%d track_offset=%d steer=%d pulse=%dms speed=(%d,%d) conf=%.3f",
+                        LOGD("[TRACK] aim right area=%.3f bottom_y=%d cx=%d track_offset=%d approach=%.2f pulse=%dms speed=%d conf=%.3f",
                              area_ratio, ball_bottom_y, ball_cx, track_offset,
-                             steer, FORWARD_PULSE_US / 1000, left_speed, right_speed, dets[best].score);
+                             approach, aim_turn_pulse_us / 1000, aim_turn_speed, dets[best].score);
+                        motor.drive(aim_turn_speed, -aim_turn_speed);
                     }
-                    motor.drive(left_speed, right_speed);
-                    usleep(FORWARD_PULSE_US);
+                    usleep(aim_turn_pulse_us);
                     motor.standby();
                 } else {
                     // 偏得比较厉害时，再用老式原地短脉冲转向。

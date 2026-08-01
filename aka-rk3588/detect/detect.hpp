@@ -9,6 +9,7 @@
 #include "yolov8.h"        // rknn_app_context_t, inference_yolov8_model
 #include "postprocess.h"   // object_detect_result_list
 #include "image_utils.h"   // image_buffer_t
+#include "perf/timing.hpp"
 
 // Detection box (same layout as sg2002 detect.hpp)
 typedef struct {
@@ -34,7 +35,7 @@ void detect_deinit(rknn_app_context_t* ctx);
 // ── Inference ─────────────────────────────────────────────────────────────────
 
 // Run YOLOv8 inference on an RGB888 image already letterboxed to model_w×model_h.
-// pad_x, pad_y, lbox_scale: letterbox parameters from decode_mjpeg,
+// pad_x, pad_y, lbox_scale: letterbox parameters from decode_mjpeg_letterbox,
 //   used to map bbox coords back to original camera frame (orig_w × orig_h).
 // Returns number of detections.
 int detect_run(rknn_app_context_t* ctx,
@@ -42,7 +43,9 @@ int detect_run(rknn_app_context_t* ctx,
                int orig_w, int orig_h,
                int pad_x, int pad_y, float lbox_scale,
                float conf_thresh, float iou_thresh,
-               std::vector<detection>& dets);
+               std::vector<detection>& dets,
+               perf::DetectStageTiming* timing = nullptr,
+               bool verbose = true);
 
 // Run one inference and validate that every output tensor is available.
 // This path skips camera decoding and CPU post-processing so it can be used

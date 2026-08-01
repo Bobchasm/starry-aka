@@ -1,0 +1,450 @@
+# 机器人测试说明
+
+本文档说明 `aka-rk3588/tennis` 应用的测试入口。测试目标是分别验证摄像头、RKNN/NPU、检测后处理、底盘串口、机械臂串口和完整抓球流程。
+
+## 基本运行方式
+
+进入板端应用目录：
+
+```bash
+cd /home/orangepi/starry/app
+```
+
+所有示例命令都显式设置动态库路径，并默认使用 `sudo`：
+
+```bash
+sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis <command>
+```
+
+`LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib` 用于让应用找到随包携带的 RKNN、UVC、USB、JPEG 等运行库。进行性能对比时，应使用同一个 `tennis` 可执行文件、同一个 `tennis.rknn`、同一批测试图片和同一份 `tennis.conf`。
+
+## Linux 权限说明
+
+Linux 上普通用户可能没有摄像头 USB 设备或 UART 设备的读写权限，因此本文测试命令默认使用 `sudo env ...`。未使用 `sudo` 时可能出现以下错误：
+
+```text
+[UvcCapture] uvc_open failed: Access denied
+```
+
+Starry shell 通常以 `root` 身份运行，可以根据实际环境省略 `sudo`。
+
+## 命令总览
+
+| 命令 | 验证范围 | 摄像头 | NPU | 底盘/机械臂 |
+| --- | --- | --- | --- | --- |
+| `test-uvc` | UVC 设备打开和单帧采集 | 需要 | 不需要 | 不需要 |
+| `test-yolo` | 单帧采集、解码、推理、后处理、画框 | 需要 | 需要 | 不需要 |
+| `test-npu` | RKNN/NPU 基础推理稳定性 | 不需要 | 需要 | 不需要 |
+| `bench-image` | 单张离线图片的分阶段耗时 | 不需要 | 需要 | 不需要 |
+| `bench-dir` | 多张离线图片的批量分阶段耗时 | 不需要 | 需要 | 不需要 |
+| `test-motor` | 底盘 UART 和电机控制响应 | 不需要 | 不需要 | 底盘 |
+| `test-arm` | 机械臂 UART 和动作序列 | 不需要 | 不需要 | 机械臂 |
+| 主流程 | 实时检测、追踪、靠近、抓取 | 需要 | 需要 | 底盘 + 机械臂 |
+
+推荐验证顺序：
+
+```text
+test-uvc -> test-yolo -> test-npu -> bench-image/bench-dir -> test-motor -> test-arm -> 主流程
+```
+
+下面的示例命令默认在 `/home/orangepi/starry/app` 运行。目录约定：
+
+| 目录 | 用途 |
+| --- | --- |
+| `test-images/` | 输入图片样本 |
+| `result/` | 测试输出图片和 CSV |
+
+命令中的 `TS=$(date +%Y%m%d_%H%M%S)` 用于生成当前时间戳。后续路径里的 `${TS}` 会自动替换成类似 `20260801_153045` 的字符串，用来避免覆盖已有测试结果。`test-images/` 和 `result/` 目录需要提前创建。
+
+## 摄像头采集：`test-uvc`
+
+目的：验证 UVC 摄像头能否打开，并保存一帧原始 MJPEG 图像。
+
+命令：
+
+```bash
+TS=$(date +%Y%m%d_%H%M%S)
+sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis test-uvc 0 "result/capture_${TS}.jpg"
+```
+
+参数：
+
+| 参数 | 含义 |
+| --- | --- |
+| `test-uvc` | 进入摄像头单帧采集测试 |
+| `0` | UVC 设备索引，通常第一路摄像头为 `0` |
+| `result/capture_${TS}.jpg` | 输出 JPEG 图片路径；省略时默认为 `capture.jpg` |
+
+输出：
+
+| 输出 | 含义 |
+| --- | --- |
+| `result/capture_${TS}.jpg` | 指定位置保存的一帧摄像头原始图像 |
+| `Failed to open UVC device` | 摄像头打开失败 |
+
+辅助检查命令：
+
+```bash
+lsusb
+ls -l /dev/video*
+```
+
+## 单帧检测：`test-yolo`
+
+目的：验证摄像头采集、JPEG 解码、RKNN 推理、YOLO 后处理和结果画框是否能够完成一次闭环。
+
+命令：
+
+```bash
+TS=$(date +%Y%m%d_%H%M%S)
+sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis test-yolo tennis.rknn 0 \
+  "result/yolo-capture_${TS}.jpg" \
+  "result/yolo-result_${TS}.jpg"
+```
+
+参数：
+
+| 参数 | 含义 |
+| --- | --- |
+| `test-yolo` | 进入单帧检测测试 |
+| `tennis.rknn` | RKNN 模型文件路径。示例中模型位于当前目录 |
+| `0` | UVC 设备索引，通常第一路摄像头为 `0` |
+| `result/yolo-capture_${TS}.jpg` | 原始采集图像输出路径；省略时默认为 `capture.jpg` |
+| `result/yolo-result_${TS}.jpg` | 检测结果图输出路径；省略时默认为 `result.jpg` |
+
+输出：
+
+| 输出 | 含义 |
+| --- | --- |
+| `result/yolo-capture_${TS}.jpg` | 原始摄像头采集图像 |
+| `result/yolo-result_${TS}.jpg` | 带检测框的结果图 |
+| `cls` | 检测类别 |
+| `score` | 检测置信度 |
+| `bbox` | 检测框位置和尺寸 |
+
+适用场景：确认模型能否在当前摄像头画面中检测到网球。该命令只执行单帧检测，不用于评估实时帧率。
+
+## 纯 NPU 推理：`test-npu`
+
+目的：在不使用摄像头和真实后处理的情况下，用合成输入循环调用 RKNN，验证 NPU 推理通路稳定性。
+
+命令：
+
+```bash
+sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis test-npu tennis.rknn 100
+```
+
+参数：
+
+| 参数 | 含义 |
+| --- | --- |
+| `test-npu` | 进入纯 NPU 循环测试 |
+| `tennis.rknn` | RKNN 模型文件路径 |
+| `100` | 推理迭代次数 |
+
+核心指标：
+
+| 字段 | 含义 |
+| --- | --- |
+| `test_success` | 成功推理次数 |
+| `test_failed` | 失败次数 |
+| `output_valid` | 输出 tensor 是否有效 |
+| `inference_avg_us` | 平均推理耗时 |
+| `inference_min_us` | 最小推理耗时 |
+| `inference_max_us` | 最大推理耗时 |
+
+适用场景：主流程在 Starry 上重启、无响应或推理异常时，先用该命令确认 RKNPU 基础调用是否稳定。
+
+## 单图 Benchmark：`bench-image`
+
+目的：对同一张 JPEG 图片重复执行检测，统计文件读取、解码预处理、RKNN 输入设置、RKNN 执行、输出获取和后处理耗时。
+
+单图 benchmark 从 `test-images/` 读取输入图片，将 CSV 写入 `result/`。可以先用 `test-uvc` 生成一张实际图片：
+
+```bash
+IMAGE="test-images/sample.jpg"
+sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis test-uvc 0 "$IMAGE"
+```
+
+推理模式命令。图片只读取和解码一次，主要统计 RKNN 与后处理：
+
+```bash
+TS=$(date +%Y%m%d_%H%M%S)
+IMAGE=test-images/sample.jpg
+sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis bench-image tennis.rknn "$IMAGE" \
+  --warmup 5 \
+  --repeat 100 \
+  --mode inference \
+  --csv "result/bench-image_${TS}.csv"
+```
+
+端到端模式命令。每轮重新读取和解码图片：
+
+```bash
+TS=$(date +%Y%m%d_%H%M%S)
+IMAGE=test-images/sample.jpg
+sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis bench-image tennis.rknn "$IMAGE" \
+  --warmup 5 \
+  --repeat 50 \
+  --mode end-to-end \
+  --csv "result/bench-image-e2e_${TS}.csv"
+```
+
+位置参数：
+
+| 参数 | 含义 |
+| --- | --- |
+| `bench-image` | 进入单图 benchmark |
+| `tennis.rknn` | RKNN 模型文件路径 |
+| `test-images/sample.jpg` | 待测试 JPEG 图片路径，可替换为任意输入图片 |
+
+选项参数：
+
+| 参数 | 含义 |
+| --- | --- |
+| `--warmup N` | 预热轮数，不计入统计 |
+| `--repeat N` | 正式统计轮数 |
+| `--mode inference` | 只统计 RKNN 输入、执行、取输出和后处理 |
+| `--mode end-to-end` | 每轮统计读图、解码、推理和后处理 |
+| `--csv PATH` | 保存逐轮 CSV 数据 |
+| `--infer-log on/off` | 是否打印 detect 内部日志，默认 `off` |
+
+## 批量图片 Benchmark：`bench-dir`
+
+目的：对一个目录内的所有 `.jpg/.jpeg` 图片逐张执行 benchmark，用于比较不同距离、角度和光照条件下的 Linux 与 Starry 性能。
+
+确认 `test-images/` 和 `result/` 目录已经存在。
+
+命令：
+
+```bash
+TS=$(date +%Y%m%d_%H%M%S)
+sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis bench-dir tennis.rknn test-images \
+  --warmup 2 \
+  --repeat 10 \
+  --mode inference \
+  --csv "result/bench-dir_${TS}.csv"
+```
+
+位置参数：
+
+| 参数 | 含义 |
+| --- | --- |
+| `bench-dir` | 进入批量图片 benchmark |
+| `tennis.rknn` | RKNN 模型文件路径 |
+| `test-images` | 图片目录路径，只扫描 `.jpg` 和 `.jpeg` |
+
+选项参数与 `bench-image` 相同。`bench-dir` 默认 `warmup=2`、`repeat=10`，适合图片数量较多的测试集。
+
+输出：
+
+| 输出 | 含义 |
+| --- | --- |
+| 终端进度 | 当前处理到第几张图片 |
+| 终端 summary | 所有成功样本的总体耗时统计 |
+| `result/bench-dir_${TS}.csv` | 每张图片、每轮测试的详细数据 |
+
+## 测试图片准备
+
+方式一：手动采集单张图片。
+
+```bash
+TS=$(date +%Y%m%d_%H%M%S)
+sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis test-uvc 0 "test-images/near-center_${TS}.jpg"
+```
+
+方式二：连续采样。脚本只调用 `test-uvc`，不使用 NPU，不控制底盘和机械臂。
+
+```bash
+cd /home/orangepi/starry/app
+OUT_DIR=/home/orangepi/starry/app/test-images \
+  /home/orangepi/starry/aka-rk3588/tools/collect_bench_images.sh 0 30
+```
+
+脚本参数：
+
+| 参数 | 含义 |
+| --- | --- |
+| 第 1 个参数 | UVC 设备索引，通常为 `0` |
+| 第 2 个参数 | 采集图片数量 |
+| `OUT_DIR` | 输出目录，默认 `/home/orangepi/starry/app/test-images` |
+| `SLEEP_SEC` | 两次采集之间的间隔，默认 `0.2` 秒 |
+
+方式三：复制外部图片。建议按场景命名：
+
+```text
+far-left-01.jpg
+far-center-01.jpg
+near-center-01.jpg
+low-light-01.jpg
+```
+
+当前离线 benchmark 按 640x480 摄像头场景映射检测框。使用其他分辨率图片时，需要后续补充原图宽高传递。
+
+## Benchmark 指标
+
+终端 summary 示例：
+
+```text
+BENCH_IMAGE_SUMMARY total=100 success=100 failed=0
+  file_read              mean=...
+  decode_preprocess      mean=...
+  rknn_inputs_set        mean=...
+  rknn_run               mean=...
+  rknn_outputs_get       mean=...
+  postprocess            mean=...
+  total                  mean=...
+```
+
+统计字段：
+
+| 字段 | 含义 |
+| --- | --- |
+| `mean` | 平均耗时 |
+| `p50` | 中位数 |
+| `p90` / `p95` / `p99` | 尾延迟 |
+| `max` | 最大耗时 |
+
+CSV 字段：
+
+| 字段 | 含义 |
+| --- | --- |
+| `image` | 图片路径，仅 `bench-dir` 输出 |
+| `iteration` | 正式测试轮次 |
+| `success` | 本轮是否成功 |
+| `file_read_us` | 文件读取耗时 |
+| `decode_preprocess_us` | JPEG 解码和 letterbox 预处理耗时 |
+| `inputs_set_us` | `rknn_inputs_set` 耗时 |
+| `rknn_run_us` | `rknn_run` 耗时 |
+| `outputs_get_us` | `rknn_outputs_get` 耗时 |
+| `postprocess_us` | YOLO 输出解析和 NMS 耗时 |
+| `total_us` | 本轮总耗时 |
+| `detection_count` | 检测结果数量 |
+| `max_confidence` | 本轮最高置信度 |
+
+Linux 与 Starry 对比命令示例：
+
+```bash
+TS=$(date +%Y%m%d_%H%M%S)
+sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis bench-dir tennis.rknn test-images --warmup 2 --repeat 10 --mode inference --csv "result/linux_${TS}.csv"
+sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis bench-dir tennis.rknn test-images --warmup 2 --repeat 10 --mode inference --csv "result/starry_${TS}.csv"
+```
+
+优先分析字段：
+
+| 字段 | 说明 |
+| --- | --- |
+| `rknn_run_us` | NPU 执行和等待耗时 |
+| `outputs_get_us` | 输出同步和取回耗时 |
+| `postprocess_us` | CPU 后处理耗时 |
+| `total_us` | 应用可见总延迟 |
+| `p95` / `p99` | 长尾抖动 |
+
+## 底盘测试：`test-motor`
+
+目的：验证底盘 UART 设备和电机控制板响应。
+
+自动测试命令：
+
+```bash
+sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis test-motor /dev/ttyS6
+```
+
+指定速度命令：
+
+```bash
+sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis test-motor /dev/ttyS6 m1=200 m2=200
+sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis test-motor /dev/ttyS6 m1=-150 m2=150
+```
+
+参数：
+
+| 参数 | 含义 |
+| --- | --- |
+| `test-motor` | 进入底盘测试 |
+| `/dev/ttyS6` | 底盘控制板 UART 设备 |
+| `m1=200` | 电机 1 目标速度；不指定时执行内置自动序列 |
+| `m2=200` | 电机 2 目标速度；不指定时执行内置自动序列 |
+
+输出判定：
+
+| 输出 | 含义 |
+| --- | --- |
+| `ACK` | 控制板有响应 |
+| `NO RESPONSE` | 串口号、接线、电源或控制板固件可能异常 |
+
+## 机械臂测试：`test-arm`
+
+目的：验证机械臂 UART 设备和动作序列。
+
+命令：
+
+```bash
+sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis test-arm /dev/ttyS3 origin
+sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis test-arm /dev/ttyS3 pick
+sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis test-arm /dev/ttyS3 open_gripper
+sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis test-arm /dev/ttyS3 close_gripper
+```
+
+短别名：
+
+```bash
+sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis test-arm /dev/ttyS3 o
+sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis test-arm /dev/ttyS3 p
+sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis test-arm /dev/ttyS3 open
+sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis test-arm /dev/ttyS3 close
+```
+
+参数：
+
+| 参数 | 含义 |
+| --- | --- |
+| `test-arm` | 进入机械臂测试 |
+| `/dev/ttyS3` | 机械臂 UART 设备 |
+| `origin` / `o` | 回到初始姿态 |
+| `pick` / `p` | 执行抓取序列 |
+| `open_gripper` / `open` | 打开夹爪 |
+| `close_gripper` / `close` | 闭合夹爪 |
+
+输出判定：
+
+| 输出 | 含义 |
+| --- | --- |
+| `Arm initialized` | 机械臂串口已打开 |
+| 动作无响应 | 检查串口接线、电源、动作名和机械臂控制板状态 |
+
+## 完整抓球流程
+
+目的：运行实时抓球主流程，包括摄像头采集、检测、底盘控制和机械臂抓取。
+
+命令：
+
+```bash
+sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis tennis.rknn /dev/ttyS6 0 /dev/ttyS3
+```
+
+参数：
+
+| 参数 | 含义 |
+| --- | --- |
+| `tennis.rknn` | RKNN 模型文件路径 |
+| `/dev/ttyS6` | 底盘 UART 设备 |
+| `0` | UVC 设备索引 |
+| `/dev/ttyS3` | 机械臂 UART 设备 |
+
+完整流程异常时，应先使用前面的单项测试定位异常阶段，再决定是否调整底层驱动、NPU 性能或 `tennis.conf` 参数。
+
+## 后续流水线指标
+
+当前 benchmark 已覆盖离线推理阶段。后续实现实时流水线时，需要继续记录以下时间戳：
+
+| 指标 | 含义 |
+| --- | --- |
+| `capture_ts_us` | 摄像头帧完成时间 |
+| `decode_done_ts_us` | 解码完成时间 |
+| `infer_done_ts_us` | 推理完成时间 |
+| `control_ts_us` | 状态机使用检测结果的时间 |
+| `vision_age_us` | 控制时检测结果已经经过的时间 |
+| `control_period_us` | 控制循环周期 |
+
+流水线应采用 latest-frame 策略：队列长度最多为 1，旧帧直接丢弃，避免底盘按照过期画面行动。

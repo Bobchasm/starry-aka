@@ -1,4 +1,4 @@
-use alloc::collections::btree_map::BTreeMap;
+use alloc::collections::{btree_map::BTreeMap, btree_set::BTreeSet};
 
 use dma_api::{DArray, DeviceDma, DmaDirection};
 
@@ -51,6 +51,64 @@ impl GemPool {
         self.pool
             .get(&handle)
             .map(|data| (data.as_ptr().as_ptr() as usize, data.len()))
+    }
+
+    /// Get the size of a memory object from the address returned at creation.
+    pub fn get_obj_size_by_addr(&self, obj_addr: u64) -> Option<usize> {
+        self.pool
+            .values()
+            .find(|data| data.as_ptr().as_ptr() as u64 == obj_addr)
+            .map(|data| data.len())
+    }
+
+    /// Flush the task descriptor object and every GEM object containing a
+    /// register-command address referenced by this submission.
+    pub fn confirm_write_submission(
+        &mut self,
+        task_obj_addr: u64,
+        regcmd_addrs: &[u64],
+    ) -> Result<(), RknpuError> {
+        let mut handles = BTreeSet::new();
+        let task_handle = self
+            .pool
+            .iter()
+            .find(|(_, data)| data.as_ptr().as_ptr() as u64 == task_obj_addr)
+            .map(|(handle, _)| *handle)
+            .ok_or(RknpuError::InvalidHandle)?;
+        handles.insert(task_handle);
+
+        for &address in regcmd_addrs {
+            let handle = self
+                .pool
+                .iter()
+                .find(|(_, data)| {
+                    let start = data.dma_addr().as_u64();
+                    let end = start.saturating_add(data.len() as u64);
+                    address >= start && address < end
+                })
+                .map(|(handle, _)| *handle)
+                .ok_or(RknpuError::InvalidHandle)?;
+            handles.insert(handle);
+        }
+
+        for handle in handles {
+            self.pool
+                .get_mut(&handle)
+                .ok_or(RknpuError::InvalidHandle)?
+                .confirm_write_all();
+        }
+        Ok(())
+    }
+
+    /// Invalidate the task descriptors so userspace observes interrupt status
+    /// written by the NPU driver without touching unrelated contexts.
+    pub fn prepare_read_by_obj_addr(&mut self, obj_addr: u64) -> Result<(), RknpuError> {
+        self.pool
+            .values_mut()
+            .find(|data| data.as_ptr().as_ptr() as u64 == obj_addr)
+            .ok_or(RknpuError::InvalidHandle)?
+            .prepare_read_all();
+        Ok(())
     }
 
     pub fn sync(&mut self, args: &mut RknpuMemSync) -> Result<(), RknpuError> {

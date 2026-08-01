@@ -5,9 +5,11 @@ use rdrive::{PlatformDevice, module_driver, probe::OnProbeError, register::FdtIn
 use rockchip_npu::{Rknpu, RknpuConfig, RknpuType};
 use rockchip_pm::{PowerDomain, RockchipPM};
 
-use crate::drivers::{DmaImpl, iomap};
+use crate::drivers::{DmaImpl, iomap, rk3588_get_clock_rate, rk3588_set_clock_rate};
 
 static DMA: DmaImpl = DmaImpl;
+const CLK_NPU_DSU0: u32 = 304;
+const NPU_TARGET_RATE_HZ: u64 = 600_000_000;
 
 module_driver!(
     name: "Rockchip NPU",
@@ -45,6 +47,14 @@ fn probe(info: FdtInfo<'_>, plat_dev: PlatformDevice) -> Result<(), OnProbeError
     enable_pm();
 
     info!("NPU power enabled");
+    match rk3588_set_clock_rate(CLK_NPU_DSU0, NPU_TARGET_RATE_HZ) {
+        Ok(rate) => info!("NPU clock target={NPU_TARGET_RATE_HZ} Hz, configured={rate} Hz"),
+        Err(err) => warn!("Failed to configure NPU clock: {err}"),
+    }
+    match rk3588_get_clock_rate(CLK_NPU_DSU0) {
+        Ok(rate) => info!("NPU clock rate={rate} Hz"),
+        Err(err) => warn!("Failed to read NPU clock rate: {err}"),
+    }
 
     let dma = DeviceDma::new(u32::MAX as u64, &DMA);
     let npu = Rknpu::new(&base_regs, config, dma);

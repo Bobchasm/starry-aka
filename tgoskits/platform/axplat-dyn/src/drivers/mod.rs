@@ -22,7 +22,9 @@ mod rknpu;
 #[cfg(feature = "serial")]
 mod serial;
 mod soc;
-pub use soc::rk3588_set_pin_mux;
+pub use soc::{
+    rk3588_enable_clock, rk3588_get_clock_rate, rk3588_set_clock_rate, rk3588_set_pin_mux,
+};
 #[cfg(feature = "rtc")]
 mod time;
 mod virtio;

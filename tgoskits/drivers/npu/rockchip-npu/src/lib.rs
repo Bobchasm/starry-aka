@@ -59,9 +59,8 @@ pub struct RknpuIrqEvent {
 
 /// OS-provided completion waiting capability.
 ///
-/// `prepare` is called immediately before a job is submitted, so an old event
-/// cannot be mistaken for the new job's completion. `wait` may block the
-/// current task and must return the interrupt status or a timeout/error.
+/// `prepare` is called before a batch is submitted so an old event cannot be
+/// mistaken for the new completion. `wait` may block the current task.
 pub trait RknpuCompletionWait {
     fn prepare(&self, core_idx: usize);
 
