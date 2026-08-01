@@ -73,7 +73,7 @@ static int   CAMERA_TO_GRIPPER_OFFSET_PX = 0;
 //   抓取在 area >= GRAB_AREA 后触发；TOO_CLOSE_AREA 当前只作为配置保留。
 //   球还很远就抓空气：提高 GRAB_AREA，让它更靠近再抓。
 //   到点还不抓：降低 GRAB_AREA。
-static float GRAB_AREA            = 0.25f;
+static float GRAB_AREA            = 0.50f;
 static float TOO_CLOSE_AREA       = 0.40f;
 
 // 抓取距离的第二个条件：检测框底边必须足够靠近画面下方。
@@ -81,7 +81,7 @@ static float TOO_CLOSE_AREA       = 0.40f;
 //   球离车越近，框底边通常越靠近画面底部。
 //   如果“球还很远就抓”，调大 GRAB_BOTTOM_Y，例如 360 -> 390。
 //   如果“已经很近还不抓”，调小 GRAB_BOTTOM_Y，例如 360 -> 330。
-static int   GRAB_BOTTOM_Y        = 330;
+static int   GRAB_BOTTOM_Y        = 445;
 
 // 抓取动作置信度阈值。
 //   detect_run 里的 0.5 只是“允许模型输出候选框”的阈值。
@@ -91,7 +91,7 @@ static int   GRAB_BOTTOM_Y        = 330;
 //   0.7 左右误触发抓取：提高 ACTION_CONF_THRESH，例如 0.85 -> 0.90。
 //   真球靠近后仍然不抓：降低 ACTION_CONF_THRESH，例如 0.85 -> 0.80。
 static float TRACK_CONF_THRESH    = 0.80f;
-static float ACTION_CONF_THRESH   = 0.85f;
+static float ACTION_CONF_THRESH   = 0.70f;
 
 // 允许进入追踪的最小框面积。
 //   日志里 area=0.002 这类通常是远处/背景小假框，不应该驱动车追踪。
@@ -115,8 +115,8 @@ static int   GRAB_CENTER_MARGIN   = 80;
 // 底盘速度，单位是 Motor [-100,100]，底层会按 speed_scale=250 转成 RPM。
 //   车整体太快/撞球：降低 CHASE_SPEED。
 //   车追不上球或地面摩擦大不动：提高 CHASE_SPEED。
-static int   CHASE_SPEED          = 12;
-static int   FORWARD_PULSE_US     = 30 * 1000;
+static int   CHASE_SPEED          = 44;
+static int   FORWARD_PULSE_US     = 95 * 1000;
 
 // 中距离弧线追踪。
 //   当球没有正好在中心、但也没偏得离谱时，不原地转，而是走一小段弧线。
@@ -125,18 +125,18 @@ static int   FORWARD_PULSE_US     = 30 * 1000;
 //   TRACK_STEER_MAX：上限，防止弧线转向又变成猛甩。
 //   调整太慢：提高 TRACK_STEER_KP 或 TRACK_STEER_MAX。
 //   调整太猛/还是容易把球甩丢：降低 TRACK_STEER_KP 或 TRACK_STEER_MAX。
-static float TRACK_STEER_KP       = 0.08f;
-static int   TRACK_STEER_MIN      = 4;
-static int   TRACK_STEER_MAX      = 10;
+static float TRACK_STEER_KP       = 0.16f;
+static int   TRACK_STEER_MIN      = 7;
+static int   TRACK_STEER_MAX      = 24;
 
 // Old-style pulse turning used by the simpler chase/grab state machine.
 //   TURN_SPEED: in-place turn speed.
 //   K_TURN_PULSE: area_ratio -> turn pulse scale.
 //   TURN_PULSE_MIN/MAX: clamp each turn pulse.
-static int   TURN_SPEED           = 14;
+static int   TURN_SPEED           = 28;
 static float K_TURN_PULSE         = 260.0f;
-static int   TURN_PULSE_MIN       = 20 * 1000;
-static int   TURN_PULSE_MAX       = 45 * 1000;
+static int   TURN_PULSE_MIN       = 35 * 1000;
+static int   TURN_PULSE_MAX       = 85 * 1000;
 
 // 没看到球时的搜索动作。
 //   SEARCH_SPEED：搜索旋转速度。
@@ -144,21 +144,21 @@ static int   TURN_PULSE_MAX       = 45 * 1000;
 //   SEARCH_PERIOD_FRAMES：多少帧换一次搜索方向。
 //   没球时转太大：降低 SEARCH_SPEED 或 SEARCH_PULSE_US。
 //   找球太慢：提高 SEARCH_SPEED 或减小 SEARCH_PERIOD_FRAMES。
-static int   SEARCH_SPEED         = 14;
-static int   SEARCH_PULSE_US      = 50 * 1000;
+static int   SEARCH_SPEED         = 24;
+static int   SEARCH_PULSE_US      = 80 * 1000;
 static int   SEARCH_PERIOD_FRAMES = 4;
 
 // 近距离抓取前的微调。
 //   球已经接近抓取距离，但 cx 还没落入 GRAB_CENTER_MARGIN 时，会短促原地微调。
 //   抓取前左右扭太厉害：降低 CLOSE_ALIGN_SPEED 或 CLOSE_ALIGN_PULSE_US。
 //   抓取前对不准：适当提高 CLOSE_ALIGN_PULSE_US，或调 CAMERA_TO_GRIPPER_OFFSET_PX。
-static int   CLOSE_ALIGN_SPEED    = 6;
-static int   CLOSE_ALIGN_PULSE_US = 15 * 1000;
+static int   CLOSE_ALIGN_SPEED    = 14;
+static int   CLOSE_ALIGN_PULSE_US = 38 * 1000;
 
 // 抓取确认帧数。
 //   太容易误抓：提高这个值。
 //   反应太慢：降低这个值。
-static int   GRAB_CONFIRM_THRESHOLD = 3;
+static int   GRAB_CONFIRM_THRESHOLD = 2;
 
 // 后退保护参数。
 //   当前主流程不会在抓取前主动后退，避免前进/后退振荡。
@@ -1332,11 +1332,10 @@ int main(int argc, char** argv)
             bool area_too_far = area_ratio < GRAB_AREA;
             bool area_ready = !area_too_far;
             bool distance_ready = area_ready && bottom_ready;
-            // near_zone 表示“已经足够接近，需要从追球切到近距离微调”。
-            // 如果这个阈值开得太早，车会在还没真正靠近时就停止前冲，
-            // 然后只做很轻的左右修正，看起来像“停着不动”。
-            // 这里把触发点收紧到更接近抓取区，让车多往前追一点再进入微调。
-            bool near_zone = bottom_ready || area_ratio >= GRAB_AREA * 0.92f;
+            // near_zone 表示“已经比较接近，需要从距离脉冲切到保守微调”。
+            // 这个阈值不能太早，否则 1m 左右就会进入很短的 near nudge，
+            // 看起来像卡住；但也不能太晚，否则会恢复成撞球式前冲。
+            bool near_zone = bottom_ready || area_ratio >= GRAB_AREA * 0.88f;
             bool grab_ready = distance_ready && grab_centered && action_confident;
 
             // 一旦重新看到球，就清零搜索计数。
@@ -1462,51 +1461,74 @@ int main(int argc, char** argv)
                                      std::min(TURN_PULSE_MAX,
                                               static_cast<int>(K_TURN_PULSE * area_ratio * 1000)));
 
-                if (centered) {
-                    // 球已经在追踪中心范围内。
-                    // 用短前进脉冲，既不会卡得太明显，也避免连续前冲过头。
-                    LOGD("[TRACK] forward pulse area=%.3f bottom_y=%d cx=%d track_offset=%d pulse=%dms speed=%d conf=%.3f",
-                         area_ratio, ball_bottom_y, ball_cx, track_offset,
-                         FORWARD_PULSE_US / 1000, CHASE_SPEED, dets[best].score);
-                    motor.forward(CHASE_SPEED);
-                    usleep(FORWARD_PULSE_US);
-                    motor.standby();
-                } else if (near_zone) {
+                if (near_zone) {
                     // 球已经接近，但还没满足抓取条件。
-                    // 这时不能再大幅转头，否则球会从视野里甩出去。
-                    LOGD("[TRACK] near small-align area=%.3f bottom_y=%d cx=%d track_offset=%d pulse=%dms speed=%d conf=%.3f",
-                         area_ratio, ball_bottom_y, ball_cx, track_offset,
-                         CLOSE_ALIGN_PULSE_US / 1000, CLOSE_ALIGN_SPEED, dets[best].score);
-                    if (track_offset < 0) {
-                        motor.drive(-CLOSE_ALIGN_SPEED, CLOSE_ALIGN_SPEED);
+                    // 近处必须先限速限时，避免横向已经对准时仍然连续前冲撞球。
+                    if (grab_centered) {
+                        int near_forward_speed = std::min(CHASE_SPEED, CLOSE_ALIGN_SPEED + 8);
+                        int near_forward_pulse_us = std::min(FORWARD_PULSE_US,
+                                                             CLOSE_ALIGN_PULSE_US + 18 * 1000);
+                        LOGD("[TRACK] near forward nudge area=%.3f bottom_y=%d cx=%d grab_offset=%d pulse=%dms speed=%d conf=%.3f",
+                             area_ratio, ball_bottom_y, ball_cx, grab_offset,
+                             near_forward_pulse_us / 1000, near_forward_speed, dets[best].score);
+                        motor.forward(near_forward_speed);
+                        usleep(near_forward_pulse_us);
                     } else {
-                        motor.drive(CLOSE_ALIGN_SPEED, -CLOSE_ALIGN_SPEED);
+                        LOGD("[TRACK] near small-align area=%.3f bottom_y=%d cx=%d grab_offset=%d pulse=%dms speed=%d conf=%.3f",
+                             area_ratio, ball_bottom_y, ball_cx, grab_offset,
+                             CLOSE_ALIGN_PULSE_US / 1000, CLOSE_ALIGN_SPEED, dets[best].score);
+                        if (grab_offset < 0) {
+                            motor.drive(-CLOSE_ALIGN_SPEED, CLOSE_ALIGN_SPEED);
+                        } else {
+                            motor.drive(CLOSE_ALIGN_SPEED, -CLOSE_ALIGN_SPEED);
+                        }
+                        usleep(CLOSE_ALIGN_PULSE_US);
                     }
-                    usleep(CLOSE_ALIGN_PULSE_US);
+                    motor.standby();
+                } else if (centered) {
+                    // 横向对准后，根据球的远近决定前进速度和脉冲时间：
+                    //   - 远：速度更接近 CHASE_SPEED，脉冲更接近 FORWARD_PULSE_US；
+                    //   - 近：速度/脉冲逐步收短，避免一口气冲到球上。
+                    float approach = area_ratio / std::max(0.001f, GRAB_AREA * 0.88f);
+                    approach = std::max(0.0f, std::min(1.0f, approach));
+                    int forward_speed = static_cast<int>(
+                        CLOSE_ALIGN_SPEED + (CHASE_SPEED - CLOSE_ALIGN_SPEED) * (1.0f - approach));
+                    int forward_pulse_us = static_cast<int>(
+                        CLOSE_ALIGN_PULSE_US + (FORWARD_PULSE_US - CLOSE_ALIGN_PULSE_US) * (1.0f - approach));
+                    forward_speed = std::max(CLOSE_ALIGN_SPEED, std::min(CHASE_SPEED, forward_speed));
+                    forward_pulse_us = std::max(CLOSE_ALIGN_PULSE_US,
+                                                std::min(FORWARD_PULSE_US, forward_pulse_us));
+
+                    LOGD("[TRACK] forward distance-pulse area=%.3f bottom_y=%d cx=%d approach=%.2f pulse=%dms speed=%d conf=%.3f",
+                         area_ratio, ball_bottom_y, ball_cx, approach,
+                         forward_pulse_us / 1000, forward_speed, dets[best].score);
+                    motor.forward(forward_speed);
+                    usleep(forward_pulse_us);
                     motor.standby();
                 } else if (abs_track_offset <= TRACK_SOFT_MARGIN) {
-                    // 中距离柔和追踪：
-                    // 球已经基本在前方，只是还有一点左右偏差。
-                    // 这里不要原地猛转，而是给一个很短的弧线脉冲，边走边修。
-                    int steer = static_cast<int>(abs_track_offset * TRACK_STEER_KP);
-                    steer = std::max(TRACK_STEER_MIN, std::min(TRACK_STEER_MAX, steer));
-                    int left_speed = CHASE_SPEED;
-                    int right_speed = CHASE_SPEED;
+                    // 中距离方向修正：
+                    // 球还没正对时只原地转向，不向前走。等下一帧进入
+                    // centered 后再前进，避免“转一下走一下”导致越走越偏。
+                    float approach = area_ratio / std::max(0.001f, GRAB_AREA * 0.88f);
+                    approach = std::max(0.0f, std::min(1.0f, approach));
+                    int aim_turn_speed = static_cast<int>(TURN_SPEED * (0.75f + 0.25f * (1.0f - approach)));
+                    int aim_turn_pulse_us = static_cast<int>(
+                        TURN_PULSE_MIN + (TURN_PULSE_MAX - TURN_PULSE_MIN) * (1.0f - approach));
+                    aim_turn_speed = std::max(CLOSE_ALIGN_SPEED, std::min(TURN_SPEED, aim_turn_speed));
+                    aim_turn_pulse_us = std::max(TURN_PULSE_MIN,
+                                                 std::min(TURN_PULSE_MAX, aim_turn_pulse_us));
                     if (track_offset < 0) {
-                        left_speed = std::max(1, CHASE_SPEED - steer);
-                        right_speed = CHASE_SPEED + steer;
-                        LOGD("[TRACK] soft arc left area=%.3f bottom_y=%d cx=%d track_offset=%d steer=%d pulse=%dms speed=(%d,%d) conf=%.3f",
+                        LOGD("[TRACK] aim left area=%.3f bottom_y=%d cx=%d track_offset=%d approach=%.2f pulse=%dms speed=%d conf=%.3f",
                              area_ratio, ball_bottom_y, ball_cx, track_offset,
-                             steer, FORWARD_PULSE_US / 1000, left_speed, right_speed, dets[best].score);
+                             approach, aim_turn_pulse_us / 1000, aim_turn_speed, dets[best].score);
+                        motor.drive(-aim_turn_speed, aim_turn_speed);
                     } else {
-                        left_speed = CHASE_SPEED + steer;
-                        right_speed = std::max(1, CHASE_SPEED - steer);
-                        LOGD("[TRACK] soft arc right area=%.3f bottom_y=%d cx=%d track_offset=%d steer=%d pulse=%dms speed=(%d,%d) conf=%.3f",
+                        LOGD("[TRACK] aim right area=%.3f bottom_y=%d cx=%d track_offset=%d approach=%.2f pulse=%dms speed=%d conf=%.3f",
                              area_ratio, ball_bottom_y, ball_cx, track_offset,
-                             steer, FORWARD_PULSE_US / 1000, left_speed, right_speed, dets[best].score);
+                             approach, aim_turn_pulse_us / 1000, aim_turn_speed, dets[best].score);
+                        motor.drive(aim_turn_speed, -aim_turn_speed);
                     }
-                    motor.drive(left_speed, right_speed);
-                    usleep(FORWARD_PULSE_US);
+                    usleep(aim_turn_pulse_us);
                     motor.standby();
                 } else {
                     // 偏得比较厉害时，再用老式原地短脉冲转向。
