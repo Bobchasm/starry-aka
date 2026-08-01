@@ -16,6 +16,6 @@ features = [
   "axplat-dyn/simple-sdmmc",
   "rknpu",
 ]
-log = "Info"
-max_cpu_num = 8
+log = "Warn"
+max_cpu_num = 1
 plat_dyn = true

@@ -4,6 +4,7 @@ use core::{
     task::{Context, Waker},
 };
 
+use ax_errno::{AxError, AxResult, LinuxError};
 use ax_hal::time::{NANOS_PER_MICROS, TimeValue, wall_time_nanos};
 use ax_task::future::sleep_until;
 use smoltcp::{
@@ -316,11 +317,12 @@ impl Service {
         });
     }
 
-    pub fn get_source_address(&self, dst_addr: &IpAddress) -> IpAddress {
+    pub fn get_source_address(&self, dst_addr: &IpAddress) -> AxResult<IpAddress> {
         let Some(rule) = self.router.table.lookup(dst_addr) else {
-            panic!("no route to destination: {dst_addr}");
+            warn!("no route to destination: {dst_addr}");
+            return Err(AxError::from(LinuxError::ENETUNREACH));
         };
-        rule.src
+        Ok(rule.src)
     }
 
     pub fn device_mask_for(&self, endpoint: &IpListenEndpoint) -> u32 {

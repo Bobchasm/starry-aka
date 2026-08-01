@@ -97,9 +97,9 @@ impl RawSocket {
         }
     }
 
-    fn local_address_for(&self, remote: IpAddress) -> IpAddress {
+    fn local_address_for(&self, remote: IpAddress) -> AxResult<IpAddress> {
         if let Some(local) = *self.local_addr.read() {
-            return local;
+            return Ok(local);
         }
         get_service().get_source_address(&remote)
     }
@@ -184,7 +184,7 @@ impl SocketOps for RawSocket {
         let remote_addr = remote_addr.into_ip()?;
         let remote = self.check_ip_version(remote_addr.ip().into())?;
         if self.local_addr.read().is_none() {
-            *self.local_addr.write() = Some(get_service().get_source_address(&remote));
+            *self.local_addr.write() = Some(get_service().get_source_address(&remote)?);
         }
         *self.peer_addr.write() = Some(remote);
         self.general
@@ -201,7 +201,7 @@ impl SocketOps for RawSocket {
         }
 
         let remote = self.remote_address(&options)?;
-        let local = self.local_address_for(remote);
+        let local = self.local_address_for(remote)?;
         let payload_len = src.remaining();
 
         self.general.send_poller(self, || {

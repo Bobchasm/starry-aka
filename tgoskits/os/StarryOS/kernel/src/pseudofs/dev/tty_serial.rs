@@ -7,16 +7,16 @@
 use alloc::collections::vec_deque::VecDeque;
 use core::{any::Any, task::Context};
 
+use crate::pseudofs::DeviceOps;
 use ax_errno::{AxError, LinuxError};
-use axfs_ng_vfs::{NodeFlags, VfsResult};
-use axpoll::{IoEvents, PollSet, Pollable};
-use ax_sync::Mutex;
-use ax_task::future::{block_on, poll_io};
-use bytemuck::AnyBitPattern;
-use dw_apb_uart::DW8250;
 use ax_kspin::SpinNoIrq;
 use ax_memory_addr::{PhysAddr, pa};
-use crate::pseudofs::DeviceOps;
+use ax_sync::Mutex;
+use ax_task::future::{block_on, poll_io};
+use axfs_ng_vfs::{NodeFlags, VfsResult};
+use axpoll::{IoEvents, PollSet, Pollable};
+use bytemuck::AnyBitPattern;
+use dw_apb_uart::DW8250;
 use starry_vm::{VmMutPtr, VmPtr};
 
 // ─── UART physical addresses (RK3588) ────────────────────────────────────────
@@ -24,12 +24,14 @@ use starry_vm::{VmMutPtr, VmPtr};
 //
 //   UART1 → /serial@feb40000   used as /dev/ttyS1  (user data port)
 //   UART3 → /serial@feb60000   used as /dev/ttyS3  (user data port)
+//   UART6 → /serial@feb90000   used as /dev/ttyS6  (motor controller)
 //
 // NOTE: UART2 (0xFEB50000) is the board's default debug/console UART
 //       (connected to the Type-C debug port on OrangePi 5 Plus).  Do NOT
 //       repurpose it here; the bootloader and early kernel console use it.
 const UART1_PADDR: PhysAddr = pa!(0xfeb40000);
 const UART3_PADDR: PhysAddr = pa!(0xfeb60000);
+const UART6_PADDR: PhysAddr = pa!(0xfeb90000);
 
 // ─── UART IRQ numbers (RK3588 GIC-600) ───────────────────────────────────────
 // DTS interrupts cell format: <GIC_SPI  hwirq  IRQ_LEVEL_HIGH>
@@ -37,8 +39,17 @@ const UART3_PADDR: PhysAddr = pa!(0xfeb60000);
 //
 //   UART1: interrupts = <0x00 0x14C 0x04>  hwirq=0x14C(332)  → IRQ 364
 //   UART3: interrupts = <0x00 0x14E 0x04>  hwirq=0x14E(334)  → IRQ 366
+//   UART6: interrupts = <0x00 0x151 0x04>  hwirq=0x151(337)  → IRQ 369
 const UART1_IRQ: usize = 364;
 const UART3_IRQ: usize = 366;
+const UART6_IRQ: usize = 369;
+
+// Clock IDs from the RK3588 CRU binding and the board DTB.
+const PCLK_UART3: u32 = 173;
+const SCLK_UART3: u32 = 191;
+const UART3_CLOCK_HZ: u64 = 24_000_000;
+const PCLK_UART6: u32 = 176;
+const SCLK_UART6: u32 = 203;
 
 // ─── Ring-buffer capacity ────────────────────────────────────────────────────
 const RX_BUF_CAP: usize = 4096;
@@ -51,10 +62,13 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 static UART1_RX_BUF: SpinNoIrq<VecDeque<u8>> = SpinNoIrq::new(VecDeque::new());
 static UART3_RX_BUF: SpinNoIrq<VecDeque<u8>> = SpinNoIrq::new(VecDeque::new());
+static UART6_RX_BUF: SpinNoIrq<VecDeque<u8>> = SpinNoIrq::new(VecDeque::new());
 static UART1_POLL: PollSet = PollSet::new();
 static UART3_POLL: PollSet = PollSet::new();
+static UART6_POLL: PollSet = PollSet::new();
 static UART1_VADDR: AtomicUsize = AtomicUsize::new(0);
 static UART3_VADDR: AtomicUsize = AtomicUsize::new(0);
+static UART6_VADDR: AtomicUsize = AtomicUsize::new(0);
 
 /// Generic IRQ handler that drains a UART FIFO into a static buffer.
 /// `vaddr` is the already-mapped virtual address of the UART registers.
@@ -80,11 +94,27 @@ fn uart_irq_handler(vaddr: usize, buf: &SpinNoIrq<VecDeque<u8>>, poll: &PollSet)
 }
 
 fn uart1_irq_handler(_irq: usize) {
-    uart_irq_handler(UART1_VADDR.load(Ordering::Relaxed), &UART1_RX_BUF, &UART1_POLL);
+    uart_irq_handler(
+        UART1_VADDR.load(Ordering::Relaxed),
+        &UART1_RX_BUF,
+        &UART1_POLL,
+    );
 }
 
 fn uart3_irq_handler(_irq: usize) {
-    uart_irq_handler(UART3_VADDR.load(Ordering::Relaxed), &UART3_RX_BUF, &UART3_POLL);
+    uart_irq_handler(
+        UART3_VADDR.load(Ordering::Relaxed),
+        &UART3_RX_BUF,
+        &UART3_POLL,
+    );
+}
+
+fn uart6_irq_handler(_irq: usize) {
+    uart_irq_handler(
+        UART6_VADDR.load(Ordering::Relaxed),
+        &UART6_RX_BUF,
+        &UART6_POLL,
+    );
 }
 
 // ─── Termios (raw-mode only, mirrors kernel_termios) ─────────────────────────
@@ -368,6 +398,10 @@ impl Pollable for TtySerial {
 //     Pin 18  (GPIO3_B5)  → UART3_RX  → connect to peer TX
 //     Pin 20  GND
 //
+// UART6  0xFEB90000  IRQ 369  –  pinctrl: uart6m1-xfer  (phandle 0x16e)
+//   TX  GPIO1_A0  bank=1  pin_in_bank=0  mux=10
+//   RX  GPIO1_A1  bank=1  pin_in_bank=1  mux=10
+//
 // !! UART2 (0xFEB50000, IRQ 365) is the board debug console (Type-C port). !!
 // !! It must NOT be used here.                                              !!
 
@@ -389,7 +423,9 @@ pub fn new_tty_s1(baud: u32) -> TtySerial {
     // Step 1: apply pinmux so GPIO1_B7/B6 are routed to UART1
     #[cfg(feature = "plat-dyn")]
     {
-        info!("[ttyS1] applying pinmux: GPIO1_B7(bank=1,pin=15,mux=10)=TX  GPIO1_B6(bank=1,pin=14,mux=10)=RX");
+        info!(
+            "[ttyS1] applying pinmux: GPIO1_B7(bank=1,pin=15,mux=10)=TX  GPIO1_B6(bank=1,pin=14,mux=10)=RX"
+        );
         apply_uart_pinmux(&[
             (1, 15, 10), // GPIO1_B7 → UART1_TX  (40-pin header Pin 28)
             (1, 14, 10), // GPIO1_B6 → UART1_RX  (40-pin header Pin 27)
@@ -398,8 +434,19 @@ pub fn new_tty_s1(baud: u32) -> TtySerial {
     }
 
     // Step 2: map MMIO + init DW8250 at requested baud
-    info!("[ttyS1] initialising UART1 @ {:#010x}  baud={}", 0xfeb40000u64, baud);
-    let dev = TtySerial::new(UART1_PADDR, UART1_IRQ, baud, &UART1_RX_BUF, &UART1_POLL, uart1_irq_handler, &UART1_VADDR);
+    info!(
+        "[ttyS1] initialising UART1 @ {:#010x}  baud={}",
+        0xfeb40000u64, baud
+    );
+    let dev = TtySerial::new(
+        UART1_PADDR,
+        UART1_IRQ,
+        baud,
+        &UART1_RX_BUF,
+        &UART1_POLL,
+        uart1_irq_handler,
+        &UART1_VADDR,
+    );
     let vaddr = UART1_VADDR.load(Ordering::Relaxed);
     info!("[ttyS1] MMIO mapped: vaddr={:#x}  IRQ={}", vaddr, UART1_IRQ);
 
@@ -407,7 +454,9 @@ pub fn new_tty_s1(baud: u32) -> TtySerial {
     {
         let mut uart = DW8250::new(vaddr);
         let mut stale = 0u32;
-        while uart.getchar().is_some() { stale += 1; }
+        while uart.getchar().is_some() {
+            stale += 1;
+        }
         if stale > 0 {
             warn!("[ttyS1] drained {} stale RX bytes before INIT", stale);
         }
@@ -433,7 +482,10 @@ pub fn new_tty_s1(baud: u32) -> TtySerial {
                 let mut rx = UART1_RX_BUF.lock();
                 while n < buf.len() {
                     match rx.pop_front() {
-                        Some(b) => { buf[n] = b; n += 1; }
+                        Some(b) => {
+                            buf[n] = b;
+                            n += 1;
+                        }
                         None => break,
                     }
                 }
@@ -444,8 +496,14 @@ pub fn new_tty_s1(baud: u32) -> TtySerial {
         }
 
         if n == 0 {
-            warn!("[ttyS1] INIT: NO RESPONSE after {} iters — possible causes:", ticks);
-            warn!("[ttyS1]   1. Wrong baud rate (current: {}). ESP32 default?", baud);
+            warn!(
+                "[ttyS1] INIT: NO RESPONSE after {} iters — possible causes:",
+                ticks
+            );
+            warn!(
+                "[ttyS1]   1. Wrong baud rate (current: {}). ESP32 default?",
+                baud
+            );
             warn!("[ttyS1]   2. TX not reaching ESP32 — check Pin 28 wiring");
             warn!("[ttyS1]   3. ESP32 not powered / not running firmware");
             warn!("[ttyS1]   4. Pinmux not applied (compiled without plat-dyn?)");
@@ -455,7 +513,7 @@ pub fn new_tty_s1(baud: u32) -> TtySerial {
                 match buf[2] {
                     0x80 => info!("[ttyS1] INIT: ACK ✓  ESP32 ready"),
                     0x81 => warn!("[ttyS1] INIT: NACK ✗  ESP32 refused — wrong protocol?"),
-                    c    => warn!("[ttyS1] INIT: unexpected cmd={:#04x}", c),
+                    c => warn!("[ttyS1] INIT: unexpected cmd={:#04x}", c),
                 }
             } else {
                 warn!("[ttyS1] INIT: garbled (missing AA55 header) — baud mismatch?");
@@ -475,10 +533,69 @@ pub fn new_tty_s1(baud: u32) -> TtySerial {
 /// Wire your serial adapter: adapter-RX → Pin 16, adapter-TX → Pin 18, GND → Pin 20.
 pub fn new_tty_s3(baud: u32) -> TtySerial {
     #[cfg(feature = "plat-dyn")]
-    apply_uart_pinmux(&[
-        (3, 14, 10), // GPIO3_B6 → UART3_TX  (40-pin header Pin 16)
-        (3, 13, 10), // GPIO3_B5 → UART3_RX  (40-pin header Pin 18)
-    ]);
+    {
+        for clock in [PCLK_UART3, SCLK_UART3] {
+            if let Err(err) = axplat_dyn::drivers::rk3588_enable_clock(clock) {
+                warn!("[ttyS3] failed to enable RK3588 clock {clock}: {err}");
+            }
+        }
+        // UART3 needs a stable source clock before DW8250 derives the baud divisor.
+        if let Err(err) = axplat_dyn::drivers::rk3588_set_clock_rate(SCLK_UART3, UART3_CLOCK_HZ) {
+            warn!("[ttyS3] failed to set source clock to {UART3_CLOCK_HZ} Hz: {err}");
+        }
+        match axplat_dyn::drivers::rk3588_get_clock_rate(SCLK_UART3) {
+            Ok(rate) => info!("[ttyS3] source clock rate={rate} Hz"),
+            Err(err) => warn!("[ttyS3] failed to read source clock rate: {err}"),
+        }
+        apply_uart_pinmux(&[
+            (3, 14, 10), // GPIO3_B6 → UART3_TX  (40-pin header Pin 16)
+            (3, 13, 10), // GPIO3_B5 → UART3_RX  (40-pin header Pin 18)
+        ]);
+    }
 
-    TtySerial::new(UART3_PADDR, UART3_IRQ, baud, &UART3_RX_BUF, &UART3_POLL, uart3_irq_handler, &UART3_VADDR)
+    info!(
+        "[ttyS3] initialising UART3 @ {:#010x}  baud={}",
+        0xfeb60000u64, baud
+    );
+    TtySerial::new(
+        UART3_PADDR,
+        UART3_IRQ,
+        baud,
+        &UART3_RX_BUF,
+        &UART3_POLL,
+        uart3_irq_handler,
+        &UART3_VADDR,
+    )
+}
+
+/// Create `/dev/ttyS6` backed by **UART6** (RK3588: `0xFEB90000`, IRQ 369).
+///
+/// **Pinmux** (`uart6m1-xfer`): GPIO1_A0=TX, GPIO1_A1=RX, mux=10.
+pub fn new_tty_s6(baud: u32) -> TtySerial {
+    #[cfg(feature = "plat-dyn")]
+    {
+        for clock in [PCLK_UART6, SCLK_UART6] {
+            if let Err(err) = axplat_dyn::drivers::rk3588_enable_clock(clock) {
+                warn!("[ttyS6] failed to enable RK3588 clock {clock}: {err}");
+            }
+        }
+        apply_uart_pinmux(&[
+            (1, 0, 10), // GPIO1_A0 → UART6_TX
+            (1, 1, 10), // GPIO1_A1 → UART6_RX
+        ]);
+    }
+
+    info!(
+        "[ttyS6] initialising UART6 @ {:#010x}  baud={}",
+        0xfeb90000u64, baud
+    );
+    TtySerial::new(
+        UART6_PADDR,
+        UART6_IRQ,
+        baud,
+        &UART6_RX_BUF,
+        &UART6_POLL,
+        uart6_irq_handler,
+        &UART6_VADDR,
+    )
 }

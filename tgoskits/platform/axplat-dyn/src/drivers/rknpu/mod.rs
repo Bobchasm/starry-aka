@@ -5,9 +5,11 @@ use rdrive::{PlatformDevice, module_driver, probe::OnProbeError, register::FdtIn
 use rockchip_npu::{Rknpu, RknpuConfig, RknpuType};
 use rockchip_pm::{PowerDomain, RockchipPM};
 
-use crate::drivers::{DmaImpl, iomap};
+use crate::drivers::{DmaImpl, iomap, rk3588_get_clock_rate, rk3588_set_clock_rate};
 
 static DMA: DmaImpl = DmaImpl;
+const CLK_NPU_DSU0: u32 = 304;
+const NPU_TARGET_RATE_HZ: u64 = 600_000_000;
 
 module_driver!(
     name: "Rockchip NPU",
@@ -45,12 +47,44 @@ fn probe(info: FdtInfo<'_>, plat_dev: PlatformDevice) -> Result<(), OnProbeError
     enable_pm();
 
     info!("NPU power enabled");
+    match rk3588_set_clock_rate(CLK_NPU_DSU0, NPU_TARGET_RATE_HZ) {
+        Ok(rate) => info!("NPU clock target={NPU_TARGET_RATE_HZ} Hz, configured={rate} Hz"),
+        Err(err) => warn!("Failed to configure NPU clock: {err}"),
+    }
+    match rk3588_get_clock_rate(CLK_NPU_DSU0) {
+        Ok(rate) => info!("NPU clock rate={rate} Hz"),
+        Err(err) => warn!("Failed to read NPU clock rate: {err}"),
+    }
 
     let dma = DeviceDma::new(u32::MAX as u64, &DMA);
     let npu = Rknpu::new(&base_regs, config, dma);
+
+    let irq_lines = info
+        .interrupts()
+        .iter()
+        .filter_map(|interrupt| decode_irq_cells(&interrupt.specifier))
+        .zip(0..base_regs.len())
+        .map(|(irq_num, core_idx)| (irq_num, npu.new_irq_handler(core_idx)))
+        .collect();
+    crate::rknpu::init_irq_runtime(irq_lines).map_err(|err| {
+        OnProbeError::other(alloc::format!("failed to prepare RKNPU IRQs: {err:?}"))
+    })?;
+
     plat_dev.register(npu);
     info!("NPU registered successfully");
     Ok(())
+}
+
+fn decode_irq_cells(specifier: &[u32]) -> Option<usize> {
+    match specifier {
+        [irq] => Some(*irq as usize),
+        [kind, irq, ..] => match *kind {
+            0 => Some(*irq as usize + 32),
+            1 => Some(*irq as usize + 16),
+            _ => Some(*irq as usize),
+        },
+        _ => None,
+    }
 }
 
 fn enable_pm() {

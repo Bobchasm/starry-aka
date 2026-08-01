@@ -1,17 +1,24 @@
-use alloc::borrow::Cow;
+use alloc::{borrow::Cow, format, string::String};
 use core::{
     any::Any,
     convert::TryFrom,
     ffi::{CStr, c_char, c_ulong},
     mem,
+    sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering},
     task::Context,
+    time::Duration,
 };
 
 use ax_errno::{AxError, AxResult};
 use ax_hal::mem::virt_to_phys;
 use ax_memory_addr::PhysAddrRange;
+use ax_sync::Mutex;
+use ax_task::WaitQueue;
 use axfs_ng_vfs::{DeviceId, NodeFlags, VfsError, VfsResult};
-use axplat_dyn::rknpu::{self, RknpuAction, RknpuMemCreate, RknpuMemMap, RknpuMemSync, RknpuSubmit};
+use axplat_dyn::rknpu::{
+    self, RknpuAction, RknpuCompletionWait, RknpuError, RknpuIrqEvent, RknpuMemCreate, RknpuMemMap,
+    RknpuMemSync, RknpuSubmit,
+};
 use axpoll::{IoEvents, Pollable};
 use linux_raw_sys::general::O_CLOEXEC;
 
@@ -34,6 +41,201 @@ const DRM1_NAME: &CStr = c"rknpu";
 const DRM1_DATE: &CStr = c"20240828";
 /// Driver description for DRM device
 const DRM1_DESC: &CStr = c"RKNPU driver";
+
+const RKNPU_CORE_COUNT: usize = 3;
+const RKNPU_IRQ_UNINSTALLED: u8 = 0;
+const RKNPU_IRQ_INSTALLING: u8 = 1;
+const RKNPU_IRQ_INSTALLED: u8 = 2;
+static RKNPU_IRQ_STATE: AtomicU8 = AtomicU8::new(RKNPU_IRQ_UNINSTALLED);
+static RKNPU_IRQ_STATUS: [AtomicU32; RKNPU_CORE_COUNT] =
+    [const { AtomicU32::new(0) }; RKNPU_CORE_COUNT];
+static RKNPU_WAIT_QUEUES: [WaitQueue; RKNPU_CORE_COUNT] =
+    [const { WaitQueue::new() }; RKNPU_CORE_COUNT];
+static RKNPU_SUBMIT_COUNT: AtomicUsize = AtomicUsize::new(0);
+static RKNPU_SUBMIT_SUCCESS: AtomicUsize = AtomicUsize::new(0);
+static RKNPU_SUBMIT_ERROR: AtomicUsize = AtomicUsize::new(0);
+static RKNPU_IRQ_COUNT: AtomicUsize = AtomicUsize::new(0);
+static RKNPU_IRQ_CORE_COUNT: [AtomicUsize; RKNPU_CORE_COUNT] =
+    [const { AtomicUsize::new(0) }; RKNPU_CORE_COUNT];
+static RKNPU_WAIT_COUNT: AtomicUsize = AtomicUsize::new(0);
+static RKNPU_WAKEUP_COUNT: AtomicUsize = AtomicUsize::new(0);
+static RKNPU_TIMEOUT_COUNT: AtomicUsize = AtomicUsize::new(0);
+static RKNPU_UNEXPECTED_IRQ_COUNT: AtomicUsize = AtomicUsize::new(0);
+static RKNPU_DEVICE_ACCESS: Mutex<()> = Mutex::new(());
+static RKNPU_ACTIVE_CORES: AtomicU32 = AtomicU32::new(0);
+static RKNPU_CORE_WAIT_QUEUE: WaitQueue = WaitQueue::new();
+
+struct RknpuCoreClaim(u32);
+
+impl RknpuCoreClaim {
+    fn acquire(requested_mask: u32) -> Result<Self, rknpu::Error> {
+        let mask = match requested_mask {
+            0 => 1,
+            1 | 2 | 3 | 4 | 7 => requested_mask,
+            _ => return Err(rknpu::Error::Driver(RknpuError::InvalidParameter)),
+        };
+
+        loop {
+            let active = RKNPU_ACTIVE_CORES.load(Ordering::Acquire);
+            if active & mask == 0
+                && RKNPU_ACTIVE_CORES
+                    .compare_exchange_weak(
+                        active,
+                        active | mask,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+            {
+                return Ok(Self(mask));
+            }
+            RKNPU_CORE_WAIT_QUEUE
+                .wait_until(|| RKNPU_ACTIVE_CORES.load(Ordering::Acquire) & mask == 0);
+        }
+    }
+}
+
+impl Drop for RknpuCoreClaim {
+    fn drop(&mut self) {
+        RKNPU_ACTIVE_CORES.fetch_and(!self.0, Ordering::AcqRel);
+        RKNPU_CORE_WAIT_QUEUE.notify_all(false);
+    }
+}
+
+fn with_rknpu_device_access<T>(
+    f: impl FnOnce() -> Result<T, rknpu::Error>,
+) -> Result<T, rknpu::Error> {
+    let _guard = RKNPU_DEVICE_ACCESS.lock();
+    f()
+}
+
+struct StarryRknpuCompletion;
+
+impl RknpuCompletionWait for StarryRknpuCompletion {
+    fn prepare(&self, core_idx: usize) {
+        if let Some(status) = RKNPU_IRQ_STATUS.get(core_idx) {
+            status.store(0, Ordering::Release);
+        }
+    }
+
+    fn wait(
+        &self,
+        core_idx: usize,
+        expected_status: u32,
+        timeout: Duration,
+    ) -> Result<u32, RknpuError> {
+        let status = RKNPU_IRQ_STATUS
+            .get(core_idx)
+            .ok_or(RknpuError::InvalidParameter)?;
+        let wait_queue = RKNPU_WAIT_QUEUES
+            .get(core_idx)
+            .ok_or(RknpuError::InvalidParameter)?;
+
+        RKNPU_WAIT_COUNT.fetch_add(1, Ordering::Relaxed);
+        let timed_out = wait_queue.wait_timeout_until(timeout, || {
+            status.load(Ordering::Acquire) & expected_status != 0
+        });
+        if timed_out {
+            RKNPU_TIMEOUT_COUNT.fetch_add(1, Ordering::Relaxed);
+            return Err(RknpuError::Timeout);
+        }
+        RKNPU_WAKEUP_COUNT.fetch_add(1, Ordering::Relaxed);
+        Ok(status.swap(0, Ordering::AcqRel))
+    }
+}
+
+static STARRY_RKNPU_COMPLETION: StarryRknpuCompletion = StarryRknpuCompletion;
+
+fn rknpu_irq_notify(event: RknpuIrqEvent) {
+    let Some(status) = RKNPU_IRQ_STATUS.get(event.core_idx) else {
+        RKNPU_UNEXPECTED_IRQ_COUNT.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    RKNPU_IRQ_COUNT.fetch_add(1, Ordering::Relaxed);
+    RKNPU_IRQ_CORE_COUNT[event.core_idx].fetch_add(1, Ordering::Relaxed);
+    status.fetch_or(event.status, Ordering::AcqRel);
+    RKNPU_WAIT_QUEUES[event.core_idx].notify_one(false);
+}
+
+fn install_rknpu_irq_handlers() -> Result<(), rknpu::Error> {
+    match RKNPU_IRQ_STATE.compare_exchange(
+        RKNPU_IRQ_UNINSTALLED,
+        RKNPU_IRQ_INSTALLING,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        Ok(_) => {}
+        Err(RKNPU_IRQ_INSTALLED) => return Ok(()),
+        Err(_) => return Err(rknpu::Error::Busy),
+    }
+
+    match rknpu::install_irq_handlers(
+        ax_hal::irq::register,
+        ax_hal::irq::unregister,
+        rknpu_irq_notify,
+    ) {
+        Ok(()) => {
+            RKNPU_IRQ_STATE.store(RKNPU_IRQ_INSTALLED, Ordering::Release);
+            Ok(())
+        }
+        Err(err) => {
+            RKNPU_IRQ_STATE.store(RKNPU_IRQ_UNINSTALLED, Ordering::Release);
+            Err(err)
+        }
+    }
+}
+
+fn submit_rknpu(args: &mut RknpuSubmit) -> Result<(), rknpu::Error> {
+    RKNPU_SUBMIT_COUNT.fetch_add(1, Ordering::Relaxed);
+    let result = (|| {
+        install_rknpu_irq_handlers()?;
+        let _core_claim = RknpuCoreClaim::acquire(args.core_mask)?;
+        let mut submission = with_rknpu_device_access(|| {
+            rknpu::begin_submit_with_completion(args, &STARRY_RKNPU_COMPLETION)
+        })?;
+
+        loop {
+            submission
+                .wait_current_round(&STARRY_RKNPU_COMPLETION)
+                .map_err(rknpu::Error::Driver)?;
+            if submission.is_complete() {
+                break;
+            }
+            with_rknpu_device_access(|| {
+                rknpu::submit_next_round(&mut submission, args, &STARRY_RKNPU_COMPLETION)
+            })?;
+        }
+
+        with_rknpu_device_access(|| rknpu::finish_submit_with_completion(args, submission))
+    })();
+    if result.is_ok() {
+        RKNPU_SUBMIT_SUCCESS.fetch_add(1, Ordering::Relaxed);
+    } else {
+        RKNPU_SUBMIT_ERROR.fetch_add(1, Ordering::Relaxed);
+    }
+    result
+}
+
+pub(crate) fn rknpu_stats() -> String {
+    let irq_registered =
+        usize::from(RKNPU_IRQ_STATE.load(Ordering::Acquire) == RKNPU_IRQ_INSTALLED);
+    format!(
+        "RKNPU_STATS submit={} submit_success={} submit_error={} irq={} irq0={} irq1={} irq2={} \
+         wait={} wakeup={} timeout={} unexpected_irq={} irq_registered={} irq_mode=irq\n",
+        RKNPU_SUBMIT_COUNT.load(Ordering::Relaxed),
+        RKNPU_SUBMIT_SUCCESS.load(Ordering::Relaxed),
+        RKNPU_SUBMIT_ERROR.load(Ordering::Relaxed),
+        RKNPU_IRQ_COUNT.load(Ordering::Relaxed),
+        RKNPU_IRQ_CORE_COUNT[0].load(Ordering::Relaxed),
+        RKNPU_IRQ_CORE_COUNT[1].load(Ordering::Relaxed),
+        RKNPU_IRQ_CORE_COUNT[2].load(Ordering::Relaxed),
+        RKNPU_WAIT_COUNT.load(Ordering::Relaxed),
+        RKNPU_WAKEUP_COUNT.load(Ordering::Relaxed),
+        RKNPU_TIMEOUT_COUNT.load(Ordering::Relaxed),
+        RKNPU_UNEXPECTED_IRQ_COUNT.load(Ordering::Relaxed),
+        irq_registered,
+    )
+}
 
 /// Device ID for /dev/dri/card1
 pub const CARD1_SYSTEM_DEVICE_ID: DeviceId = DeviceId::new(0xe2, 1);
@@ -93,6 +295,9 @@ pub struct Card1;
 impl Card1 {
     /// Creates a new /dev/dri/card1 device.
     pub fn new() -> Card1 {
+        if let Err(err) = install_rknpu_irq_handlers() {
+            warn!("failed to install RKNPU IRQ handlers: {err:?}");
+        }
         Self
     }
 }
@@ -125,10 +330,10 @@ impl DeviceOps for Card1 {
             return Err(VfsError::InvalidData);
         }
         let nr = ioctl_nr(cmd);
-        info!("card1: cmd {cmd:#x}, nr {nr:#x}, arg {arg:#x}");
+        trace!("card1: cmd {cmd:#x}, nr {nr:#x}, arg {arg:#x}");
 
         let is_driver_ioctl = is_driver_ioctl(ioctl_nr(cmd));
-        info!("card1: is_driver_ioctl = {}", is_driver_ioctl);
+        trace!("card1: is_driver_ioctl = {}", is_driver_ioctl);
 
         if is_driver_ioctl {
             if let Ok(op) = RknpuCmd::try_from(nr) {
@@ -236,7 +441,7 @@ fn map_handle_from_offset(offset: u64) -> Option<u32> {
 }
 
 fn exported_gem_buffer(handle: u32) -> AxResult<ExportedGemBuffer> {
-    let (obj_addr, size) = rknpu::obj_addr_and_size(handle)
+    let (obj_addr, size) = with_rknpu_device_access(|| rknpu::obj_addr_and_size(handle))
         .map_err(map_rknpu_err)
         .map_err(|_| AxError::NotFound)?;
     let paddr = virt_to_phys(obj_addr.into());
@@ -248,14 +453,31 @@ fn exported_gem_buffer(handle: u32) -> AxResult<ExportedGemBuffer> {
 fn map_rknpu_err(err: rknpu::Error) -> VfsError {
     match err {
         rknpu::Error::NotFound => VfsError::NotFound,
-        rknpu::Error::Busy => VfsError::AlreadyExists,
-        rknpu::Error::InvalidData => VfsError::InvalidData,
+        rknpu::Error::Busy => VfsError::ResourceBusy,
+        rknpu::Error::Driver(err) => match err {
+            RknpuError::InvalidParameter | RknpuError::InvalidHandle => VfsError::InvalidInput,
+            RknpuError::Timeout => VfsError::TimedOut,
+            RknpuError::OutOfMemory => VfsError::NoMemory,
+            RknpuError::NotSupported => VfsError::OperationNotSupported,
+            RknpuError::DeviceBusy => VfsError::ResourceBusy,
+            RknpuError::TryAgain => VfsError::WouldBlock,
+            RknpuError::Interrupted => VfsError::Interrupted,
+            RknpuError::PermissionDenied => VfsError::PermissionDenied,
+            RknpuError::DeviceNotReady => VfsError::NoSuchDevice,
+            RknpuError::DeviceError
+            | RknpuError::HardwareFault
+            | RknpuError::IommuError
+            | RknpuError::DmaError
+            | RknpuError::TaskError
+            | RknpuError::MemoryError
+            | RknpuError::InternalError => VfsError::Io,
+        },
     }
 }
 
 /// Handles RKNPU action ioctl commands
 pub fn rknpu_driver_ioctl(op: RknpuCmd, arg: usize) -> VfsResult<usize> {
-    info!("rknpu_driver_ioctl: op = {:?}", op);
+    trace!("rknpu_driver_ioctl: op = {:?}", op);
     match op {
         RknpuCmd::Submit => {
             let mut submit_args = RknpuSubmit::default();
@@ -264,11 +486,9 @@ pub fn rknpu_driver_ioctl(op: RknpuCmd, arg: usize) -> VfsResult<usize> {
                 arg as *const u8,
                 mem::size_of::<RknpuSubmit>(),
             )?;
-            info!("rknpu submit ioctl {submit_args:#x?}");
+            trace!("rknpu submit ioctl {submit_args:#x?}");
 
-            if let Err(e) = rknpu::submit(&mut submit_args).map_err(map_rknpu_err) {
-                warn!("rknpu submit ioctl failed: {:?}", e);
-            }
+            submit_rknpu(&mut submit_args).map_err(map_rknpu_err)?;
             debug!("rknpu submit ioctl result: {:#x?}", submit_args);
 
             copy_to_user(
@@ -278,7 +498,7 @@ pub fn rknpu_driver_ioctl(op: RknpuCmd, arg: usize) -> VfsResult<usize> {
             )?;
         }
         RknpuCmd::MemCreate => {
-            info!("rknpu mem_create ioctl");
+            trace!("rknpu mem_create ioctl");
             let mut mem_create_args = RknpuMemCreate::default();
 
             copy_from_user(
@@ -287,7 +507,9 @@ pub fn rknpu_driver_ioctl(op: RknpuCmd, arg: usize) -> VfsResult<usize> {
                 mem::size_of::<RknpuMemCreate>(),
             )?;
 
-            if let Err(e) = rknpu::mem_create(&mut mem_create_args).map_err(map_rknpu_err) {
+            if let Err(e) = with_rknpu_device_access(|| rknpu::mem_create(&mut mem_create_args))
+                .map_err(map_rknpu_err)
+            {
                 warn!("rknpu mem_create ioctl failed: {:?}", e);
             }
 
@@ -298,7 +520,7 @@ pub fn rknpu_driver_ioctl(op: RknpuCmd, arg: usize) -> VfsResult<usize> {
             )?;
         }
         RknpuCmd::MemMap => {
-            info!("rknpu mem_map ioctl");
+            trace!("rknpu mem_map ioctl");
             let mut mem_map = RknpuMemMap::default();
             copy_from_user(
                 &mut mem_map as *mut _ as *mut u8,
@@ -306,10 +528,12 @@ pub fn rknpu_driver_ioctl(op: RknpuCmd, arg: usize) -> VfsResult<usize> {
                 mem::size_of::<RknpuMemMap>(),
             )?;
 
-            match rknpu::mem_map_offset(mem_map.handle).map_err(map_rknpu_err) {
+            match with_rknpu_device_access(|| rknpu::mem_map_offset(mem_map.handle))
+                .map_err(map_rknpu_err)
+            {
                 Ok(offset) => {
                     mem_map.offset = offset;
-                    info!(
+                    trace!(
                         "mem_map: handle={} -> offset=0x{:x}",
                         mem_map.handle, mem_map.offset
                     );
@@ -328,7 +552,7 @@ pub fn rknpu_driver_ioctl(op: RknpuCmd, arg: usize) -> VfsResult<usize> {
             )?;
         }
         RknpuCmd::MemDestroy => {
-            info!("rknpu mem_destroy ioctl");
+            trace!("rknpu mem_destroy ioctl");
         }
         RknpuCmd::MemSync => {
             let mut mem_sync = RknpuMemSync::default();
@@ -337,9 +561,11 @@ pub fn rknpu_driver_ioctl(op: RknpuCmd, arg: usize) -> VfsResult<usize> {
                 arg as *const u8,
                 mem::size_of::<RknpuMemSync>(),
             )?;
-            info!("rknpu mem_sync ioctl {mem_sync:#x?}");
+            trace!("rknpu mem_sync ioctl {mem_sync:#x?}");
 
-            if let Err(e) = rknpu::mem_sync(&mut mem_sync).map_err(map_rknpu_err) {
+            if let Err(e) =
+                with_rknpu_device_access(|| rknpu::mem_sync(&mut mem_sync)).map_err(map_rknpu_err)
+            {
                 warn!("rknpu mem_sync ioctl failed: {:?}", e);
             }
 
@@ -350,7 +576,7 @@ pub fn rknpu_driver_ioctl(op: RknpuCmd, arg: usize) -> VfsResult<usize> {
             )?;
         }
         _ => {
-            info!("rknpu action ioctl");
+            trace!("rknpu action ioctl");
             let mut action = RknpuUserAction::default();
             copy_from_user(
                 &mut action as *mut _ as *mut u8,
@@ -358,12 +584,12 @@ pub fn rknpu_driver_ioctl(op: RknpuCmd, arg: usize) -> VfsResult<usize> {
                 mem::size_of::<RknpuUserAction>(),
             )?;
 
-            info!(
+            trace!(
                 "rknpu action ioctl: flags = {:?}, value = {}",
                 action.flags, action.value
             );
 
-            match rknpu::action(action.flags).map_err(map_rknpu_err) {
+            match with_rknpu_device_access(|| rknpu::action(action.flags)).map_err(map_rknpu_err) {
                 Ok(val) => action.value = val,
                 Err(e) => {
                     warn!("rknpu action ioctl failed: {:?}", e);
@@ -390,9 +616,7 @@ pub fn rknpu_submit_ioctl(arg: usize) -> VfsResult<usize> {
         mem::size_of::<RknpuSubmit>(),
     )?;
 
-    if let Err(e) = rknpu::submit(&mut submit_args).map_err(map_rknpu_err) {
-        warn!("rknpu submit ioctl failed: {:?}", e);
-    }
+    submit_rknpu(&mut submit_args).map_err(map_rknpu_err)?;
 
     copy_to_user(
         arg as *mut u8,
@@ -412,7 +636,9 @@ pub fn rknpu_mem_create_ioctl(arg: usize) -> VfsResult<usize> {
         mem::size_of::<RknpuMemCreate>(),
     )?;
 
-    if let Err(e) = rknpu::mem_create(&mut mem_create_args).map_err(map_rknpu_err) {
+    if let Err(e) =
+        with_rknpu_device_access(|| rknpu::mem_create(&mut mem_create_args)).map_err(map_rknpu_err)
+    {
         warn!("rknpu mem_create ioctl failed: {:?}", e);
     }
 
