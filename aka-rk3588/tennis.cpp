@@ -34,8 +34,10 @@
 #include "motor/motor.hpp"
 #include "arm/arm_controller.hpp"
 #include "arm/zp10s_arm_driver.hpp"
+#include "capture/image_decode.hpp"
 #include "capture/uvc_capture.hpp"
 #include "detect/detect.hpp"
+#include "perf/bench_image.hpp"
 
 // ── Build-time tunables ───────────────────────────────────────────────────────
 #define ENABLE_DRAW_BBOX  0
@@ -427,61 +429,6 @@ static void signal_handler(int /*sig*/) {
     exit(0);
 }
 
-// ── JPEG decode helper ────────────────────────────────────────────────────────
-// Decode MJPEG → native RGB, then letterbox-pad to (out_w × out_h).
-// pad_x, pad_y: pixels added on each side; scale: native→model scale factor.
-// Returns 0 on success.
-static int decode_mjpeg(const uint8_t* jpeg_data, size_t jpeg_len,
-                        uint8_t* rgb_out, int out_w, int out_h,
-                        int* pad_x = nullptr, int* pad_y = nullptr,
-                        float* scale_out = nullptr)
-{
-    tjhandle tj = tjInitDecompress();
-    if (!tj) return -1;
-
-    int w, h, subsamp, colorspace;
-    if (tjDecompressHeader3(tj, jpeg_data, jpeg_len,
-                            &w, &h, &subsamp, &colorspace) < 0) {
-        tjDestroy(tj); return -1;
-    }
-
-    uint8_t* tmp = static_cast<uint8_t*>(malloc(w * h * 3));
-    if (!tmp) { tjDestroy(tj); return -1; }
-    int ret = tjDecompress2(tj, jpeg_data, jpeg_len,
-                            tmp, w, 0, h, TJPF_RGB, TJFLAG_FASTDCT);
-    tjDestroy(tj);
-    if (ret < 0) { free(tmp); return -1; }
-
-    // Letterbox: scale uniformly so image fits in out_w × out_h, pad with 114
-    float scale = std::min((float)out_w / w, (float)out_h / h);
-    int new_w = (int)(w * scale + 0.5f);
-    int new_h = (int)(h * scale + 0.5f);
-    int off_x = (out_w - new_w) / 2;
-    int off_y = (out_h - new_h) / 2;
-    if (pad_x)     *pad_x = off_x;
-    if (pad_y)     *pad_y = off_y;
-    if (scale_out) *scale_out = scale;
-
-    // Fill background with 114
-    memset(rgb_out, 114, out_w * out_h * 3);
-
-    // Nearest-neighbour scale into the padded region
-    for (int y = 0; y < new_h; y++) {
-        int src_y = (int)(y / scale);
-        if (src_y >= h) src_y = h - 1;
-        for (int x = 0; x < new_w; x++) {
-            int src_x = (int)(x / scale);
-            if (src_x >= w) src_x = w - 1;
-            const uint8_t* src = tmp + (src_y * w + src_x) * 3;
-            uint8_t*       dst = rgb_out + ((y + off_y) * out_w + (x + off_x)) * 3;
-            dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2];
-        }
-    }
-
-    free(tmp);
-    return 0;
-}
-
 // ── Save raw JPEG to file ─────────────────────────────────────────────────────
 static int save_jpeg(const char* path, const uint8_t* data, size_t len)
 {
@@ -538,7 +485,7 @@ static int save_rgb_as_jpeg(const char* path, const uint8_t* rgb, int w, int h)
 }
 
 // ── test-uvc: capture one frame and save as JPEG ─────────────────────────────
-static int cmd_test_uvc(int uvc_index)
+static int cmd_test_uvc(int uvc_index, const char* output_path)
 {
     UvcCapture capture;
     if (capture.open(uvc_index, FRAME_WIDTH, FRAME_HEIGHT, 30) != 0) {
@@ -564,13 +511,17 @@ static int cmd_test_uvc(int uvc_index)
         return 1;
     }
     LOGI("Got MJPEG frame: %d bytes", len);
-    save_jpeg("capture.jpg", buf, len);
+    if (save_jpeg(output_path, buf, len) != 0) {
+        free(buf);
+        return 1;
+    }
     free(buf);
     return 0;
 }
 
 // ── test-yolo: capture one frame, run inference, draw bboxes, save result ────
-static int cmd_test_yolo(const char* model_path, int uvc_index)
+static int cmd_test_yolo(const char* model_path, int uvc_index,
+                         const char* capture_path, const char* result_path)
 {
     // Open camera
     UvcCapture capture;
@@ -608,14 +559,16 @@ static int cmd_test_yolo(const char* model_path, int uvc_index)
         free(mjpeg_buf); detect_deinit(&rknn_ctx); return 1;
     }
     LOGI("Got MJPEG frame: %d bytes", jpeg_len);
-    save_jpeg("capture.jpg", mjpeg_buf, jpeg_len);  // also save raw capture
+    if (save_jpeg(capture_path, mjpeg_buf, jpeg_len) != 0) {
+        free(mjpeg_buf); detect_deinit(&rknn_ctx); return 1;
+    }
 
     // Decode to RGB letterboxed to model resolution, get letterbox params
     uint8_t* rgb_model = static_cast<uint8_t*>(malloc(model_w * model_h * 3));
     int lb_pad_x = 0, lb_pad_y = 0;
     float lb_scale = 1.0f;
-    if (decode_mjpeg(mjpeg_buf, jpeg_len, rgb_model, model_w, model_h,
-                     &lb_pad_x, &lb_pad_y, &lb_scale) != 0) {
+    if (decode_mjpeg_letterbox(mjpeg_buf, jpeg_len, rgb_model, model_w, model_h,
+                               &lb_pad_x, &lb_pad_y, &lb_scale) != 0) {
         LOGE("JPEG decode failed");
         free(mjpeg_buf); free(rgb_model); detect_deinit(&rknn_ctx); return 1;
     }
@@ -667,7 +620,10 @@ static int cmd_test_yolo(const char* model_path, int uvc_index)
                      0, 255, 0);
     }
 
-    save_rgb_as_jpeg("result.jpg", rgb_disp, FRAME_WIDTH, FRAME_HEIGHT);
+    if (save_rgb_as_jpeg(result_path, rgb_disp, FRAME_WIDTH, FRAME_HEIGHT) != 0) {
+        free(rgb_disp);
+        return 1;
+    }
     free(rgb_disp);
     return 0;
 }
@@ -1024,9 +980,11 @@ static void usage(const char* prog) {
     LOGI("  config default: /home/orangepi/starry/app/tennis.conf");
     LOGI("  override config: TENNIS_CONFIG=/path/to/tennis.conf %s ...", prog);
     LOGI("");
-    LOGI("  %s test-uvc [uvc_device_index]          -- capture one frame → capture.jpg", prog);
-    LOGI("  %s test-yolo <model.rknn> [uvc_index]   -- detect one frame  → result.jpg", prog);
+    LOGI("  %s test-uvc [uvc_device_index] [output.jpg]", prog);
+    LOGI("  %s test-yolo <model.rknn> [uvc_index] [capture.jpg] [result.jpg]", prog);
     LOGI("  %s test-npu <model.rknn> [iterations]   -- synthetic NPU loop, no camera", prog);
+    LOGI("  %s bench-image <model.rknn> <image.jpg> [--warmup N] [--repeat N] [--mode inference|end-to-end] [--csv PATH]", prog);
+    LOGI("  %s bench-dir <model.rknn> <image_dir>   [--warmup N] [--repeat N] [--mode inference|end-to-end] [--csv PATH]", prog);
     LOGI("  %s test-motor [uart_dev] [m1=<rpm>] [m2=<rpm>]", prog);
     LOGI("      -- no m1/m2: run auto sequence");
     LOGI("      -- with m1/m2: hold that speed for 5s then stop");
@@ -1048,7 +1006,8 @@ int main(int argc, char** argv)
     // ── Sub-commands ──────────────────────────────────────────────────────────
     if (strcmp(argv[1], "test-uvc") == 0) {
         int idx = (argc >= 3) ? atoi(argv[2]) : 0;
-        return cmd_test_uvc(idx);
+        const char* output_path = (argc >= 4) ? argv[3] : "capture.jpg";
+        return cmd_test_uvc(idx, output_path);
     }
     if (strcmp(argv[1], "test-yolo") == 0) {
         if (argc < 3) {
@@ -1056,7 +1015,9 @@ int main(int argc, char** argv)
             usage(argv[0]); return 1;
         }
         int idx = (argc >= 4) ? atoi(argv[3]) : 0;
-        return cmd_test_yolo(argv[2], idx);
+        const char* capture_path = (argc >= 5) ? argv[4] : "capture.jpg";
+        const char* result_path = (argc >= 6) ? argv[5] : "result.jpg";
+        return cmd_test_yolo(argv[2], idx, capture_path, result_path);
     }
     if (strcmp(argv[1], "test-npu") == 0) {
         if (argc < 3) {
@@ -1065,6 +1026,20 @@ int main(int argc, char** argv)
         }
         int iterations = (argc >= 4) ? atoi(argv[3]) : 100;
         return cmd_test_npu(argv[2], iterations);
+    }
+    if (strcmp(argv[1], "bench-image") == 0) {
+        if (argc < 4) {
+            LOGE("bench-image requires <model.rknn> <image.jpg>");
+            usage(argv[0]); return 1;
+        }
+        return cmd_bench_image(argv[0], argv[2], argv[3], argc - 4, argv + 4);
+    }
+    if (strcmp(argv[1], "bench-dir") == 0) {
+        if (argc < 4) {
+            LOGE("bench-dir requires <model.rknn> <image_dir>");
+            usage(argv[0]); return 1;
+        }
+        return cmd_bench_dir(argv[0], argv[2], argv[3], argc - 4, argv + 4);
     }
     if (strcmp(argv[1], "test-motor") == 0) {
         const char* dev = (argc >= 3) ? argv[2] : "/dev/ttyUSB0";
@@ -1153,8 +1128,8 @@ int main(int argc, char** argv)
         // 2. Decode MJPEG → RGB letterboxed to model input, capture letterbox params
         int lb_pad_x = 0, lb_pad_y = 0;
         float lb_scale = 1.0f;
-        if (decode_mjpeg(mjpeg_buf, jpeg_len, rgb_buf, model_w, model_h,
-                         &lb_pad_x, &lb_pad_y, &lb_scale) != 0) {
+        if (decode_mjpeg_letterbox(mjpeg_buf, jpeg_len, rgb_buf, model_w, model_h,
+                                   &lb_pad_x, &lb_pad_y, &lb_scale) != 0) {
             LOGW("[Frame %d] JPEG decode failed", frame_idx);
             continue;
         }

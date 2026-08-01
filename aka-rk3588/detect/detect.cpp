@@ -111,7 +111,7 @@ int detect_run_npu_once(rknn_app_context_t* ctx,
 }
 
 // ── Inference ─────────────────────────────────────────────────────────────────
-// rgb_data : RGB888 letterboxed to model_w×model_h by decode_mjpeg().
+// rgb_data : RGB888 letterboxed to model_w x model_h by decode_mjpeg_letterbox().
 // pad_x/y  : pixel offset added during letterbox.
 // lbox_scale: scale factor (original → model).
 // Outputs bbox in original camera frame (orig_w × orig_h), cx/cy center format.
@@ -120,9 +120,12 @@ int detect_run(rknn_app_context_t* ctx,
                int orig_w, int orig_h,
                int pad_x, int pad_y, float lbox_scale,
                float conf_thresh, float iou_thresh,
-               std::vector<detection>& dets)
+               std::vector<detection>& dets,
+               perf::DetectStageTiming* timing,
+               bool verbose)
 {
     dets.clear();
+    if (timing) memset(timing, 0, sizeof(*timing));
 
     // 1. Set input
     rknn_input inputs[1];
@@ -133,11 +136,17 @@ int detect_run(rknn_app_context_t* ctx,
     inputs[0].size   = model_w * model_h * ctx->model_channel;
     inputs[0].buf    = const_cast<unsigned char*>(rgb_data);
 
+    int64_t stage_start = perf::monotonic_us();
     int ret = rknn_inputs_set(ctx->rknn_ctx, 1, inputs);
+    int64_t stage_end = perf::monotonic_us();
+    if (timing) timing->inputs_set_us = stage_end - stage_start;
     if (ret < 0) { fprintf(stderr, "[detect] rknn_inputs_set %d\n", ret); return -1; }
 
     // 2. Run
+    stage_start = perf::monotonic_us();
     ret = rknn_run(ctx->rknn_ctx, nullptr);
+    stage_end = perf::monotonic_us();
+    if (timing) timing->run_us = stage_end - stage_start;
     if (ret < 0) { fprintf(stderr, "[detect] rknn_run %d\n", ret); return -1; }
 
     // 3. Get output as FP32
@@ -145,10 +154,14 @@ int detect_run(rknn_app_context_t* ctx,
     rknn_output outputs[n_out];
     memset(outputs, 0, sizeof(outputs));
     for (int i = 0; i < n_out; i++) { outputs[i].index = i; outputs[i].want_float = 1; }
+    stage_start = perf::monotonic_us();
     ret = rknn_outputs_get(ctx->rknn_ctx, n_out, outputs, nullptr);
+    stage_end = perf::monotonic_us();
+    if (timing) timing->outputs_get_us = stage_end - stage_start;
     if (ret < 0) { fprintf(stderr, "[detect] rknn_outputs_get %d\n", ret); return -1; }
 
     // 4. Parse [1, 5, N] — single merged output, conf already sigmoid
+    stage_start = perf::monotonic_us();
     const rknn_tensor_attr& oa = ctx->output_attrs[0];
     int d1 = oa.dims[1], d2 = oa.dims[2];
     bool layout_5N = (d1 < d2);
@@ -161,8 +174,10 @@ int detect_run(rknn_app_context_t* ctx,
         float c = layout_5N ? buf[4 * N + j] : buf[j * F + 4];
         if (c > max_conf) max_conf = c;
     }
-    fprintf(stderr, "[detect] layout=%s N=%d max_conf=%.4f thresh=%.2f\n",
-            layout_5N ? "[5,N]":"[N,5]", N, max_conf, conf_thresh);
+    if (verbose) {
+        fprintf(stderr, "[detect] layout=%s N=%d max_conf=%.4f thresh=%.2f\n",
+                layout_5N ? "[5,N]":"[N,5]", N, max_conf, conf_thresh);
+    }
 
     // 5. Filter + undo letterbox
     std::vector<detection> cands;
@@ -209,6 +224,10 @@ int detect_run(rknn_app_context_t* ctx,
     }
 
     rknn_outputs_release(ctx->rknn_ctx, n_out, outputs);
-    fprintf(stderr, "[detect] cands=%d nms=%d\n", (int)cands.size(), (int)dets.size());
+    stage_end = perf::monotonic_us();
+    if (timing) timing->postprocess_us = stage_end - stage_start;
+    if (verbose) {
+        fprintf(stderr, "[detect] cands=%d nms=%d\n", (int)cands.size(), (int)dets.size());
+    }
     return (int)dets.size();
 }

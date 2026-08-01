@@ -82,8 +82,9 @@ if(NATIVE_BUILD)
       tennis.cpp
       motor/motor.cpp motor/pwm_motor_driver.cpp motor/uart_motor_driver.cpp
       arm/arm_controller.cpp arm/zp10s_arm_driver.cpp
-      capture/uvc_capture.cpp
+      capture/uvc_capture.cpp capture/image_decode.cpp
       detect/detect.cpp
+      perf/timing.cpp perf/bench_image.cpp
       ${RKNPU2_SRC}
   )
 
@@ -118,8 +119,9 @@ else()
       tennis.cpp
       motor/motor.cpp motor/pwm_motor_driver.cpp motor/uart_motor_driver.cpp
       arm/arm_controller.cpp arm/zp10s_arm_driver.cpp
-      capture/uvc_capture.cpp
+      capture/uvc_capture.cpp capture/image_decode.cpp
       detect/detect.cpp
+      perf/timing.cpp perf/bench_image.cpp
       ${RKNPU2_SRC}
   )
 
