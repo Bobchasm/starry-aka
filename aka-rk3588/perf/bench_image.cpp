@@ -27,6 +27,8 @@ struct BenchOptions {
     BenchMode mode = BenchMode::InferenceOnly;
     std::string csv_path;
     bool infer_log = false;
+    detect_output_mode_t output_mode = DETECT_OUTPUT_FP32;
+    detect_npu_core_mode_t core_mode = DETECT_NPU_CORES_AUTO;
 };
 
 bool parse_nonnegative_int(const char* text, int* value)
@@ -77,6 +79,8 @@ void usage(const char* prog)
     LOGI("      --mode end-to-end      read and decode JPEG on every iteration");
     LOGI("      --csv PATH             write per-iteration CSV");
     LOGI("      --infer-log on|off     print detect logs (default: off)");
+    LOGI("      --output-mode fp32|fp16|auto");
+    LOGI("      --npu-cores auto|0|1|2|0_1|0_1_2|all");
 }
 
 bool has_jpeg_suffix(const std::string& name)
@@ -157,6 +161,24 @@ bool parse_options(int argc, char** argv, BenchOptions* options)
             else if (strcmp(argv[i], "off") == 0) options->infer_log = false;
             else {
                 LOGE("Invalid --infer-log value: %s", argv[i]);
+                return false;
+            }
+        } else if (strcmp(arg, "--output-mode") == 0) {
+            if (++i >= argc) {
+                LOGE("--output-mode requires fp32, fp16, or auto");
+                return false;
+            }
+            if (!detect_parse_output_mode(argv[i], &options->output_mode)) {
+                LOGE("Invalid --output-mode value: %s", argv[i]);
+                return false;
+            }
+        } else if (strcmp(arg, "--npu-cores") == 0) {
+            if (++i >= argc) {
+                LOGE("--npu-cores requires auto, 0, 1, 2, 0_1, 0_1_2, or all");
+                return false;
+            }
+            if (!detect_parse_npu_core_mode(argv[i], &options->core_mode)) {
+                LOGE("Invalid --npu-cores value: %s", argv[i]);
                 return false;
             }
         } else {
@@ -294,7 +316,8 @@ bool run_image_benchmark(rknn_app_context_t* rknn_ctx,
         perf::DetectStageTiming timing;
         int ret = detect_run(rknn_ctx, rgb_model.data(), model_w, model_h,
                              640, 480, pad_x, pad_y, scale,
-                             0.50f, 0.45f, dets, &timing, options.infer_log);
+                             0.50f, 0.45f, dets, &timing, options.infer_log,
+                             options.output_mode);
         int64_t total_end = perf::monotonic_us();
 
         if (measured) {
@@ -323,14 +346,17 @@ int cmd_bench_image(const char* prog, const char* model_path,
     }
 
     rknn_app_context_t rknn_ctx;
-    if (detect_init(model_path, &rknn_ctx) != 0) {
+    if (detect_init(model_path, &rknn_ctx, options.core_mode) != 0) {
         LOGE("Failed to load model: %s", model_path);
         return 1;
     }
 
-    LOGI("bench-image: mode=%s warmup=%d repeat=%d image=%s",
+    LOGI("bench-image: mode=%s warmup=%d repeat=%d output=%s npu_cores=%s image=%s",
          options.mode == BenchMode::InferenceOnly ? "inference" : "end-to-end",
-         options.warmup, options.repeat, image_path);
+         options.warmup, options.repeat,
+         detect_output_mode_name(options.output_mode),
+         detect_npu_core_mode_name(options.core_mode),
+         image_path);
 
     std::vector<perf::BenchSample> samples;
     if (!run_image_benchmark(&rknn_ctx, image_path, options, &samples)) {
@@ -372,7 +398,7 @@ int cmd_bench_dir(const char* prog, const char* model_path,
     }
 
     rknn_app_context_t rknn_ctx;
-    if (detect_init(model_path, &rknn_ctx) != 0) {
+    if (detect_init(model_path, &rknn_ctx, options.core_mode) != 0) {
         LOGE("Failed to load model: %s", model_path);
         return 1;
     }
@@ -390,10 +416,13 @@ int cmd_bench_dir(const char* prog, const char* model_path,
                      "total_us,detection_count,max_confidence\n");
     }
 
-    LOGI("bench-dir: images=%zu mode=%s warmup=%d repeat=%d dir=%s",
+    LOGI("bench-dir: images=%zu mode=%s warmup=%d repeat=%d output=%s npu_cores=%s dir=%s",
          images.size(),
          options.mode == BenchMode::InferenceOnly ? "inference" : "end-to-end",
-         options.warmup, options.repeat, image_dir);
+         options.warmup, options.repeat,
+         detect_output_mode_name(options.output_mode),
+         detect_npu_core_mode_name(options.core_mode),
+         image_dir);
 
     std::vector<perf::BenchSample> all_samples;
     std::vector<perf::BenchSample> samples;

@@ -5,7 +5,9 @@
 // Mirrors the aka-sg2002/detect.hpp interface so tennis.cpp compiles unchanged.
 
 #include <cstddef>
+#include <cstdint>
 #include <vector>
+#include "detect/options.hpp"
 #include "yolov8.h"        // rknn_app_context_t, inference_yolov8_model
 #include "postprocess.h"   // object_detect_result_list
 #include "image_utils.h"   // image_buffer_t
@@ -27,7 +29,8 @@ typedef struct {
 // ── Init / deinit ─────────────────────────────────────────────────────────────
 
 // Load RKNN model.  Returns 0 on success.
-int detect_init(const char* model_path, rknn_app_context_t* ctx);
+int detect_init(const char* model_path, rknn_app_context_t* ctx,
+                detect_npu_core_mode_t core_mode = DETECT_NPU_CORES_AUTO);
 
 // Release model resources.
 void detect_deinit(rknn_app_context_t* ctx);
@@ -45,7 +48,8 @@ int detect_run(rknn_app_context_t* ctx,
                float conf_thresh, float iou_thresh,
                std::vector<detection>& dets,
                perf::DetectStageTiming* timing = nullptr,
-               bool verbose = true);
+               bool verbose = true,
+               detect_output_mode_t output_mode = DETECT_OUTPUT_FP32);
 
 // Run one inference and validate that every output tensor is available.
 // This path skips camera decoding and CPU post-processing so it can be used
