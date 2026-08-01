@@ -74,6 +74,12 @@ impl Cred {
         self.fsuid == 0
     }
 
+    /// Check whether this credential may assign real-time scheduling policies
+    /// (equivalent to `CAP_SYS_NICE` — approximated as euid == 0).
+    pub fn has_cap_sys_nice(&self) -> bool {
+        self.euid == 0
+    }
+
     /// Return true if `gid` is the process's fsgid or is in its
     /// supplementary group list. Uses fsgid (not egid) because this
     /// method is used for filesystem permission checks.

@@ -17,6 +17,7 @@ mod r#loop;
 #[cfg(feature = "memtrack")]
 mod memtrack;
 pub mod tty;
+#[cfg(all(feature = "rknpu", not(any(windows, unix))))]
 mod tty_serial;
 
 use alloc::{format, sync::Arc};
@@ -290,38 +291,44 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
     //   pinmux uart6m1-xfer: GPIO1_A0=TX, GPIO1_A1=RX
     //
     // !! UART2 (0xFEB50000) 已被板载 Type-C debug 口占用，不可使用 !!
-    let tty_s1 = Arc::new(tty_serial::new_tty_s1(115200));
-    root.add(
-        "ttyS1",
-        Device::new(
-            fs.clone(),
-            NodeType::CharacterDevice,
-            DeviceId::new(4, 65),
-            tty_s1,
-        ),
-    );
+    #[cfg(all(feature = "rknpu", not(any(windows, unix))))]
+    {
+        // RK3588 UART MMIO/IRQ devices are only valid on the Orange Pi board.
+        // Keep them out of x86 QEMU tests, otherwise the test kernel tries to
+        // register board IRQs such as 364 and can stall before user tests run.
+        let tty_s1 = Arc::new(tty_serial::new_tty_s1(115200));
+        root.add(
+            "ttyS1",
+            Device::new(
+                fs.clone(),
+                NodeType::CharacterDevice,
+                DeviceId::new(4, 65),
+                tty_s1,
+            ),
+        );
 
-    let tty_s3 = Arc::new(tty_serial::new_tty_s3(115200));
-    root.add(
-        "ttyS3",
-        Device::new(
-            fs.clone(),
-            NodeType::CharacterDevice,
-            DeviceId::new(4, 67),
-            tty_s3,
-        ),
-    );
+        let tty_s3 = Arc::new(tty_serial::new_tty_s3(115200));
+        root.add(
+            "ttyS3",
+            Device::new(
+                fs.clone(),
+                NodeType::CharacterDevice,
+                DeviceId::new(4, 67),
+                tty_s3,
+            ),
+        );
 
-    let tty_s6 = Arc::new(tty_serial::new_tty_s6(115200));
-    root.add(
-        "ttyS6",
-        Device::new(
-            fs.clone(),
-            NodeType::CharacterDevice,
-            DeviceId::new(4, 70),
-            tty_s6,
-        ),
-    );
+        let tty_s6 = Arc::new(tty_serial::new_tty_s6(115200));
+        root.add(
+            "ttyS6",
+            Device::new(
+                fs.clone(),
+                NodeType::CharacterDevice,
+                DeviceId::new(4, 70),
+                tty_s6,
+            ),
+        );
+    }
 
     // This is mounted to a tmpfs in `new_procfs`
     root.add(

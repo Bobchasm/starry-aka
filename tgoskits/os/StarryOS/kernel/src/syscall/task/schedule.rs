@@ -1,19 +1,30 @@
 use ax_errno::{AxError, AxResult};
 use ax_hal::time::TimeValue;
+use ax_kernel_guard::NoPreempt;
 use ax_task::{
     AxCpuMask, current,
     future::{block_on, interruptible, sleep},
 };
+use bytemuck::AnyBitPattern;
 use linux_raw_sys::general::{
     __kernel_clockid_t, CLOCK_MONOTONIC, CLOCK_REALTIME, PRIO_PGRP, PRIO_PROCESS, PRIO_USER,
-    SCHED_RR, TIMER_ABSTIME, timespec,
+    SCHED_NORMAL, SCHED_RR, TIMER_ABSTIME, timespec,
 };
 use starry_vm::{VmMutPtr, VmPtr, vm_load, vm_write_slice};
 
 use crate::{
-    task::{get_process_data, get_process_group, get_task},
+    task::{AsThread, SchedState, Thread, get_process_data, get_process_group, get_task},
     time::TimeValueLike,
 };
+
+const RT_PRIORITY_MIN: i32 = 1;
+const RT_PRIORITY_MAX: i32 = 99;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, AnyBitPattern)]
+pub struct SchedParam {
+    sched_priority: i32,
+}
 
 pub fn sys_sched_yield() -> AxResult<isize> {
     ax_task::yield_now();
@@ -135,16 +146,99 @@ fn get_task_by_sched_pid(pid: i32) -> AxResult<ax_task::AxTaskRef> {
     get_task(pid as _)
 }
 
-pub fn sys_sched_getscheduler(_pid: i32) -> AxResult<isize> {
-    Ok(SCHED_RR as _)
+fn get_sched_thread(pid: i32) -> AxResult<ax_task::AxTaskRef> {
+    let task = get_task_by_sched_pid(pid)?;
+    task.try_as_thread().ok_or(AxError::OperationNotPermitted)?;
+    Ok(task)
 }
 
-pub fn sys_sched_setscheduler(_pid: i32, _policy: i32, _param: *const ()) -> AxResult<isize> {
+fn validate_sched_state(policy: i32, priority: i32) -> AxResult<SchedState> {
+    match policy as u32 {
+        SCHED_NORMAL if priority == 0 => Ok(SchedState { policy, priority }),
+        SCHED_RR if (RT_PRIORITY_MIN..=RT_PRIORITY_MAX).contains(&priority) => {
+            Ok(SchedState { policy, priority })
+        }
+        _ => Err(AxError::InvalidInput),
+    }
+}
+
+fn check_sched_permission(target: &Thread, state: SchedState) -> AxResult {
+    let caller = current();
+    let caller = caller
+        .try_as_thread()
+        .ok_or(AxError::OperationNotPermitted)?;
+    let caller_cred = caller.cred();
+    let target_cred = target.cred();
+
+    if caller_cred.euid != 0
+        && caller_cred.euid != target_cred.euid
+        && caller_cred.uid != target_cred.uid
+    {
+        return Err(AxError::OperationNotPermitted);
+    }
+
+    if state.policy as u32 == SCHED_RR && !caller_cred.has_cap_sys_nice() {
+        return Err(AxError::OperationNotPermitted);
+    }
+
+    Ok(())
+}
+
+pub fn sys_sched_getscheduler(pid: i32) -> AxResult<isize> {
+    let task = get_sched_thread(pid)?;
+    Ok(task.as_thread().sched_state().policy as _)
+}
+
+pub fn sys_sched_setscheduler(pid: i32, policy: i32, param: *const SchedParam) -> AxResult<isize> {
+    let param = param.vm_read()?;
+    let state = validate_sched_state(policy, param.sched_priority)?;
+    let task = get_sched_thread(pid)?;
+    check_sched_permission(task.as_thread(), state)?;
+    let _guard = NoPreempt::new();
+    if !ax_task::set_task_priority(&task, state.priority as _) {
+        return Err(AxError::InvalidInput);
+    }
+    task.as_thread().set_sched_state(state);
     Ok(0)
 }
 
-pub fn sys_sched_getparam(_pid: i32, _param: *mut ()) -> AxResult<isize> {
+pub fn sys_sched_getparam(pid: i32, param: *mut SchedParam) -> AxResult<isize> {
+    let task = get_sched_thread(pid)?;
+    let state = task.as_thread().sched_state();
+    param.vm_write(SchedParam {
+        sched_priority: state.priority,
+    })?;
     Ok(0)
+}
+
+pub fn sys_sched_setparam(pid: i32, param: *const SchedParam) -> AxResult<isize> {
+    let param = param.vm_read()?;
+    let task = get_sched_thread(pid)?;
+    let old_state = task.as_thread().sched_state();
+    let state = validate_sched_state(old_state.policy, param.sched_priority)?;
+    check_sched_permission(task.as_thread(), state)?;
+    let _guard = NoPreempt::new();
+    if !ax_task::set_task_priority(&task, state.priority as _) {
+        return Err(AxError::InvalidInput);
+    }
+    task.as_thread().set_sched_state(state);
+    Ok(0)
+}
+
+pub fn sys_sched_get_priority_max(policy: i32) -> AxResult<isize> {
+    match policy as u32 {
+        SCHED_NORMAL => Ok(0),
+        SCHED_RR => Ok(RT_PRIORITY_MAX as _),
+        _ => Err(AxError::InvalidInput),
+    }
+}
+
+pub fn sys_sched_get_priority_min(policy: i32) -> AxResult<isize> {
+    match policy as u32 {
+        SCHED_NORMAL => Ok(0),
+        SCHED_RR => Ok(RT_PRIORITY_MIN as _),
+        _ => Err(AxError::InvalidInput),
+    }
 }
 
 pub fn sys_getpriority(which: u32, who: u32) -> AxResult<isize> {

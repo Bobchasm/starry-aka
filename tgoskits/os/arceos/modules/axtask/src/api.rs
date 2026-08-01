@@ -12,7 +12,7 @@ use ax_memory_addr::VirtAddr;
 
 #[cfg(feature = "lockdep")]
 pub use crate::lockdep::{HeldLock, HeldLockStack};
-pub(crate) use crate::run_queue::{current_run_queue, select_run_queue};
+pub(crate) use crate::run_queue::{current_run_queue, select_run_queue, task_run_queue};
 #[cfg_attr(doc, doc(cfg(all(feature = "multitask", feature = "task-ext"))))]
 #[cfg(feature = "task-ext")]
 pub use crate::task::{AxTaskExt, TaskExt};
@@ -170,6 +170,21 @@ pub fn spawn_task(task: TaskInner) -> AxTaskRef {
     task_ref
 }
 
+/// Adds the given task to a run queue with its scheduling priority initialized.
+///
+/// Returns [`None`] when `priority` is not supported by the configured
+/// scheduler. The task is never made runnable in that case.
+pub fn spawn_task_with_priority(task: TaskInner, priority: isize) -> Option<AxTaskRef> {
+    let task_ref = task.into_arc();
+    if select_run_queue::<NoPreemptIrqSave>(&task_ref)
+        .add_task_with_priority(task_ref.clone(), priority)
+    {
+        Some(task_ref)
+    } else {
+        None
+    }
+}
+
 /// Spawns a new task with the given parameters.
 ///
 /// Returns the task reference.
@@ -214,6 +229,23 @@ where
 /// [CFS]: https://en.wikipedia.org/wiki/Completely_Fair_Scheduler
 pub fn set_priority(prio: isize) -> bool {
     current_run_queue::<NoPreemptIrqSave>().set_current_priority(prio)
+}
+
+/// Sets the priority of an arbitrary task.
+///
+/// For the RR scheduler, priorities range from 0 to 99. A larger value is
+/// selected before lower-priority runnable tasks.
+pub fn set_task_priority(task: &AxTaskRef, priority: isize) -> bool {
+    if task.id() == current().id() {
+        return set_priority(priority);
+    }
+
+    let success = task_run_queue::<NoPreemptIrqSave>(task).set_task_priority(task, priority);
+    #[cfg(all(feature = "preempt", feature = "smp"))]
+    if success && task.cpu_id() as usize == ax_hal::percpu::this_cpu_id() {
+        current().set_preempt_pending(true);
+    }
+    success
 }
 
 /// Set the affinity for the current task.

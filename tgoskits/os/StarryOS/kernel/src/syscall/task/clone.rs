@@ -4,7 +4,7 @@ use ax_errno::{AxError, AxResult};
 use ax_fs::FS_CONTEXT;
 use ax_hal::uspace::UserContext;
 use ax_kspin::SpinNoIrq;
-use ax_task::{AxTaskExt, WaitQueue, current, spawn_task};
+use ax_task::{AxTaskExt, WaitQueue, current, spawn_task_with_priority};
 use bitflags::bitflags;
 use linux_raw_sys::general::*;
 use starry_process::Pid;
@@ -251,8 +251,11 @@ impl CloneArgs {
 
         new_proc_data.proc.add_thread(tid);
 
-        let parent_cred = Some(curr.as_thread().cred());
+        let parent_thread = curr.as_thread();
+        let parent_cred = Some(parent_thread.cred());
+        let parent_sched = parent_thread.sched_state();
         let thr = Thread::new(tid, new_proc_data.clone(), parent_cred);
+        thr.set_sched_state(parent_sched);
         if flags.contains(CloneFlags::CHILD_CLEARTID) {
             thr.set_clear_child_tid(child_tid);
         }
@@ -276,7 +279,8 @@ impl CloneArgs {
             new_proc_data.set_vfork_done(wq);
         }
 
-        let task = spawn_task(new_task);
+        let task = spawn_task_with_priority(new_task, parent_sched.priority as _)
+            .expect("inherited scheduling priority must be valid");
         add_task_to_table(&task);
 
         // Block the parent until the child exec's or exits.

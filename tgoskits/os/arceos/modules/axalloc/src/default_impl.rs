@@ -109,7 +109,9 @@ impl GlobalAllocator {
 
         while remaining > 0 {
             let chunk = remaining.min(MAX_BALLOC_CHUNK);
-            balloc.add_memory(start, chunk).map_err(Into::into)?;
+            balloc
+                .add_memory(start, chunk)
+                .map_err(super::AllocError::from)?;
             start += chunk;
             remaining -= chunk;
         }
