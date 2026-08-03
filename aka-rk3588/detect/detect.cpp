@@ -4,8 +4,10 @@
 #include <cstring>
 #include <cmath>
 #include <algorithm>
+#include <cstdint>
 
 #include "rknn_api.h"
+#include "detect/fp16.hpp"
 #include "image_utils.h"
 #include "common.h"
 
@@ -24,17 +26,37 @@ static float iou_cx(float ax, float ay, float aw, float ah,
     return uni > 0 ? inter / uni : 0.0f;
 }
 
-// ── Init / deinit ─────────────────────────────────────────────────────────────
-int detect_init(const char* model_path, rknn_app_context_t* ctx)
+int detect_init(const char* model_path, rknn_app_context_t* ctx,
+                detect_npu_core_mode_t core_mode)
 {
+    if (!model_path || !ctx) {
+        fprintf(stderr, "[detect] invalid model init arguments\n");
+        return -1;
+    }
     memset(ctx, 0, sizeof(*ctx));
     if (init_yolov8_model(model_path, ctx) != 0) {
         fprintf(stderr, "[detect] init_yolov8_model failed\n");
         return -1;
     }
+
+    // AUTO intentionally leaves RKNN Runtime untouched, preserving the current
+    // Linux/Starry baseline. Explicit masks are only for benchmark A/B tests.
+    if (core_mode != DETECT_NPU_CORES_AUTO) {
+        const int ret = detect_apply_npu_core_mode(ctx->rknn_ctx, core_mode);
+        if (ret != RKNN_SUCC) {
+            fprintf(stderr, "[detect] rknn_set_core_mask(%s) failed: %d\n",
+                    detect_npu_core_mode_name(core_mode), ret);
+            release_yolov8_model(ctx);
+            memset(ctx, 0, sizeof(*ctx));
+            return -1;
+        }
+    }
     fprintf(stderr, "[detect] model loaded  w=%d h=%d ch=%d  n_out=%d\n",
             ctx->model_width, ctx->model_height, ctx->model_channel,
             ctx->io_num.n_output);
+    fprintf(stderr, "[detect] NPU cores=%s%s\n",
+            detect_npu_core_mode_name(core_mode),
+            core_mode == DETECT_NPU_CORES_AUTO ? " (runtime default)" : "");
     for (int i = 0; i < (int)ctx->io_num.n_output; i++) {
         rknn_tensor_attr& a = ctx->output_attrs[i];
         fprintf(stderr, "[detect]   out[%d] dims=[%d,%d,%d,%d] type=%s\n",
@@ -122,10 +144,27 @@ int detect_run(rknn_app_context_t* ctx,
                float conf_thresh, float iou_thresh,
                std::vector<detection>& dets,
                perf::DetectStageTiming* timing,
-               bool verbose)
+               bool verbose,
+               detect_output_mode_t output_mode)
 {
     dets.clear();
     if (timing) memset(timing, 0, sizeof(*timing));
+    if (!ctx || !rgb_data || ctx->io_num.n_output == 0) {
+        fprintf(stderr, "[detect] invalid inference arguments\n");
+        return -1;
+    }
+
+    const int n_out = ctx->io_num.n_output;
+    const bool fp16_compatible =
+        n_out == 1 && ctx->output_attrs[0].type == RKNN_TENSOR_FLOAT16;
+    if (output_mode == DETECT_OUTPUT_FP16 && !fp16_compatible) {
+        fprintf(stderr,
+                "[detect] FP16 native output requires one FLOAT16 output tensor\n");
+        return -1;
+    }
+    const bool use_native_fp16 =
+        output_mode == DETECT_OUTPUT_FP16 ||
+        (output_mode == DETECT_OUTPUT_AUTO && fp16_compatible);
 
     // 1. Set input
     rknn_input inputs[1];
@@ -149,16 +188,24 @@ int detect_run(rknn_app_context_t* ctx,
     if (timing) timing->run_us = stage_end - stage_start;
     if (ret < 0) { fprintf(stderr, "[detect] rknn_run %d\n", ret); return -1; }
 
-    // 3. Get output as FP32
-    int n_out = ctx->io_num.n_output;
-    rknn_output outputs[n_out];
-    memset(outputs, 0, sizeof(outputs));
-    for (int i = 0; i < n_out; i++) { outputs[i].index = i; outputs[i].want_float = 1; }
+    // 3. Get either the legacy FP32-converted tensor or the native FP16 tensor.
+    // Native FP16 avoids converting low-confidence boxes that postprocess drops.
+    std::vector<rknn_output> outputs(n_out);
+    memset(outputs.data(), 0, outputs.size() * sizeof(outputs[0]));
+    for (int i = 0; i < n_out; i++) {
+        outputs[i].index = i;
+        outputs[i].want_float = use_native_fp16 ? 0 : 1;
+    }
     stage_start = perf::monotonic_us();
-    ret = rknn_outputs_get(ctx->rknn_ctx, n_out, outputs, nullptr);
+    ret = rknn_outputs_get(ctx->rknn_ctx, n_out, outputs.data(), nullptr);
     stage_end = perf::monotonic_us();
     if (timing) timing->outputs_get_us = stage_end - stage_start;
     if (ret < 0) { fprintf(stderr, "[detect] rknn_outputs_get %d\n", ret); return -1; }
+    if (!outputs[0].buf) {
+        fprintf(stderr, "[detect] output[0] buffer is null\n");
+        rknn_outputs_release(ctx->rknn_ctx, n_out, outputs.data());
+        return -1;
+    }
 
     // 4. Parse [1, 5, N] — single merged output, conf already sigmoid
     stage_start = perf::monotonic_us();
@@ -167,44 +214,71 @@ int detect_run(rknn_app_context_t* ctx,
     bool layout_5N = (d1 < d2);
     int N = layout_5N ? d2 : d1;
     int F = layout_5N ? d1 : d2;
-    const float* buf = (const float*)outputs[0].buf;
+    if (N <= 0 || F < 5) {
+        fprintf(stderr, "[detect] unsupported output shape: d1=%d d2=%d\n", d1, d2);
+        rknn_outputs_release(ctx->rknn_ctx, n_out, outputs.data());
+        return -1;
+    }
+    const size_t value_size = use_native_fp16 ? sizeof(uint16_t) : sizeof(float);
+    const size_t required_size = (size_t)N * (size_t)F * value_size;
+    if ((size_t)outputs[0].size < required_size) {
+        fprintf(stderr, "[detect] output buffer too small: got=%u required=%zu\n",
+                outputs[0].size, required_size);
+        rknn_outputs_release(ctx->rknn_ctx, n_out, outputs.data());
+        return -1;
+    }
 
     float max_conf = 0.0f;
-    for (int j = 0; j < N; j++) {
-        float c = layout_5N ? buf[4 * N + j] : buf[j * F + 4];
-        if (c > max_conf) max_conf = c;
-    }
-    if (verbose) {
-        fprintf(stderr, "[detect] layout=%s N=%d max_conf=%.4f thresh=%.2f\n",
-                layout_5N ? "[5,N]":"[N,5]", N, max_conf, conf_thresh);
-    }
 
     // 5. Filter + undo letterbox
     std::vector<detection> cands;
-    for (int j = 0; j < N; j++) {
-        float cx, cy, w, h, conf;
-        if (layout_5N) {
-            cx = buf[0*N+j]; cy = buf[1*N+j];
-            w  = buf[2*N+j]; h  = buf[3*N+j]; conf = buf[4*N+j];
-        } else {
-            cx = buf[j*F+0]; cy = buf[j*F+1];
-            w  = buf[j*F+2]; h  = buf[j*F+3]; conf = buf[j*F+4];
+    auto parse_candidates = [&](auto read_value) {
+        for (int j = 0; j < N; j++) {
+            const int conf_index = layout_5N ? 4 * N + j : j * F + 4;
+            const float conf = read_value(conf_index);
+            if (conf > max_conf) max_conf = conf;
+            if (!(conf >= conf_thresh)) continue;
+
+            float cx, cy, w, h;
+            if (layout_5N) {
+                cx = read_value(0 * N + j);
+                cy = read_value(1 * N + j);
+                w  = read_value(2 * N + j);
+                h  = read_value(3 * N + j);
+            } else {
+                cx = read_value(j * F + 0);
+                cy = read_value(j * F + 1);
+                w  = read_value(j * F + 2);
+                h  = read_value(j * F + 3);
+            }
+
+            // Undo letterbox → original camera frame
+            float rx = (cx - pad_x) / lbox_scale;
+            float ry = (cy - pad_y) / lbox_scale;
+            float rw = w / lbox_scale;
+            float rh = h / lbox_scale;
+            rx = std::max(0.0f, std::min(rx, (float)orig_w));
+            ry = std::max(0.0f, std::min(ry, (float)orig_h));
+
+            detection d;
+            d.bbox.x = rx; d.bbox.y = ry;
+            d.bbox.w = rw; d.bbox.h = rh;
+            d.score = conf; d.cls = 0; d.batch_idx = 0;
+            cands.push_back(d);
         }
-        if (conf < conf_thresh) continue;
+    };
 
-        // Undo letterbox → original camera frame
-        float rx = (cx - pad_x) / lbox_scale;
-        float ry = (cy - pad_y) / lbox_scale;
-        float rw = w / lbox_scale;
-        float rh = h / lbox_scale;
-        rx = std::max(0.0f, std::min(rx, (float)orig_w));
-        ry = std::max(0.0f, std::min(ry, (float)orig_h));
-
-        detection d;
-        d.bbox.x = rx; d.bbox.y = ry;
-        d.bbox.w = rw; d.bbox.h = rh;
-        d.score = conf; d.cls = 0; d.batch_idx = 0;
-        cands.push_back(d);
+    if (use_native_fp16) {
+        const uint16_t* fp16 = static_cast<const uint16_t*>(outputs[0].buf);
+        parse_candidates([&](int index) { return detect_fp16_to_fp32(fp16[index]); });
+    } else {
+        const float* fp32 = static_cast<const float*>(outputs[0].buf);
+        parse_candidates([&](int index) { return fp32[index]; });
+    }
+    if (verbose) {
+        fprintf(stderr, "[detect] output=%s layout=%s N=%d max_conf=%.4f thresh=%.2f\n",
+                use_native_fp16 ? "fp16-native" : "fp32-converted",
+                layout_5N ? "[5,N]":"[N,5]", N, max_conf, conf_thresh);
     }
 
     // 6. NMS
@@ -223,7 +297,7 @@ int detect_run(rknn_app_context_t* ctx,
         }
     }
 
-    rknn_outputs_release(ctx->rknn_ctx, n_out, outputs);
+    rknn_outputs_release(ctx->rknn_ctx, n_out, outputs.data());
     stage_end = perf::monotonic_us();
     if (timing) timing->postprocess_us = stage_end - stage_start;
     if (verbose) {

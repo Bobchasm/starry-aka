@@ -208,6 +208,40 @@ sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis bench-im
 | `--mode end-to-end` | 每轮统计读图、解码、推理和后处理 |
 | `--csv PATH` | 保存逐轮 CSV 数据 |
 | `--infer-log on/off` | 是否打印 detect 内部日志，默认 `off` |
+| `--output-mode fp32` | 使用 RKNN Runtime 转换后的 FP32 输出，默认值，保持主流程基线行为 |
+| `--output-mode fp16` | 使用 RKNN 原生 FP16 输出，并在 CPU 后处理读取时转换为 FP32，用于评估输出转换开销 |
+| `--output-mode auto` | 当模型输出为单个 FP16 tensor 时使用 FP16，否则使用 FP32 |
+| `--npu-cores auto` | 使用 RKNN Runtime 默认 NPU core 策略，默认值，保持主流程基线行为 |
+| `--npu-cores 0/1/2` | 固定使用单个 NPU core，用于 A/B 测试 |
+| `--npu-cores 0_1/0_1_2/all` | 固定使用多个 NPU core；`all` 等价于 `0_1_2` |
+
+输出模式和 NPU core 选择只影响 `bench-image` / `bench-dir`。主抓球流程不读取这些参数，仍使用默认 FP32 输出和 RKNN Runtime 默认 core 策略。
+
+FP16 输出 benchmark 示例：
+
+```bash
+TS=$(date +%Y%m%d_%H%M%S)
+IMAGE=test-images/sample.jpg
+sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis bench-image tennis.rknn "$IMAGE" \
+  --warmup 5 \
+  --repeat 100 \
+  --mode inference \
+  --output-mode fp16 \
+  --csv "result/bench-image-fp16_${TS}.csv"
+```
+
+NPU core mask benchmark 示例：
+
+```bash
+TS=$(date +%Y%m%d_%H%M%S)
+IMAGE=test-images/sample.jpg
+sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis bench-image tennis.rknn "$IMAGE" \
+  --warmup 5 \
+  --repeat 100 \
+  --mode inference \
+  --npu-cores 0_1_2 \
+  --csv "result/bench-image-npu012_${TS}.csv"
+```
 
 ## 批量图片 Benchmark：`bench-dir`
 
@@ -234,7 +268,7 @@ sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis bench-di
 | `tennis.rknn` | RKNN 模型文件路径 |
 | `test-images` | 图片目录路径，只扫描 `.jpg` 和 `.jpeg` |
 
-选项参数与 `bench-image` 相同。`bench-dir` 默认 `warmup=2`、`repeat=10`，适合图片数量较多的测试集。
+选项参数与 `bench-image` 相同。`bench-dir` 默认 `warmup=2`、`repeat=10`，适合图片数量较多的测试集。批量测试同样支持 `--output-mode` 和 `--npu-cores`，适合在同一批图片上比较 FP32、FP16、单核和多核策略的稳定性。
 
 输出：
 
@@ -339,6 +373,14 @@ sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis bench-di
 | `postprocess_us` | CPU 后处理耗时 |
 | `total_us` | 应用可见总延迟 |
 | `p95` / `p99` | 长尾抖动 |
+
+优化对比建议：
+
+| 对比项 | 命令差异 | 重点字段 |
+| --- | --- | --- |
+| FP32 与 FP16 输出 | `--output-mode fp32` 对比 `--output-mode fp16` | `outputs_get_us`、`postprocess_us`、`total_us` |
+| RKNN 默认 core 与固定三核 | `--npu-cores auto` 对比 `--npu-cores 0_1_2` | `rknn_run_us`、`total_us`、`p95` |
+| Linux 与 Starry | 两边使用相同图片、模型、参数和 CSV 字段 | `rknn_run_us`、`outputs_get_us`、`total_us` |
 
 ## 底盘测试：`test-motor`
 
