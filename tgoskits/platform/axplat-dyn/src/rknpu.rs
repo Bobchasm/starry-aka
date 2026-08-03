@@ -2,8 +2,11 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 pub use rockchip_npu::{
-    RknpuAction, RknpuCompletionWait, RknpuError, RknpuIrqEvent,
-    ioctrl::{RknpuMemCreate, RknpuMemMap, RknpuMemSync, RknpuPendingSubmission, RknpuSubmit},
+    GemBufferRetainer, GemPoolStats, RknpuAction, RknpuCompletionWait, RknpuError, RknpuIrqEvent,
+    ioctrl::{
+        RknpuMemCreate, RknpuMemDestroy, RknpuMemMap, RknpuMemSync, RknpuPendingSubmission,
+        RknpuSubmit,
+    },
 };
 use spin::Once;
 
@@ -136,8 +139,20 @@ pub fn mem_create(args: &mut RknpuMemCreate) -> Result<(), Error> {
     with_npu(|npu| npu.create(args).map_err(Error::Driver))
 }
 
+pub fn mem_destroy(args: &RknpuMemDestroy) -> Result<(), Error> {
+    with_npu(|npu| npu.destroy(args.handle).map_err(Error::Driver))
+}
+
 pub fn mem_sync(args: &mut RknpuMemSync) -> Result<(), Error> {
     with_npu(|npu| npu.mem_sync(args).map_err(Error::Driver))
+}
+
+pub fn buffer_retainer(handle: u32) -> Result<GemBufferRetainer, Error> {
+    with_npu(|npu| npu.buffer_retainer(handle).ok_or(Error::NotFound))
+}
+
+pub fn gem_stats() -> Result<GemPoolStats, Error> {
+    with_npu(|npu| Ok(npu.stats()))
 }
 
 pub fn mem_map_offset(handle: u32) -> Result<u64, Error> {

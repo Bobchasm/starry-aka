@@ -186,16 +186,20 @@ pub fn sys_mmap(
         MmapFlags::SHARED | MmapFlags::SHARED_VALIDATE => {
             if let Some(ref file) = file {
                 match file.device_mmap(offset as u64) {
-                    Ok(DeviceMmap::Physical(mut range)) => {
+                    Ok(DeviceMmap::Physical {
+                        mut range,
+                        retainer,
+                    }) => {
                         range.start += offset;
                         if range.is_empty() {
                             return Err(AxError::InvalidInput);
                         }
                         length = length.min(range.size().align_down(page_size));
-                        Backend::new_linear(
+                        Backend::new_linear_with_retainer(
                             start,
                             start.as_usize() as isize - range.start.as_usize() as isize,
                             true,
+                            retainer,
                         )
                     }
                     Ok(DeviceMmap::None) => return Err(AxError::NoSuchDevice),
@@ -236,17 +240,18 @@ pub fn sys_mmap(
                                     DeviceMmap::None => {
                                         return Err(AxError::NoSuchDevice);
                                     }
-                                    DeviceMmap::Physical(range) => {
+                                    DeviceMmap::Physical { range, retainer } => {
                                         if range.is_empty() {
                                             return Err(AxError::InvalidInput);
                                         }
                                         length =
                                             capped_device_map_len(length, range.size(), page_size);
-                                        Backend::new_linear(
+                                        Backend::new_linear_with_retainer(
                                             start,
                                             start.as_usize() as isize
                                                 - range.start.as_usize() as isize,
                                             true,
+                                            retainer,
                                         )
                                     }
                                     DeviceMmap::Cache(cache) => Backend::new_file(

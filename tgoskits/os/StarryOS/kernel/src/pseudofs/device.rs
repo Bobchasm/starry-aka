@@ -18,9 +18,32 @@ pub enum DeviceMmap {
     /// The device is not mappable.
     None,
     /// Maps to a physical address range.
-    Physical(PhysAddrRange),
+    Physical {
+        range: PhysAddrRange,
+        /// Keeps device-owned physical memory alive for the VMA lifetime.
+        retainer: Option<Arc<dyn Any + Send + Sync>>,
+    },
     /// Maps to a cached file.
     Cache(CachedFile),
+}
+
+impl DeviceMmap {
+    pub fn physical(range: PhysAddrRange) -> Self {
+        Self::Physical {
+            range,
+            retainer: None,
+        }
+    }
+
+    pub fn physical_with_retainer(
+        range: PhysAddrRange,
+        retainer: Arc<dyn Any + Send + Sync>,
+    ) -> Self {
+        Self::Physical {
+            range,
+            retainer: Some(retainer),
+        }
+    }
 }
 
 /// Trait for device operations.

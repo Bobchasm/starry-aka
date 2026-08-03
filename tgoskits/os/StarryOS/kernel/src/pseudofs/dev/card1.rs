@@ -1,4 +1,4 @@
-use alloc::{borrow::Cow, format, string::String};
+use alloc::{borrow::Cow, format, string::String, sync::Arc};
 use core::{
     any::Any,
     convert::TryFrom,
@@ -16,8 +16,8 @@ use ax_sync::Mutex;
 use ax_task::WaitQueue;
 use axfs_ng_vfs::{DeviceId, NodeFlags, VfsError, VfsResult};
 use axplat_dyn::rknpu::{
-    self, RknpuAction, RknpuCompletionWait, RknpuError, RknpuIrqEvent, RknpuMemCreate, RknpuMemMap,
-    RknpuMemSync, RknpuSubmit,
+    self, RknpuAction, RknpuCompletionWait, RknpuError, RknpuIrqEvent, RknpuMemCreate,
+    RknpuMemDestroy, RknpuMemMap, RknpuMemSync, RknpuSubmit,
 };
 use axpoll::{IoEvents, Pollable};
 use linux_raw_sys::general::O_CLOEXEC;
@@ -219,9 +219,12 @@ fn submit_rknpu(args: &mut RknpuSubmit) -> Result<(), rknpu::Error> {
 pub(crate) fn rknpu_stats() -> String {
     let irq_registered =
         usize::from(RKNPU_IRQ_STATE.load(Ordering::Acquire) == RKNPU_IRQ_INSTALLED);
+    let gem = rknpu::gem_stats().unwrap_or_default();
     format!(
         "RKNPU_STATS submit={} submit_success={} submit_error={} irq={} irq0={} irq1={} irq2={} \
-         wait={} wakeup={} timeout={} unexpected_irq={} irq_registered={} irq_mode=irq\n",
+         wait={} wakeup={} timeout={} unexpected_irq={} irq_registered={} irq_mode=irq \
+         gem_created={} gem_destroyed={} gem_live_handles={} gem_live_bytes={} \
+         gem_resident_buffers={} gem_resident_bytes={}\n",
         RKNPU_SUBMIT_COUNT.load(Ordering::Relaxed),
         RKNPU_SUBMIT_SUCCESS.load(Ordering::Relaxed),
         RKNPU_SUBMIT_ERROR.load(Ordering::Relaxed),
@@ -234,6 +237,12 @@ pub(crate) fn rknpu_stats() -> String {
         RKNPU_TIMEOUT_COUNT.load(Ordering::Relaxed),
         RKNPU_UNEXPECTED_IRQ_COUNT.load(Ordering::Relaxed),
         irq_registered,
+        gem.created,
+        gem.destroyed,
+        gem.live_handles,
+        gem.live_bytes,
+        gem.resident_buffers,
+        gem.resident_bytes,
     )
 }
 
@@ -396,17 +405,22 @@ impl DeviceOps for Card1 {
             warn!("card1: mmap could not resolve handle {handle}");
             return DeviceMmap::None;
         };
-        DeviceMmap::Physical(exported.range)
+        exported.device_mapping()
     }
 }
 
 struct ExportedGemBuffer {
     range: PhysAddrRange,
+    retainer: Arc<dyn Any + Send + Sync>,
 }
 
 impl ExportedGemBuffer {
-    fn new(range: PhysAddrRange) -> Self {
-        Self { range }
+    fn new(range: PhysAddrRange, retainer: Arc<dyn Any + Send + Sync>) -> Self {
+        Self { range, retainer }
+    }
+
+    fn device_mapping(&self) -> DeviceMmap {
+        DeviceMmap::physical_with_retainer(self.range, self.retainer.clone())
     }
 }
 
@@ -416,7 +430,7 @@ impl FileLike for ExportedGemBuffer {
     }
 
     fn device_mmap(&self, _offset: u64) -> AxResult<DeviceMmap> {
-        Ok(DeviceMmap::Physical(self.range))
+        Ok(self.device_mapping())
     }
 }
 
@@ -441,13 +455,16 @@ fn map_handle_from_offset(offset: u64) -> Option<u32> {
 }
 
 fn exported_gem_buffer(handle: u32) -> AxResult<ExportedGemBuffer> {
-    let (obj_addr, size) = with_rknpu_device_access(|| rknpu::obj_addr_and_size(handle))
+    let buffer = with_rknpu_device_access(|| rknpu::buffer_retainer(handle))
         .map_err(map_rknpu_err)
         .map_err(|_| AxError::NotFound)?;
+    let obj_addr = buffer.obj_addr();
+    let size = buffer.size();
     let paddr = virt_to_phys(obj_addr.into());
-    Ok(ExportedGemBuffer::new(PhysAddrRange::from_start_size(
-        paddr, size,
-    )))
+    Ok(ExportedGemBuffer::new(
+        PhysAddrRange::from_start_size(paddr, size),
+        buffer,
+    ))
 }
 
 fn map_rknpu_err(err: rknpu::Error) -> VfsError {
@@ -553,6 +570,13 @@ pub fn rknpu_driver_ioctl(op: RknpuCmd, arg: usize) -> VfsResult<usize> {
         }
         RknpuCmd::MemDestroy => {
             trace!("rknpu mem_destroy ioctl");
+            let mut mem_destroy = RknpuMemDestroy::default();
+            copy_from_user(
+                &mut mem_destroy as *mut _ as *mut u8,
+                arg as *const u8,
+                mem::size_of::<RknpuMemDestroy>(),
+            )?;
+            with_rknpu_device_access(|| rknpu::mem_destroy(&mem_destroy)).map_err(map_rknpu_err)?;
         }
         RknpuCmd::MemSync => {
             let mut mem_sync = RknpuMemSync::default();
@@ -769,11 +793,20 @@ mod tests {
     #[test]
     fn exported_buffer_reports_physical_device_mmap() {
         let range = PhysAddrRange::from_start_size(0x1234_5000.into(), 0x4000);
-        let exported = ExportedGemBuffer::new(range);
+        let retainer: Arc<dyn Any + Send + Sync> = Arc::new(());
+        let exported = ExportedGemBuffer::new(range, retainer.clone());
 
-        assert!(
-            matches!(exported.device_mmap(0).unwrap(), DeviceMmap::Physical(actual) if actual == range)
-        );
+        let DeviceMmap::Physical {
+            range: actual,
+            retainer: Some(mapped_retainer),
+        } = exported.device_mmap(0).unwrap()
+        else {
+            panic!("expected retained physical mapping");
+        };
+        assert_eq!(actual, range);
+        assert_eq!(Arc::strong_count(&retainer), 3);
+        drop(mapped_retainer);
+        assert_eq!(Arc::strong_count(&retainer), 2);
     }
 }
 

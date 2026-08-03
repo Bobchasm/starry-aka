@@ -95,6 +95,21 @@ pub struct RknpuMemCreate {
     pub core_mask: u32,
 }
 
+/// Information for destroying an RKNPU GEM buffer.
+///
+/// This layout matches `struct rknpu_mem_destroy` in the Rockchip userspace
+/// ABI consumed by `librknnrt.so`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RknpuMemDestroy {
+    /// Handle of the GEM buffer.
+    pub handle: u32,
+    /// Reserved for 64-bit alignment.
+    pub reserved: u32,
+    /// Driver object address returned by memory creation.
+    pub obj_addr: u64,
+}
+
 /// For synchronizing DMA buffer
 ///
 /// Fields correspond to the original C layout. Use `#[repr(C)]` so this type
@@ -133,6 +148,17 @@ pub struct RknpuPendingSubmission {
     pending: [Option<PendingBatch>; RKNPU_MAX_CORES],
     timeout: Duration,
     task_number: u32,
+}
+
+#[cfg(test)]
+mod abi_tests {
+    use super::*;
+
+    #[test]
+    fn mem_destroy_matches_rockchip_abi() {
+        assert_eq!(core::mem::size_of::<RknpuMemDestroy>(), 16);
+        assert_eq!(core::mem::align_of::<RknpuMemDestroy>(), 8);
+    }
 }
 
 impl RknpuPendingSubmission {

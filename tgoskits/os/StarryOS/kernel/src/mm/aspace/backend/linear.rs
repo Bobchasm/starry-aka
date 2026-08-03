@@ -1,4 +1,5 @@
 use alloc::sync::Arc;
+use core::any::Any;
 
 use ax_errno::AxResult;
 use ax_hal::paging::{MappingFlags, PageSize, PageTableCursor};
@@ -17,6 +18,7 @@ pub struct LinearBackend {
     start: VirtAddr,
     offset: isize,
     shared: bool,
+    _retainer: Option<Arc<dyn Any + Send + Sync>>,
 }
 
 impl LinearBackend {
@@ -25,6 +27,7 @@ impl LinearBackend {
             start: new_start,
             offset: self.offset + (new_start.as_usize() as isize - self.start.as_usize() as isize),
             shared: self.shared,
+            _retainer: self._retainer.clone(),
         }
     }
 
@@ -83,10 +86,43 @@ impl BackendOps for LinearBackend {
 
 impl Backend {
     pub fn new_linear(start: VirtAddr, offset: isize, shared: bool) -> Self {
+        Self::new_linear_with_retainer(start, offset, shared, None)
+    }
+
+    pub fn new_linear_with_retainer(
+        start: VirtAddr,
+        offset: isize,
+        shared: bool,
+        retainer: Option<Arc<dyn Any + Send + Sync>>,
+    ) -> Self {
         Self::Linear(LinearBackend {
             start,
             offset,
             shared,
+            _retainer: retainer,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cloned_linear_backends_retain_device_memory() {
+        let owner = Arc::new(());
+        let weak = Arc::downgrade(&owner);
+        let retainer: Arc<dyn Any + Send + Sync> = owner;
+        let Backend::Linear(mut backend) =
+            Backend::new_linear_with_retainer(0x1000.into(), 0, true, Some(retainer))
+        else {
+            unreachable!();
+        };
+
+        let split = backend.split(0).expect("linear backend must be splittable");
+        drop(backend);
+        assert!(weak.upgrade().is_some());
+        drop(split);
+        assert!(weak.upgrade().is_none());
     }
 }

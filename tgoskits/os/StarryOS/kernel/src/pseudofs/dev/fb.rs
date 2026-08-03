@@ -227,7 +227,7 @@ impl DeviceOps for FrameBuffer {
     }
 
     fn mmap(&self, _offset: u64) -> DeviceMmap {
-        DeviceMmap::Physical(PhysAddrRange::from_start_size(
+        DeviceMmap::physical(PhysAddrRange::from_start_size(
             virt_to_phys(self.base),
             self.size,
         ))
