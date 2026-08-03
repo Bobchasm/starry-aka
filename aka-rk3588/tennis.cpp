@@ -39,6 +39,7 @@
 #include "detect/detect.hpp"
 #include "perf/bench_image.hpp"
 #include "perf/hardware_bench.hpp"
+#include "perf/live_loop_bench.hpp"
 
 // ── Build-time tunables ───────────────────────────────────────────────────────
 #define ENABLE_DRAW_BBOX  0
@@ -410,6 +411,41 @@ static void handle_no_valid_target(RobotState& robot, Motor& motor, const char* 
     usleep(SEARCH_PULSE_US);
     motor.standby();
     usleep(NO_BALL_SLEEP_US);
+}
+
+static LiveLoopControlConfig make_live_loop_control_config()
+{
+    LiveLoopControlConfig cfg;
+    cfg.frame_width = FRAME_WIDTH;
+    cfg.frame_height = FRAME_HEIGHT;
+    cfg.camera_to_gripper_offset_px = CAMERA_TO_GRIPPER_OFFSET_PX;
+    cfg.grab_area = GRAB_AREA;
+    cfg.grab_bottom_y = GRAB_BOTTOM_Y;
+    cfg.track_conf_thresh = TRACK_CONF_THRESH;
+    cfg.action_conf_thresh = ACTION_CONF_THRESH;
+    cfg.track_min_area = TRACK_MIN_AREA;
+    cfg.track_center_margin = TRACK_CENTER_MARGIN;
+    cfg.track_soft_margin = TRACK_SOFT_MARGIN;
+    cfg.grab_center_margin = GRAB_CENTER_MARGIN;
+    cfg.chase_speed = CHASE_SPEED;
+    cfg.forward_pulse_us = FORWARD_PULSE_US;
+    cfg.turn_speed = TURN_SPEED;
+    cfg.turn_pulse_min_us = TURN_PULSE_MIN;
+    cfg.turn_pulse_max_us = TURN_PULSE_MAX;
+    cfg.k_turn_pulse = K_TURN_PULSE;
+    cfg.search_speed = SEARCH_SPEED;
+    cfg.search_pulse_us = SEARCH_PULSE_US;
+    cfg.close_align_speed = CLOSE_ALIGN_SPEED;
+    cfg.close_align_pulse_us = CLOSE_ALIGN_PULSE_US;
+    cfg.grab_confirm_threshold = GRAB_CONFIRM_THRESHOLD;
+    cfg.startup_warmup_frames = STARTUP_WARMUP_FRAMES;
+    cfg.lost_hold_frames = LOST_HOLD_FRAMES;
+    cfg.no_ball_sleep_us = NO_BALL_SLEEP_US;
+    cfg.post_grab_pause_us = POST_GRAB_PAUSE_US;
+    cfg.grab_left_turn_count = GRAB_LEFT_TURN_COUNT;
+    cfg.grab_left_turn_speed = GRAB_LEFT_TURN_SPEED;
+    cfg.grab_left_turn_us = GRAB_LEFT_TURN_US;
+    return cfg;
 }
 
 // ── Globals for signal handler ────────────────────────────────────────────────
@@ -986,6 +1022,7 @@ static void usage(const char* prog) {
     LOGI("  %s test-npu <model.rknn> [iterations]   -- synthetic NPU loop, no camera", prog);
     LOGI("  %s bench-image <model.rknn> <image.jpg> [--warmup N] [--repeat N] [--mode inference|end-to-end] [--csv PATH] [--output-mode fp32|fp16|auto] [--npu-cores auto|0|1|2|0_1|0_1_2|all]", prog);
     LOGI("  %s bench-dir <model.rknn> <image_dir>   [--warmup N] [--repeat N] [--mode inference|end-to-end] [--csv PATH] [--output-mode fp32|fp16|auto] [--npu-cores auto|0|1|2|0_1|0_1_2|all]", prog);
+    LOGI("  %s bench-live <model.rknn> <motor_uart|none> <uvc_index> <arm_uart|none> [--warmup N] [--repeat N] [--timeout-ms N] [--mode observe|drive] [--require-ball on|off] [--csv PATH] [--infer-log on|off] [--output-mode fp32|fp16|auto] [--npu-cores auto|0|1|2|0_1|0_1_2|all]", prog);
     LOGI("  %s bench-uvc [uvc_device_index] [--warmup N] [--repeat N] [--timeout-ms N] [--csv PATH]", prog);
     LOGI("  %s bench-motor <uart_dev> [--left-rpm N] [--right-rpm N] [--dwell-ms N] [--warmup N] [--repeat N] [--csv PATH]", prog);
     LOGI("  %s bench-arm <arm_uart_dev> [origin|pick|put|open_gripper|close_gripper] [--warmup N] [--repeat N] [--csv PATH]", prog);
@@ -1049,6 +1086,15 @@ int main(int argc, char** argv)
         int idx = (argc >= 3 && argv[2][0] != '-') ? atoi(argv[2]) : 0;
         int opt_offset = (argc >= 3 && argv[2][0] != '-') ? 3 : 2;
         return cmd_bench_uvc(argv[0], idx, argc - opt_offset, argv + opt_offset);
+    }
+    if (strcmp(argv[1], "bench-live") == 0) {
+        if (argc < 6) {
+            LOGE("bench-live requires <model.rknn> <motor_uart|none> <uvc_index> <arm_uart|none>");
+            usage(argv[0]); return 1;
+        }
+        LiveLoopControlConfig cfg = make_live_loop_control_config();
+        return cmd_bench_live(argv[0], argv[2], argv[3], atoi(argv[4]), argv[5],
+                              cfg, argc - 6, argv + 6);
     }
     if (strcmp(argv[1], "bench-motor") == 0) {
         if (argc < 3) {
