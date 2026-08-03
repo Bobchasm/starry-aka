@@ -37,6 +37,9 @@ Starry shell 通常以 `root` 身份运行，可以根据实际环境省略 `sud
 | `test-npu` | RKNN/NPU 基础推理稳定性 | 不需要 | 需要 | 不需要 |
 | `bench-image` | 单张离线图片的分阶段耗时 | 不需要 | 需要 | 不需要 |
 | `bench-dir` | 多张离线图片的批量分阶段耗时 | 不需要 | 需要 | 不需要 |
+| `bench-uvc` | 摄像头取帧等待时间和帧间隔抖动 | 需要 | 不需要 | 不需要 |
+| `bench-motor` | 底盘 UART 命令往返时间和控制周期 | 不需要 | 不需要 | 底盘 |
+| `bench-arm` | 机械臂串口连接和动作序列耗时 | 不需要 | 不需要 | 机械臂 |
 | `test-motor` | 底盘 UART 和电机控制响应 | 不需要 | 不需要 | 底盘 |
 | `test-arm` | 机械臂 UART 和动作序列 | 不需要 | 不需要 | 机械臂 |
 | 主流程 | 实时检测、追踪、靠近、抓取 | 需要 | 需要 | 底盘 + 机械臂 |
@@ -44,7 +47,7 @@ Starry shell 通常以 `root` 身份运行，可以根据实际环境省略 `sud
 推荐验证顺序：
 
 ```text
-test-uvc -> test-yolo -> test-npu -> bench-image/bench-dir -> test-motor -> test-arm -> 主流程
+test-uvc -> test-yolo -> test-npu -> bench-image/bench-dir -> bench-uvc/bench-motor/bench-arm -> test-motor -> test-arm -> 主流程
 ```
 
 下面的示例命令默认在 `/home/orangepi/starry/app` 运行。目录约定：
@@ -55,6 +58,12 @@ test-uvc -> test-yolo -> test-npu -> bench-image/bench-dir -> test-motor -> test
 | `result/` | 测试输出图片和 CSV |
 
 命令中的 `TS=$(date +%Y%m%d_%H%M%S)` 用于生成当前时间戳。后续路径里的 `${TS}` 会自动替换成类似 `20260801_153045` 的字符串，用来避免覆盖已有测试结果。`test-images/` 和 `result/` 目录需要提前创建。
+
+将板子上的测试结果拉到本地：
+
+```bash
+scp -r orangepi@192.168.137.250:/home/orangepi/starry/app/result .  
+```
 
 ## 摄像头采集：`test-uvc`
 
@@ -277,6 +286,121 @@ sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis bench-di
 | 终端进度 | 当前处理到第几张图片 |
 | 终端 summary | 所有成功样本的总体耗时统计 |
 | `result/bench-dir_${TS}.csv` | 每张图片、每轮测试的详细数据 |
+
+## 摄像头时序 Benchmark：`bench-uvc`
+
+目的：测量 UVC 取帧等待时间和帧间隔抖动。该命令不做解码、不做推理，适合对比 Linux 与 Starry 在摄像头采集链路上的响应差异。
+
+命令：
+
+```bash
+TS=$(date +%Y%m%d_%H%M%S)
+sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis bench-uvc 0 \
+  --warmup 10 \
+  --repeat 200 \
+  --timeout-ms 500 \
+  --csv "result/bench-uvc_${TS}.csv"
+```
+
+参数：
+
+| 参数 | 含义 |
+| --- | --- |
+| `bench-uvc` | 进入摄像头时序 benchmark |
+| `0` | UVC 设备索引，通常第一路摄像头为 `0` |
+| `--warmup N` | 预热轮数，不计入统计 |
+| `--repeat N` | 正式统计轮数 |
+| `--timeout-ms N` | 单帧等待超时时间 |
+| `--csv PATH` | 保存逐轮 CSV 数据 |
+
+CSV 字段：
+
+| 字段 | 含义 |
+| --- | --- |
+| `frame_bytes` | 本轮收到的 MJPEG 字节数 |
+| `wait_frame_us` | `getFrame()` 阻塞到拿到一帧所用时间 |
+| `frame_interval_us` | 相邻两帧完成时间间隔 |
+
+适用场景：如果 Starry 和 Linux 使用同一摄像头时，Starry 的控制回路明显更“钝”，先比较 `wait_frame_us` 和 `frame_interval_us` 的均值与 p95/p99。
+
+## 底盘串口 Benchmark：`bench-motor`
+
+目的：测量底盘控制串口上 `INIT`、`CONFIG`、`SET_SPEED`、`STOP` 的命令往返时间和单轮控制周期。
+
+命令：
+
+```bash
+TS=$(date +%Y%m%d_%H%M%S)
+sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis bench-motor /dev/ttyS6 \
+  --left-rpm 200 \
+  --right-rpm 200 \
+  --dwell-ms 50 \
+  --warmup 5 \
+  --repeat 100 \
+  --csv "result/bench-motor_${TS}.csv"
+```
+
+参数：
+
+| 参数 | 含义 |
+| --- | --- |
+| `bench-motor` | 进入底盘串口 benchmark |
+| `/dev/ttyS6` | 底盘 UART 设备路径 |
+| `--left-rpm N` | 左轮目标 RPM，允许负值 |
+| `--right-rpm N` | 右轮目标 RPM，允许负值 |
+| `--dwell-ms N` | 发送速度命令后保持的毫秒数 |
+| `--warmup N` | 预热轮数，不计入统计 |
+| `--repeat N` | 正式统计轮数 |
+| `--csv PATH` | 保存逐轮 CSV 数据 |
+
+CSV 字段：
+
+| 字段 | 含义 |
+| --- | --- |
+| `init_us` | `INIT` 命令到 ACK 的往返时间 |
+| `config_us` | `CONFIG` 命令到 ACK 的往返时间 |
+| `set_m1_us` | 设置左轮转速命令到 ACK 的往返时间 |
+| `set_m2_us` | 设置右轮转速命令到 ACK 的往返时间 |
+| `stop_m1_us` | 停止左轮命令到 ACK 的往返时间 |
+| `stop_m2_us` | 停止右轮命令到 ACK 的往返时间 |
+| `cycle_us` | 一轮完整控制周期总时间 |
+
+适用场景：对比 Linux 和 Starry 的底盘控制回路时，重点看 `cycle_us`、`set_m1_us`、`set_m2_us`。如果 Starry 侧控制更抖、更慢，这几个字段会直接反映出来。
+
+## 机械臂时序 Benchmark：`bench-arm`
+
+目的：测量机械臂串口连接和动作序列执行耗时。当前机械臂协议没有动作完成回读，因此该命令统计的是控制侧发起动作并等待脚本序列走完的时间，不是外部传感器观测到的物理到位时间。
+
+命令：
+
+```bash
+TS=$(date +%Y%m%d_%H%M%S)
+sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis bench-arm /dev/ttyS3 pick \
+  --warmup 2 \
+  --repeat 3 \
+  --csv "result/bench-arm_${TS}.csv"
+```
+
+参数：
+
+| 参数 | 含义 |
+| --- | --- |
+| `bench-arm` | 进入机械臂时序 benchmark |
+| `/dev/ttyS3` | 机械臂 UART 设备路径 |
+| `pick` | 动作名称，可选 `origin`、`pick`、`put`、`open_gripper`、`close_gripper` |
+| `--warmup N` | 预热轮数，不计入统计 |
+| `--repeat N` | 正式统计轮数 |
+| `--csv PATH` | 保存逐轮 CSV 数据 |
+
+CSV 字段：
+
+| 字段 | 含义 |
+| --- | --- |
+| `connect_us` | 打开并配置机械臂串口耗时 |
+| `action_us` | 动作序列执行耗时 |
+| `total_us` | 单轮总耗时 |
+
+适用场景：如果 Linux 和 Starry 在抓球末端动作上表现差异明显，可以先看 `connect_us` 和 `action_us` 是否有系统层面的放大。
 
 ## 测试图片准备
 

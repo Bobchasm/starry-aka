@@ -38,6 +38,7 @@
 #include "capture/uvc_capture.hpp"
 #include "detect/detect.hpp"
 #include "perf/bench_image.hpp"
+#include "perf/hardware_bench.hpp"
 
 // ── Build-time tunables ───────────────────────────────────────────────────────
 #define ENABLE_DRAW_BBOX  0
@@ -985,6 +986,9 @@ static void usage(const char* prog) {
     LOGI("  %s test-npu <model.rknn> [iterations]   -- synthetic NPU loop, no camera", prog);
     LOGI("  %s bench-image <model.rknn> <image.jpg> [--warmup N] [--repeat N] [--mode inference|end-to-end] [--csv PATH] [--output-mode fp32|fp16|auto] [--npu-cores auto|0|1|2|0_1|0_1_2|all]", prog);
     LOGI("  %s bench-dir <model.rknn> <image_dir>   [--warmup N] [--repeat N] [--mode inference|end-to-end] [--csv PATH] [--output-mode fp32|fp16|auto] [--npu-cores auto|0|1|2|0_1|0_1_2|all]", prog);
+    LOGI("  %s bench-uvc [uvc_device_index] [--warmup N] [--repeat N] [--timeout-ms N] [--csv PATH]", prog);
+    LOGI("  %s bench-motor <uart_dev> [--left-rpm N] [--right-rpm N] [--dwell-ms N] [--warmup N] [--repeat N] [--csv PATH]", prog);
+    LOGI("  %s bench-arm <arm_uart_dev> [origin|pick|put|open_gripper|close_gripper] [--warmup N] [--repeat N] [--csv PATH]", prog);
     LOGI("  %s test-motor [uart_dev] [m1=<rpm>] [m2=<rpm>]", prog);
     LOGI("      -- no m1/m2: run auto sequence");
     LOGI("      -- with m1/m2: hold that speed for 5s then stop");
@@ -1040,6 +1044,27 @@ int main(int argc, char** argv)
             usage(argv[0]); return 1;
         }
         return cmd_bench_dir(argv[0], argv[2], argv[3], argc - 4, argv + 4);
+    }
+    if (strcmp(argv[1], "bench-uvc") == 0) {
+        int idx = (argc >= 3 && argv[2][0] != '-') ? atoi(argv[2]) : 0;
+        int opt_offset = (argc >= 3 && argv[2][0] != '-') ? 3 : 2;
+        return cmd_bench_uvc(argv[0], idx, argc - opt_offset, argv + opt_offset);
+    }
+    if (strcmp(argv[1], "bench-motor") == 0) {
+        if (argc < 3) {
+            LOGE("bench-motor requires <uart_dev>");
+            usage(argv[0]); return 1;
+        }
+        return cmd_bench_motor(argv[0], argv[2], argc - 3, argv + 3);
+    }
+    if (strcmp(argv[1], "bench-arm") == 0) {
+        if (argc < 3) {
+            LOGE("bench-arm requires <arm_uart_dev>");
+            usage(argv[0]); return 1;
+        }
+        const char* action = (argc >= 4 && argv[3][0] != '-') ? argv[3] : "origin";
+        int opt_offset = (argc >= 4 && argv[3][0] != '-') ? 4 : 3;
+        return cmd_bench_arm(argv[0], argv[2], action, argc - opt_offset, argv + opt_offset);
     }
     if (strcmp(argv[1], "test-motor") == 0) {
         const char* dev = (argc >= 3) ? argv[2] : "/dev/ttyUSB0";

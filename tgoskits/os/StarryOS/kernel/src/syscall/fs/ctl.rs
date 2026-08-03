@@ -639,11 +639,12 @@ pub fn sys_renameat2(
 }
 
 pub fn sys_sync() -> AxResult<isize> {
-    warn!("dummy sys_sync");
+    debug!("sys_sync");
+    let fs = FS_CONTEXT.lock();
+    fs.root_dir().filesystem().flush()?;
     Ok(0)
 }
 
 pub fn sys_syncfs(_fd: i32) -> AxResult<isize> {
-    warn!("dummy sys_syncfs");
-    Ok(0)
+    sys_sync()
 }

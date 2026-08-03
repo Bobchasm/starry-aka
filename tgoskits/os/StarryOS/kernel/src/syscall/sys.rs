@@ -43,6 +43,10 @@ pub fn sys_reboot(magic1: u32, magic2: u32, cmd: u32, _arg: usize) -> AxResult<i
         return Err(AxError::OperationNotPermitted);
     }
 
+    if let Err(err) = FS_CONTEXT.lock().root_dir().filesystem().flush() {
+        warn!("reboot flush failed: {err:?}");
+    }
+
     match cmd {
         LINUX_REBOOT_CMD_RESTART | LINUX_REBOOT_CMD_RESTART2 => power::system_reset(),
         LINUX_REBOOT_CMD_POWER_OFF | LINUX_REBOOT_CMD_HALT => power::system_off(),

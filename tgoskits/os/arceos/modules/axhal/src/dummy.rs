@@ -115,6 +115,10 @@ impl PowerIf for DummyPower {
     #[cfg(feature = "smp")]
     fn cpu_boot(_cpu_id: usize, _stack_top_paddr: usize) {}
 
+    fn system_reset() -> ! {
+        unimplemented!()
+    }
+
     fn system_off() -> ! {
         unimplemented!()
     }
