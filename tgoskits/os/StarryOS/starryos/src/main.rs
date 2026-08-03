@@ -6,9 +6,11 @@ extern crate alloc;
 
 use alloc::{borrow::ToOwned, vec::Vec};
 
-// Use bash for the board init script; the Orange Pi Ubuntu rootfs links
-// /bin/sh to dash, which currently hits a userspace compatibility fault.
+#[cfg(feature = "rknpu")]
 pub const CMDLINE: &[&str] = &["/bin/bash", "-c", include_str!("init.sh")];
+
+#[cfg(not(feature = "rknpu"))]
+pub const CMDLINE: &[&str] = &["/bin/sh", "-c", include_str!("init-qemu.sh")];
 
 #[unsafe(no_mangle)]
 fn main() {

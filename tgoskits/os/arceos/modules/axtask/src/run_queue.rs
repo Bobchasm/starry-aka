@@ -194,6 +194,29 @@ pub(crate) fn select_run_queue<G: BaseGuard>(task: &AxTaskRef) -> AxRunQueueRef<
     }
 }
 
+/// Returns the run queue that currently owns the task.
+#[inline]
+pub(crate) fn task_run_queue<G: BaseGuard>(task: &AxTaskRef) -> AxRunQueueRef<'static, G> {
+    let irq_state = G::acquire();
+    #[cfg(not(feature = "smp"))]
+    {
+        let _ = task;
+        AxRunQueueRef {
+            inner: unsafe { RUN_QUEUE.current_ref_mut_raw() },
+            state: irq_state,
+            _phantom: core::marker::PhantomData,
+        }
+    }
+    #[cfg(feature = "smp")]
+    {
+        AxRunQueueRef {
+            inner: get_run_queue(task.cpu_id() as usize),
+            state: irq_state,
+            _phantom: core::marker::PhantomData,
+        }
+    }
+}
+
 /// [`AxRunQueue`] represents a run queue for global system or a specific CPU.
 pub(crate) struct AxRunQueue {
     /// The ID of the CPU this run queue is associated with.
@@ -253,7 +276,36 @@ impl<G: BaseGuard> AxRunQueueRef<'_, G> {
             self.inner.cpu_id
         );
         assert!(task.is_ready());
+        #[cfg(feature = "smp")]
+        task.set_cpu_id(self.inner.cpu_id as _);
         self.inner.scheduler.lock().add_task(task);
+    }
+
+    /// Adds a new task after initializing its scheduler priority.
+    ///
+    /// The task is not exposed through the ready queue if the priority is
+    /// rejected by the configured scheduler.
+    pub fn add_task_with_priority(&mut self, task: AxTaskRef, priority: isize) -> bool {
+        debug!(
+            "task add with priority: {} on run_queue {}, priority={priority}",
+            task.id_name(),
+            self.inner.cpu_id
+        );
+        assert!(task.is_ready());
+        #[cfg(feature = "smp")]
+        task.set_cpu_id(self.inner.cpu_id as _);
+
+        let mut scheduler = self.inner.scheduler.lock();
+        if !scheduler.set_priority(&task, priority) {
+            return false;
+        }
+        scheduler.add_task(task);
+        true
+    }
+
+    /// Updates the priority of a task owned by this run queue.
+    pub fn set_task_priority(&mut self, task: &AxTaskRef, priority: isize) -> bool {
+        self.inner.scheduler.lock().set_priority(task, priority)
     }
 
     /// Unblock one task by inserting it into the run queue.
@@ -476,10 +528,13 @@ impl<G: BaseGuard> CurrentRunQueueRef<'_, G> {
     }
 
     pub fn set_current_priority(&mut self, prio: isize) -> bool {
-        self.inner
-            .scheduler
-            .lock()
-            .set_priority(&self.current_task, prio)
+        let mut scheduler = self.inner.scheduler.lock();
+        let success = scheduler.set_priority(&self.current_task, prio);
+        #[cfg(feature = "preempt")]
+        if success && scheduler.should_preempt(&self.current_task) {
+            self.current_task.set_preempt_pending(true);
+        }
+        success
     }
 }
 

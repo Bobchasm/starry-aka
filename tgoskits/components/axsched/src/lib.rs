@@ -56,6 +56,14 @@ pub trait BaseScheduler {
     /// `current` is the current running task.
     fn task_tick(&mut self, current: &Self::SchedItem) -> bool;
 
+    /// Returns whether a runnable task should preempt `current`.
+    ///
+    /// Schedulers without priority-based preemption can use the default
+    /// implementation.
+    fn should_preempt(&self, _current: &Self::SchedItem) -> bool {
+        false
+    }
+
     /// set priority for a task
     fn set_priority(&mut self, task: &Self::SchedItem, prio: isize) -> bool;
 }

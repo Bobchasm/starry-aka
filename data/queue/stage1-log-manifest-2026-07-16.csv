@@ -1,0 +1,9 @@
+log_path,sha256,purpose
+tgoskits/target/test-reports/stage1/container-smoke-after-rk3588-gate.log,e307dd911030c80727f0a1c6e90719bb2234287dbbd839b88ee3dc88bba39f61,"single-core smoke correctness baseline after RK3588 device gate"
+tgoskits/target/test-reports/stage1/container-affinity-baseline.log,afc8b2022f5470bd9ab6b3ac3c3a4c9478e5ec34f624a1da3b24353c447961c7,"four-core affinity correctness baseline"
+tgoskits/target/test-reports/stage1/scheduler-api-smp1.log,c9790028d6a691b685460a80f1dceba4be491e3ac61d0d805a2157b57c70e8fa,"first scheduler API run exposing rootfs musl ENOSYS stubs"
+tgoskits/target/test-reports/stage1/scheduler-api-smp1-rerun.log,738ff94650b8865e6a7565e525126aa0034d08010b5be06000e81996f497f489,"final scheduler API run with 28 direct-syscall assertions"
+tgoskits/target/test-reports/stage1/affinity-smp4-after-scheduler.log,6d7cec80c2efe8b96dbcbb91355688c897e20a4adfd5876d26501c452a7c4ebb,"four-core affinity regression after scheduler state implementation"
+tgoskits/target/test-reports/stage1/smoke-smp1-final.log,65fa28801167e6d17cb569663575eb4d4b890c883d7ab08a4acc32eecb04231d,"final single-core smoke regression"
+tgoskits/target/test-reports/stage1/clippy-starry-kernel.log,727c7fec685a2808c3ae3030a87aa5cafa37d736a01700449b3b7bd2415e8ab1,"eight starry-kernel clippy configurations; seven pass and rknpu hits pre-existing dead_code"
+tgoskits/target/test-reports/stage1/orangepi-build-aarch64.log,aca284079dd75f38b5468261d50cfabf949503c5be647060ab02c706b91adfc6,"final incremental Orange Pi 5 Plus aarch64 plat-dyn rknpu release build"

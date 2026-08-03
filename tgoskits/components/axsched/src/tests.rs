@@ -83,3 +83,87 @@ macro_rules! def_test_sched {
 def_test_sched!(fifo, FifoScheduler::<usize>, FifoTask::<usize>);
 def_test_sched!(rr, RRScheduler::<usize, 5>, RRTask::<usize, 5>);
 def_test_sched!(cfs, CFScheduler::<usize>, CFSTask::<usize>);
+
+mod rr_priority {
+    use alloc::sync::Arc;
+
+    use crate::{BaseScheduler, RRScheduler, RRTask};
+
+    #[test]
+    fn higher_priority_runs_first_and_equal_priority_is_fifo() {
+        let mut scheduler = RRScheduler::<usize, 5>::new();
+        let normal = Arc::new(RRTask::new(0));
+        let high_first = Arc::new(RRTask::new(1));
+        let high_second = Arc::new(RRTask::new(2));
+        assert!(high_first.set_priority(50));
+        assert!(high_second.set_priority(50));
+
+        scheduler.add_task(normal);
+        scheduler.add_task(high_first);
+        scheduler.add_task(high_second);
+
+        assert_eq!(*scheduler.pick_next_task().unwrap().inner(), 1);
+        assert_eq!(*scheduler.pick_next_task().unwrap().inner(), 2);
+        assert_eq!(*scheduler.pick_next_task().unwrap().inner(), 0);
+    }
+
+    #[test]
+    fn changing_ready_task_priority_requeues_it() {
+        let mut scheduler = RRScheduler::<usize, 5>::new();
+        let first = Arc::new(RRTask::new(0));
+        let promoted = Arc::new(RRTask::new(1));
+        scheduler.add_task(first);
+        scheduler.add_task(promoted.clone());
+
+        assert!(scheduler.set_priority(&promoted, 80));
+        assert_eq!(*scheduler.pick_next_task().unwrap().inner(), 1);
+        assert_eq!(*scheduler.pick_next_task().unwrap().inner(), 0);
+    }
+
+    #[test]
+    fn higher_priority_ready_task_requests_preemption() {
+        let mut scheduler = RRScheduler::<usize, 5>::new();
+        let current = Arc::new(RRTask::new(0));
+        let high = Arc::new(RRTask::new(1));
+        assert!(high.set_priority(20));
+        scheduler.add_task(high);
+
+        assert!(scheduler.should_preempt(&current));
+        assert!(scheduler.task_tick(&current));
+    }
+
+    #[test]
+    fn lowering_current_priority_requests_preemption() {
+        let mut scheduler = RRScheduler::<usize, 5>::new();
+        let current = Arc::new(RRTask::new(0));
+        let waiting = Arc::new(RRTask::new(1));
+        assert!(current.set_priority(80));
+        assert!(waiting.set_priority(50));
+        scheduler.add_task(waiting);
+
+        assert!(!scheduler.should_preempt(&current));
+        assert!(scheduler.set_priority(&current, 20));
+        assert!(scheduler.should_preempt(&current));
+    }
+
+    #[test]
+    fn lowering_ready_task_priority_removes_empty_old_queue() {
+        let mut scheduler = RRScheduler::<usize, 5>::new();
+        let current = Arc::new(RRTask::new(0));
+        let lowered = Arc::new(RRTask::new(1));
+        assert!(current.set_priority(50));
+        assert!(lowered.set_priority(80));
+        scheduler.add_task(lowered.clone());
+
+        assert!(scheduler.set_priority(&lowered, 20));
+        assert!(!scheduler.task_tick(&current));
+    }
+
+    #[test]
+    fn rejects_out_of_range_priority() {
+        let task = RRTask::<usize, 5>::new(0);
+        assert!(!task.set_priority(-1));
+        assert!(!task.set_priority(100));
+        assert_eq!(task.priority(), 0);
+    }
+}

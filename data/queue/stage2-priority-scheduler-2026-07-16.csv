@@ -1,0 +1,15 @@
+arch,run,variant,ordering_first,latency_p50_us,latency_p95_us,latency_p99_us,latency_max_us,background_iterations,qemu_seconds,result
+x86_64,run2,baseline,L,149986,150099,150256,150256,6662465370,29.54,pass
+x86_64,run2,priority,H,71,121,278,278,457203667,29.54,pass
+x86_64,run3,baseline,L,149983,150127,150315,150315,6699465445,30.38,pass
+x86_64,run3,priority,H,74,99,134,134,496485415,30.38,pass
+x86_64,run4,baseline,L,149988,150090,150145,150145,7091747295,30.42,pass
+x86_64,run4,priority,H,69,115,166,166,454965949,30.42,pass
+x86_64,final-inheritance,baseline,L,149992,150132,150166,150166,7185304941,30.51,pass
+x86_64,final-inheritance,priority,H,65,130,157,157,500887628,30.51,pass
+x86_64,final-o1-remove,baseline,L,149987,150101,150212,150212,7281114497,29.92,pass
+x86_64,final-o1-remove,priority,H,62,138,192,192,502350402,29.92,pass
+x86_64,final-empty-queue-fix,baseline,L,149977,150119,150259,150259,7213259856,30.15,pass
+x86_64,final-empty-queue-fix,priority,H,64,85,150,150,481766833,30.15,pass
+aarch64,final,baseline,L,149977,150160,151242,151242,2167545135,20.05,pass
+aarch64,final,priority,H,114,155,177,177,140319511,20.05,pass

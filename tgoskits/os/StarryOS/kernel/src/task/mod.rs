@@ -22,6 +22,7 @@ use ax_sync::{Mutex, spin::SpinNoIrq};
 use ax_task::{TaskExt, TaskInner, WaitQueue};
 use axpoll::PollSet;
 use extern_trait::extern_trait;
+use linux_raw_sys::general::SCHED_NORMAL;
 use scope_local::{ActiveScope, Scope};
 use spin::RwLock;
 use starry_process::Process;
@@ -76,6 +77,28 @@ impl NextSignalCheckBlock {
     }
 }
 
+/// User-visible POSIX scheduling attributes for a thread.
+///
+/// This state is intentionally separate from the current ArceOS scheduler
+/// implementation. Stage one provides correct syscall state and validation;
+/// a later scheduler change can consume these attributes when choosing tasks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SchedState {
+    /// Linux scheduling policy (`SCHED_NORMAL`, `SCHED_RR`, ...).
+    pub policy: i32,
+    /// POSIX real-time priority associated with the policy.
+    pub priority: i32,
+}
+
+impl Default for SchedState {
+    fn default() -> Self {
+        Self {
+            policy: SCHED_NORMAL as i32,
+            priority: 0,
+        }
+    }
+}
+
 /// The inner data of a thread.
 pub struct Thread {
     /// The process data shared by all threads in the process.
@@ -125,6 +148,9 @@ pub struct Thread {
 
     /// Process credentials (uid, gid, etc.).
     cred: SpinNoIrq<Arc<Cred>>,
+
+    /// User-visible POSIX scheduling policy and priority.
+    sched: SpinNoIrq<SchedState>,
 }
 
 impl Thread {
@@ -148,6 +174,7 @@ impl Thread {
             rseq_area: AtomicUsize::new(0),
             pdeathsig: AtomicU32::new(0),
             cred: SpinNoIrq::new(cred),
+            sched: SpinNoIrq::new(SchedState::default()),
         })
     }
 
@@ -217,6 +244,16 @@ impl Thread {
     /// Get a snapshot of the current credentials (clones the `Arc`).
     pub fn cred(&self) -> Arc<Cred> {
         self.cred.lock().clone()
+    }
+
+    /// Get a consistent snapshot of the POSIX scheduling attributes.
+    pub fn sched_state(&self) -> SchedState {
+        *self.sched.lock()
+    }
+
+    /// Replace the POSIX scheduling attributes.
+    pub fn set_sched_state(&self, state: SchedState) {
+        *self.sched.lock() = state;
     }
 
     /// Replace the credentials with `new_cred` for this thread only.

@@ -1,0 +1,10 @@
+date,base_commit,validation,target_or_config,result,details
+2026-07-23,a967b4f,unit_test,ax-sched,pass,"15 passed; 0 failed"
+2026-07-23,a967b4f,clippy,ax-sched,pass,"1 of 1 configured checks passed"
+2026-07-23,a967b4f,clippy,ax-task,pass,"14 of 14 configured checks passed"
+2026-07-23,a967b4f,clippy,starry-kernel,partial,"7 of 8 checks passed; pre-existing rockchip-soc GpioBank::new dead_code blocks rknpu feature"
+2026-07-23,a967b4f,c_syntax,scheduler-priority,pass,"gcc -std=gnu11 -Wall -Wextra -Werror -fsyntax-only"
+2026-07-23,a967b4f,release_build,x86_64-unknown-none,pass,"StarryOS release kernel built successfully"
+2026-07-23,a967b4f,release_build,aarch64-unknown-none-softfloat,pass,"StarryOS release kernel built and converted to starryos.bin"
+2026-07-23,a967b4f,dynamic_test,x86_64,blocked,"host lacks qemu-x86_64-static and qemu-x86_64"
+2026-07-23,a967b4f,dynamic_test,aarch64,blocked,"host lacks qemu-aarch64-static and qemu-aarch64"
