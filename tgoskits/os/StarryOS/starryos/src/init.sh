@@ -16,6 +16,10 @@ echo
 
 cd "$HOME" || cd /
 export PS1='${USER}@${HOSTNAME}:\w # '
+STARRY_BASHRC="${HOME}/.starry_bashrc"
+cat >"$STARRY_BASHRC" <<'EOF'
+alias reboot='/sbin/reboot -f'
+EOF
 # Use a clean interactive shell. The shared Ubuntu rootfs may contain login
 # scripts that assume fuller Linux syscall coverage than StarryOS has today.
-exec /bin/bash --noprofile --norc -i
+exec /bin/bash --noprofile --rcfile "$STARRY_BASHRC" -i

@@ -11,6 +11,9 @@ pub trait PowerIf {
     #[cfg(feature = "smp")]
     fn cpu_boot(cpu_id: usize, stack_top_paddr: usize);
 
+    /// Reset the whole system.
+    fn system_reset() -> !;
+
     /// Shutdown the whole system.
     fn system_off() -> !;
 

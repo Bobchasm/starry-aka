@@ -16,6 +16,10 @@ impl PowerIf for PowerImpl {
         ax_plat_aarch64_peripherals::psci::cpu_on(cpu_id, entry_paddr.as_usize(), stack_top_paddr);
     }
 
+    fn system_reset() -> ! {
+        ax_plat_aarch64_peripherals::psci::system_reset()
+    }
+
     /// Shutdown the whole system.
     fn system_off() -> ! {
         ax_plat_aarch64_peripherals::psci::system_off()

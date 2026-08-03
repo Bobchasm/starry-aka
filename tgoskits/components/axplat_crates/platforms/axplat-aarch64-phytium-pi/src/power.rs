@@ -23,6 +23,10 @@ impl PowerIf for PowerImpl {
         );
     }
 
+    fn system_reset() -> ! {
+        ax_plat_aarch64_peripherals::psci::system_reset()
+    }
+
     /// Shutdown the whole system.
     fn system_off() -> ! {
         info!("Shutting down...");

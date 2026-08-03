@@ -16,6 +16,10 @@ impl PowerIf for PowerImpl {
         crate::mp::start_secondary_cpu(cpu_id, pa!(stack_top_paddr));
     }
 
+    fn system_reset() -> ! {
+        ax_plat_aarch64_peripherals::psci::system_reset()
+    }
+
     /// Shutdown the whole system.
     fn system_off() -> ! {
         ax_plat_aarch64_peripherals::psci::system_off()

@@ -162,6 +162,16 @@ pub fn system_off() -> ! {
     }
 }
 
+/// Reset the whole system, including all CPUs.
+pub fn system_reset() -> ! {
+    info!("Rebooting...");
+    psci_call(PSCI_0_2_FN_SYSTEM_RESET, 0, 0, 0).ok();
+    warn!("It should reset!");
+    loop {
+        ax_cpu::asm::halt();
+    }
+}
+
 /// Power up a core. This call is used to power up cores that either:
 ///
 /// * Have not yet been booted into the calling supervisory software.

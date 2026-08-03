@@ -19,6 +19,17 @@ impl PowerIf for PowerImpl {
         crate::mp::start_secondary_cpu(cpu_id, pa!(stack_top_paddr));
     }
 
+    fn system_reset() -> ! {
+        info!("Rebooting...");
+        let halt_addr = phys_to_virt(pa!(GED_PADDR)).as_mut_ptr();
+        unsafe { halt_addr.write_volatile(0x33) };
+        ax_cpu::asm::halt();
+        warn!("It should reset!");
+        loop {
+            ax_cpu::asm::halt();
+        }
+    }
+
     /// Shutdown the whole system.
     fn system_off() -> ! {
         let halt_addr = phys_to_virt(pa!(GED_PADDR)).as_mut_ptr();

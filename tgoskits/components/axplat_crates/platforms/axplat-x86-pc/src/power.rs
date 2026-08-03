@@ -18,6 +18,16 @@ impl PowerIf for PowerImpl {
         crate::mp::start_secondary_cpu(cpu_id, pa!(stack_top_paddr))
     }
 
+    fn system_reset() -> ! {
+        info!("Rebooting...");
+        unsafe { PortWriteOnly::new(0x64).write(0xfeu8) };
+        ax_cpu::asm::halt();
+        warn!("It should reset!");
+        loop {
+            ax_cpu::asm::halt();
+        }
+    }
+
     /// Shutdown the whole system (in QEMU).
     ///
     /// See <https://wiki.osdev.org/Shutdown> for more information.

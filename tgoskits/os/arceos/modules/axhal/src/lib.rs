@@ -84,6 +84,7 @@ pub mod console {
 pub mod power {
     #[cfg(feature = "smp")]
     pub use ax_plat::power::cpu_boot;
+    pub use ax_plat::power::system_reset;
     pub use ax_plat::power::system_off;
 }
 

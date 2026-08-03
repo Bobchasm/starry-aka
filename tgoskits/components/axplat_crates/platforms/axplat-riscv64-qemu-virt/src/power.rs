@@ -20,6 +20,15 @@ impl PowerIf for PowerImpl {
         sbi_rt::hart_start(cpu_id, entry.as_usize(), stack_top_paddr);
     }
 
+    fn system_reset() -> ! {
+        info!("Rebooting...");
+        sbi_rt::system_reset(sbi_rt::Reset, sbi_rt::NoReason);
+        warn!("It should reset!");
+        loop {
+            ax_cpu::asm::halt();
+        }
+    }
+
     /// Shutdown the whole system.
     fn system_off() -> ! {
         info!("Shutting down...");

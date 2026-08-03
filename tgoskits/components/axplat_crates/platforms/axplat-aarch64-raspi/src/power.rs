@@ -14,6 +14,13 @@ impl PowerIf for PowerImpl {
         crate::mp::start_secondary_cpu(cpu_id, ax_plat::mem::pa!(stack_top_paddr));
     }
 
+    fn system_reset() -> ! {
+        log::info!("Rebooting...");
+        loop {
+            ax_cpu::asm::halt();
+        }
+    }
+
     /// Shutdown the whole system.
     fn system_off() -> ! {
         log::info!("Shutting down...");

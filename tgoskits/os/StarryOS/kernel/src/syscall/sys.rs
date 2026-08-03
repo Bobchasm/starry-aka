@@ -4,6 +4,7 @@ use core::{ffi::c_char, mem::MaybeUninit};
 use ax_config::ARCH;
 use ax_errno::{AxError, AxResult};
 use ax_fs::FS_CONTEXT;
+use ax_hal::power;
 use ax_task::current;
 use linux_raw_sys::{
     general::{GRND_INSECURE, GRND_NONBLOCK, GRND_RANDOM},
@@ -17,9 +18,39 @@ use crate::task::{AsThread, processes};
 /// which becomes `u32::MAX` after the `as u32` cast in the dispatch table).
 const NOCHG: u32 = u32::MAX;
 
+const LINUX_REBOOT_MAGIC1: u32 = 0xfee1dead;
+const LINUX_REBOOT_MAGIC2: [u32; 4] = [672_274_793, 850_722_78, 369_367_448, 537_993_216];
+const LINUX_REBOOT_CMD_RESTART: u32 = 0x0123_4567;
+const LINUX_REBOOT_CMD_HALT: u32 = 0xcdef_0123;
+const LINUX_REBOOT_CMD_POWER_OFF: u32 = 0x4321_fedc;
+const LINUX_REBOOT_CMD_RESTART2: u32 = 0xa1b2_c3d4;
+const LINUX_REBOOT_CMD_CAD_ON: u32 = 0x89ab_cdef;
+const LINUX_REBOOT_CMD_CAD_OFF: u32 = 0x0000_0000;
+
 pub fn sys_getuid() -> AxResult<isize> {
     let cred = current().as_thread().cred();
     Ok(cred.uid as isize)
+}
+
+pub fn sys_reboot(magic1: u32, magic2: u32, cmd: u32, _arg: usize) -> AxResult<isize> {
+    debug!("sys_reboot <= magic1: {magic1:#x}, magic2: {magic2:#x}, cmd: {cmd:#x}");
+
+    if magic1 != LINUX_REBOOT_MAGIC1 || !LINUX_REBOOT_MAGIC2.contains(&magic2) {
+        return Err(AxError::InvalidInput);
+    }
+
+    if current().as_thread().cred().euid != 0 {
+        return Err(AxError::OperationNotPermitted);
+    }
+
+    match cmd {
+        LINUX_REBOOT_CMD_RESTART | LINUX_REBOOT_CMD_RESTART2 => power::system_reset(),
+        LINUX_REBOOT_CMD_POWER_OFF | LINUX_REBOOT_CMD_HALT => power::system_off(),
+        // These flags toggle Ctrl-Alt-Del behavior on Linux. Starry does not
+        // currently emulate that path, so acknowledge them as no-ops.
+        LINUX_REBOOT_CMD_CAD_ON | LINUX_REBOOT_CMD_CAD_OFF => Ok(0),
+        _ => Err(AxError::InvalidInput),
+    }
 }
 
 pub fn sys_geteuid() -> AxResult<isize> {

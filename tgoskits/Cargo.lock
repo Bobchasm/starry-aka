@@ -1782,6 +1782,7 @@ dependencies = [
  "rockchip-soc",
  "sdmmc",
  "simple-sdmmc",
+ "smccc",
  "some-serial 0.3.1",
  "somehal 0.6.6",
  "spin 0.10.0",

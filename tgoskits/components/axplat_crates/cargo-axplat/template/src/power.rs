@@ -14,6 +14,10 @@ impl PowerIf for PowerImpl {
         todo!()
     }
 
+    fn system_reset() -> ! {
+        todo!()
+    }
+
     /// Shutdown the whole system.
     fn system_off() -> ! {
         todo!()
