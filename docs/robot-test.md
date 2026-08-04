@@ -609,6 +609,41 @@ sudo env \
 `SET → pulse sleep → STOP` 窗口把当前控制线程提升到 RR 50，动作结束后立即恢复普通优先级。
 不设置 `TENNIS_SCHED_PRIORITY` 时完全保持原调度行为。首次测试应将轮子悬空，并准备随时按 `Ctrl-C`。
 
+### 一键激进性能模式
+
+时间紧张时可直接启用已经组合好的性能配置：NPU 使用 `0_1_2` 三核 mask，
+取帧、解码和推理窗口使用 RR 30，底盘动作窗口使用更高的 RR 50。感知窗口会在
+状态机决策前恢复为 `SCHED_OTHER 0`，因此不会带着 RR 30 进入机械臂等待或普通业务逻辑。
+
+```bash
+mkdir -p result
+env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib \
+  TENNIS_PERF_MODE=aggressive \
+  TENNIS_TRACE_CSV=result/live-aggressive.csv \
+  ./tennis tennis.rknn /dev/ttyS6 0 /dev/ttyS3
+```
+
+启动时必须同时出现：
+
+```text
+LIVE_MOTOR_SCHED requested_priority=50 ... scope=action-window verified=1
+LIVE_PERCEPTION_SCHED requested_priority=30 ... scope=capture-decode-inference-window verified=1
+LIVE_PERF_CONFIG mode=aggressive npu_cores=0_1_2 perception_priority=30 motor_priority=50 verified=1
+[detect] NPU cores=0_1_2
+```
+
+`TENNIS_PERF_MODE=baseline` 明确选择原始的 NPU `auto` 和普通调度；完全不设置该变量也保持旧行为。
+需要单独 A/B 时可覆盖组合配置：
+
+| 环境变量 | 可选值 | 作用 |
+| --- | --- | --- |
+| `TENNIS_NPU_CORES` | `auto`、`0`、`1`、`2`、`0_1`、`0_1_2`、`all` | 覆盖 live 模型的 NPU core mask |
+| `TENNIS_PERCEPTION_PRIORITY` | `0..99` | 覆盖感知窗口优先级；`0` 表示 `SCHED_OTHER` |
+| `TENNIS_SCHED_PRIORITY` | `0..99` | 覆盖底盘动作窗口优先级 |
+
+如果底盘和感知都使用 RR，感知优先级必须低于底盘优先级；不满足时程序会在启动车轮前直接报错退出。
+三核是否真正提速取决于 RKNN 模型的多核切分，不能只凭启动成功判断，必须看 CSV 中的 `rknn_run_us`。
+
 UART 底盘驱动会先连续发送两轮的 SET，再按请求顺序读取两个 ACK；停止时也先连续发送两轮的 STOP，再读取 ACK。这样 ACK 唤醒即使出现长尾，也不会继续扩大左右轮启动/停止时差。
 启动日志中的 `MOTOR_UART_IO mode=paired` 用于确认该路径已启用。若板上控制器固件不接受连续帧并出现 ACK/动作错误，可在同一二进制上临时设置 `TENNIS_MOTOR_PAIRED_IO=0` 回退为旧的逐轮发送、逐轮等待方式。
 
@@ -637,6 +672,22 @@ sudo env \
 | 字段 | 含义 |
 | --- | --- |
 | `frame_id` / `action_id` | 区分同一帧内的逻辑动作和相邻帧重复动作 |
+| `frame_bytes` | 本帧 MJPEG 数据量 |
+| `uvc_sequence` | UVC 回调帧序号；相邻记录跳号表示中间帧被最新帧槽覆盖 |
+| `uvc_overwritten_total` | 生产速度快于消费速度时累计被覆盖的旧帧数 |
+| `uvc_callback_interval_us` | 相邻 UVC 回调的间隔 |
+| `frame_age_at_read_us` | 主循环取到帧时，该帧已在单槽缓冲中等待的时间 |
+| `vision_age_us` | UVC 回调收到本帧后，到状态机开始发出本行动作的总时间 |
+| `control_period_us` | 相邻两次主循环开始取帧的周期 |
+| `capture_wait_us` | 主循环等待/复制下一帧的耗时 |
+| `decode_preprocess_us` | MJPEG 解码与 letterbox 的耗时 |
+| `perception_sched_enter_us` / `perception_sched_leave_us` | 进入感知 RR 窗口和恢复普通调度的切换开销 |
+| `rknn_inputs_set_us` | 输入提交/拷贝耗时 |
+| `rknn_run_us` | NPU 提交与等待推理完成耗时 |
+| `rknn_outputs_get_us` | 输出获取/转换耗时 |
+| `postprocess_us` | 候选框过滤、NMS 与输出释放耗时 |
+| `detect_result` / `detection_count` | 推理返回值和最终检测框数量；负数表示推理失败 |
+| `decision_us` | 推理结束、恢复普通调度后，到发出本行动作前的状态机耗时 |
 | `requested_pulse_us` | 状态机请求的运动脉冲 |
 | `actual_sleep_us` | 扣除 SET/ACK 开销后真正执行的剩余休眠时间；可能小于请求脉冲 |
 | `pulse_overshoot_us` | 两轮主机侧活动时间的较大值减去请求脉冲；正数表示动作仍超时 |
@@ -668,17 +719,4 @@ sha256sum tennis tennis.rknn tennis.conf
 
 完整流程异常时，应先使用前面的单项测试定位异常阶段，再决定是否调整底层驱动、NPU 性能或 `tennis.conf` 参数。
 
-## 后续流水线指标
-
-当前 benchmark 已覆盖离线推理阶段。后续实现实时流水线时，需要继续记录以下时间戳：
-
-| 指标 | 含义 |
-| --- | --- |
-| `capture_ts_us` | 摄像头帧完成时间 |
-| `decode_done_ts_us` | 解码完成时间 |
-| `infer_done_ts_us` | 推理完成时间 |
-| `control_ts_us` | 状态机使用检测结果的时间 |
-| `vision_age_us` | 控制时检测结果已经经过的时间 |
-| `control_period_us` | 控制循环周期 |
-
-流水线应采用 latest-frame 策略：队列长度最多为 1，旧帧直接丢弃，避免底盘按照过期画面行动。
+同一 `frame_id` 可能因抓取复合动作产生多行，这些行会重复本帧的感知阶段数据；按帧统计性能时应先按 `frame_id` 去重，动作时序分析则保留全部行。UVC 采集继续采用单槽 latest-frame 策略：消费者尚未取走时，新回调覆盖旧帧；`uvc_sequence` 和 `uvc_overwritten_total` 会把这种丢帧明确记录下来。

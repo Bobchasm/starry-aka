@@ -507,21 +507,28 @@ int count_arm_success(const std::vector<ArmBenchSample>& samples)
 
 } // namespace
 
+bool set_current_scheduler_priority(int requested_priority)
+{
+    if (requested_priority < 0 || requested_priority > 99) return false;
+
+    const int requested_policy = requested_priority == 0 ? SCHED_OTHER : SCHED_RR;
+    struct sched_param param{};
+    param.sched_priority = requested_priority;
+    errno = 0;
+    if (syscall(SYS_sched_setscheduler, 0, requested_policy, &param) != 0) {
+        LOGE("sched_setscheduler(policy=%d priority=%d) failed: %s",
+             requested_policy, requested_priority, strerror(errno));
+        return false;
+    }
+    return true;
+}
+
 bool configure_current_scheduler(int requested_priority,
                                  int* observed_policy,
                                  int* observed_priority)
 {
-    if (requested_priority >= 0) {
-        const int requested_policy = requested_priority == 0 ? SCHED_OTHER : SCHED_RR;
-        struct sched_param param{};
-        param.sched_priority = requested_priority;
-        errno = 0;
-        if (syscall(SYS_sched_setscheduler, 0, requested_policy, &param) != 0) {
-            LOGE("sched_setscheduler(policy=%d priority=%d) failed: %s",
-                 requested_policy, requested_priority, strerror(errno));
-            return false;
-        }
-    }
+    if (requested_priority >= 0 &&
+        !set_current_scheduler_priority(requested_priority)) return false;
 
     errno = 0;
     long policy = syscall(SYS_sched_getscheduler, 0);

@@ -109,7 +109,12 @@ LiveDriveTrace::LiveDriveTrace(int motor_sched_priority)
 
     fprintf(file_,
             "frame_id,action_id,action,state_before,state_after,ball_cx,ball_bottom_y,"
-            "area_ratio,confidence,left_command,right_command,requested_pulse_us,"
+            "area_ratio,confidence,frame_bytes,uvc_sequence,uvc_overwritten_total,"
+            "uvc_callback_interval_us,frame_age_at_read_us,vision_age_us,control_period_us,capture_wait_us,"
+            "decode_preprocess_us,perception_sched_enter_us,rknn_inputs_set_us,"
+            "rknn_run_us,rknn_outputs_get_us,postprocess_us,perception_sched_leave_us,"
+            "detect_result,detection_count,decision_us,"
+            "left_command,right_command,requested_pulse_us,"
             "drive_call_us,set_m1_us,set_m2_us,actual_sleep_us,pulse_overshoot_us,"
             "stop_call_us,stop_m1_us,stop_m2_us,m1_active_host_us,m2_active_host_us,"
             "set_m1_ok,set_m2_ok,stop_m1_ok,stop_m2_ok,write_error,"
@@ -147,11 +152,7 @@ bool LiveDriveTrace::enter_motor_scheduler()
 {
     if (motor_sched_priority_ < 0) return true;
 
-    int observed_policy = 0;
-    int observed_priority = 0;
-    if (!configure_current_scheduler(motor_sched_priority_,
-                                     &observed_policy,
-                                     &observed_priority)) {
+    if (!set_current_scheduler_priority(motor_sched_priority_)) {
         LOGE("[motor-sched] failed to enter priority %d; stopping live drive",
              motor_sched_priority_);
         stop_requested_ = true;
@@ -164,9 +165,7 @@ void LiveDriveTrace::leave_motor_scheduler()
 {
     if (motor_sched_priority_ < 0) return;
 
-    int observed_policy = 0;
-    int observed_priority = 0;
-    if (!configure_current_scheduler(0, &observed_policy, &observed_priority)) {
+    if (!set_current_scheduler_priority(0)) {
         LOGE("[motor-sched] failed to restore SCHED_OTHER; stopping live drive");
         stop_requested_ = true;
     }
@@ -278,9 +277,17 @@ void LiveDriveTrace::write_row(const LiveDriveObservation& observation,
     int64_t frame_total_us = observation.frame_start_us >= 0
                                  ? action_end_us - observation.frame_start_us
                                  : -1;
+    int64_t decision_us = observation.decision_start_us >= 0
+                              ? action_start_us - observation.decision_start_us
+                              : -1;
+    int64_t vision_age_us = observation.frame_arrival_us >= 0
+                                ? action_start_us - observation.frame_arrival_us
+                                : -1;
 
     fprintf(file_,
-            "%d,%lld,%s,%s,%s,%d,%d,%.6f,%.6f,%d,%d,%d,"
+            "%d,%lld,%s,%s,%s,%d,%d,%.6f,%.6f,%d,%llu,%llu,"
+            "%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%d,%d,%lld,"
+            "%d,%d,%d,"
             "%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,"
             "%d,%d,%d,%d,%d,%lld,%lld",
             observation.frame_id,
@@ -292,6 +299,24 @@ void LiveDriveTrace::write_row(const LiveDriveObservation& observation,
             observation.ball_bottom_y,
             observation.area_ratio,
             observation.confidence,
+            observation.frame_bytes,
+            static_cast<unsigned long long>(observation.uvc_sequence),
+            static_cast<unsigned long long>(observation.uvc_overwritten_total),
+            static_cast<long long>(observation.uvc_callback_interval_us),
+            static_cast<long long>(observation.frame_age_at_read_us),
+            static_cast<long long>(vision_age_us),
+            static_cast<long long>(observation.control_period_us),
+            static_cast<long long>(observation.capture_wait_us),
+            static_cast<long long>(observation.decode_preprocess_us),
+            static_cast<long long>(observation.perception_sched_enter_us),
+            static_cast<long long>(observation.detect.inputs_set_us),
+            static_cast<long long>(observation.detect.run_us),
+            static_cast<long long>(observation.detect.outputs_get_us),
+            static_cast<long long>(observation.detect.postprocess_us),
+            static_cast<long long>(observation.perception_sched_leave_us),
+            observation.detect_result,
+            observation.detection_count,
+            static_cast<long long>(decision_us),
             left_command,
             right_command,
             requested_pulse_us,

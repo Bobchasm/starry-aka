@@ -7,6 +7,17 @@
 #include <cstring>
 #include <time.h>
 
+namespace {
+
+int64_t monotonic_us()
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000000LL + ts.tv_nsec / 1000;
+}
+
+} // namespace
+
 // ── helpers from uvc-fps.c ────────────────────────────────────────────────────
 // UVC_FRAME_FORMAT_MJPEG is defined in libuvc.h - do not redefine
 
@@ -116,6 +127,8 @@ void UvcCapture::on_frame(uvc_frame_t* frame)
 {
     if (!frame->data || frame->data_bytes == 0) return;
 
+    const int64_t arrival_us = frame_metadata_enabled_ ? monotonic_us() : -1;
+
     pthread_mutex_lock(&mutex_);
 
     // Grow buffer if needed
@@ -126,8 +139,17 @@ void UvcCapture::on_frame(uvc_frame_t* frame)
     }
 
     if (pending_data_) {
+        if (frame_metadata_enabled_ && has_pending_) overwritten_total_++;
         memcpy(pending_data_, frame->data, frame->data_bytes);
         pending_len_ = frame->data_bytes;
+        if (frame_metadata_enabled_) {
+            pending_arrival_us_ = arrival_us;
+            pending_callback_interval_us_ = last_callback_us_ >= 0
+                                                ? arrival_us - last_callback_us_
+                                                : -1;
+            last_callback_us_ = arrival_us;
+            pending_sequence_ = ++callback_count_;
+        }
         has_pending_ = true;
         pthread_cond_signal(&cond_);
     }
@@ -136,7 +158,8 @@ void UvcCapture::on_frame(uvc_frame_t* frame)
 }
 
 // ── getFrame ──────────────────────────────────────────────────────────────────
-int UvcCapture::getFrame(uint8_t* buf, size_t cap, int timeout_ms)
+int UvcCapture::getFrame(uint8_t* buf, size_t cap, int timeout_ms,
+                         UvcFrameMeta* meta)
 {
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
@@ -155,6 +178,12 @@ int UvcCapture::getFrame(uint8_t* buf, size_t cap, int timeout_ms)
 
     size_t copy_len = pending_len_ < cap ? pending_len_ : cap;
     memcpy(buf, pending_data_, copy_len);
+    if (meta) {
+        meta->arrival_us = pending_arrival_us_;
+        meta->callback_interval_us = pending_callback_interval_us_;
+        meta->sequence = pending_sequence_;
+        meta->overwritten_total = overwritten_total_;
+    }
     has_pending_ = false;
     pthread_mutex_unlock(&mutex_);
 

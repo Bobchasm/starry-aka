@@ -7,6 +7,13 @@
 
 #include <libuvc/libuvc.h>
 
+struct UvcFrameMeta {
+    int64_t arrival_us = -1;
+    int64_t callback_interval_us = -1;
+    uint64_t sequence = 0;
+    uint64_t overwritten_total = 0;
+};
+
 // UVC camera capture wrapper.
 // Uses only libuvc functions already used in uvc-fps-c/uvc-fps.c.
 // After open(), call getFrame() in a loop; it fills a caller-supplied buffer
@@ -25,10 +32,15 @@ public:
 
     void close();
 
+    // 必须在 open() 前启用回调时间戳和覆盖计数。
+    // 普通运行默认关闭，避免未开启分段记录时额外读取时钟。
+    void enableFrameMetadata(bool enabled) { frame_metadata_enabled_ = enabled; }
+
     // Block until the next frame arrives (or timeout_ms elapses).
     // Copies MJPEG data into buf (capacity cap).
     // Returns number of bytes written, or -1 on error/timeout.
-    int getFrame(uint8_t* buf, size_t cap, int timeout_ms = 200);
+    int getFrame(uint8_t* buf, size_t cap, int timeout_ms = 200,
+                 UvcFrameMeta* meta = nullptr);
 
     int width()  const { return width_;  }
     int height() const { return height_; }
@@ -53,6 +65,13 @@ private:
     size_t   pending_len_  = 0;
     size_t   pending_cap_  = 0;
     bool     has_pending_  = false;
+    int64_t  pending_arrival_us_ = -1;
+    int64_t  pending_callback_interval_us_ = -1;
+    int64_t  last_callback_us_ = -1;
+    uint64_t pending_sequence_ = 0;
+    uint64_t callback_count_ = 0;
+    uint64_t overwritten_total_ = 0;
+    bool frame_metadata_enabled_ = false;
 };
 
 #endif // UVC_CAPTURE_HPP

@@ -976,25 +976,33 @@ static int cmd_test_arm(const char* arm_dev, const char* action)
     return ok ? 0 : 1;
 }
 
-static bool configure_live_motor_scheduler_from_env(int* motor_sched_priority)
-{
-    *motor_sched_priority = -1;
-    const char* value = getenv("TENNIS_SCHED_PRIORITY");
-    if (value == nullptr || value[0] == '\0') return true;
+struct LivePerfConfig {
+    const char* mode = "baseline";
+    int motor_sched_priority = -1;
+    int perception_sched_priority = -1;
+    detect_npu_core_mode_t npu_core_mode = DETECT_NPU_CORES_AUTO;
+};
 
+static bool parse_live_priority(const char* name, const char* value, int* priority)
+{
     char* end = nullptr;
     errno = 0;
-    long priority = strtol(value, &end, 10);
-    if (errno != 0 || end == value || *end != '\0' || priority < 0 || priority > 99) {
-        LOGE("Invalid TENNIS_SCHED_PRIORITY=%s (expected 0..99)", value);
+    long parsed = strtol(value, &end, 10);
+    if (errno != 0 || end == value || *end != '\0' || parsed < 0 || parsed > 99) {
+        LOGE("Invalid %s=%s (expected 0..99)", name, value);
         return false;
     }
+    *priority = static_cast<int>(parsed);
+    return true;
+}
 
-    // Verify the requested policy now, then restore SCHED_OTHER before UVC and
-    // RKNN create worker threads. Only motor action windows are elevated later.
+static bool verify_live_scheduler(const char* label, int priority)
+{
+    if (priority < 0) return true;
+
     int elevated_policy = 0;
     int elevated_priority = 0;
-    if (!configure_current_scheduler((int)priority,
+    if (!configure_current_scheduler(priority,
                                      &elevated_policy,
                                      &elevated_priority)) {
         return false;
@@ -1005,11 +1013,73 @@ static bool configure_live_motor_scheduler_from_env(int* motor_sched_priority)
         return false;
     }
 
-    *motor_sched_priority = (int)priority;
-    printf("LIVE_MOTOR_SCHED requested_priority=%ld action_policy=%d action_priority=%d "
-           "idle_policy=%d idle_priority=%d scope=action-window verified=1\n",
-           priority, elevated_policy, elevated_priority,
-           idle_policy, idle_priority);
+    if (strcmp(label, "MOTOR") == 0) {
+        printf("LIVE_MOTOR_SCHED requested_priority=%d action_policy=%d action_priority=%d "
+               "idle_policy=%d idle_priority=%d scope=action-window verified=1\n",
+               priority, elevated_policy, elevated_priority,
+               idle_policy, idle_priority);
+    } else {
+        printf("LIVE_PERCEPTION_SCHED requested_priority=%d perception_policy=%d "
+               "perception_priority=%d idle_policy=%d idle_priority=%d "
+               "scope=capture-decode-inference-window verified=1\n",
+               priority, elevated_policy, elevated_priority,
+               idle_policy, idle_priority);
+    }
+    return true;
+}
+
+static bool load_live_perf_config(LivePerfConfig* config)
+{
+    const char* mode = getenv("TENNIS_PERF_MODE");
+    if (mode && *mode) {
+        if (strcmp(mode, "aggressive") == 0) {
+            config->mode = "aggressive";
+            config->motor_sched_priority = 50;
+            config->perception_sched_priority = 30;
+            config->npu_core_mode = DETECT_NPU_CORES_0_1_2;
+        } else if (strcmp(mode, "baseline") == 0 || strcmp(mode, "off") == 0) {
+            config->mode = "baseline";
+        } else {
+            LOGE("Invalid TENNIS_PERF_MODE=%s (expected baseline|aggressive)", mode);
+            return false;
+        }
+    }
+
+    const char* motor = getenv("TENNIS_SCHED_PRIORITY");
+    if (motor && *motor &&
+        !parse_live_priority("TENNIS_SCHED_PRIORITY", motor,
+                             &config->motor_sched_priority)) return false;
+
+    const char* perception = getenv("TENNIS_PERCEPTION_PRIORITY");
+    if (perception && *perception &&
+        !parse_live_priority("TENNIS_PERCEPTION_PRIORITY", perception,
+                             &config->perception_sched_priority)) return false;
+
+    const char* cores = getenv("TENNIS_NPU_CORES");
+    if (cores && *cores &&
+        !detect_parse_npu_core_mode(cores, &config->npu_core_mode)) {
+        LOGE("Invalid TENNIS_NPU_CORES=%s (expected auto|0|1|2|0_1|0_1_2|all)",
+             cores);
+        return false;
+    }
+
+    if (config->motor_sched_priority > 0 &&
+        config->perception_sched_priority >= config->motor_sched_priority) {
+        LOGE("Perception priority %d must be lower than motor priority %d",
+             config->perception_sched_priority,
+             config->motor_sched_priority);
+        return false;
+    }
+
+    if (!verify_live_scheduler("MOTOR", config->motor_sched_priority)) return false;
+    if (!verify_live_scheduler("PERCEPTION", config->perception_sched_priority)) return false;
+
+    printf("LIVE_PERF_CONFIG mode=%s npu_cores=%s perception_priority=%d "
+           "motor_priority=%d verified=1\n",
+           config->mode,
+           detect_npu_core_mode_name(config->npu_core_mode),
+           config->perception_sched_priority,
+           config->motor_sched_priority);
     return true;
 }
 
@@ -1024,6 +1094,9 @@ static void usage(const char* prog) {
     LOGI("  config default: /home/orangepi/starry/app/tennis.conf");
     LOGI("  override config: TENNIS_CONFIG=/path/to/tennis.conf %s ...", prog);
     LOGI("  motor-action scheduler: TENNIS_SCHED_PRIORITY=0..99 %s ...", prog);
+    LOGI("  aggressive live mode: TENNIS_PERF_MODE=aggressive %s ...", prog);
+    LOGI("  live A/B overrides: TENNIS_NPU_CORES=auto|0|1|2|0_1|0_1_2|all");
+    LOGI("                    TENNIS_PERCEPTION_PRIORITY=0..99");
     LOGI("");
     LOGI("  %s test-uvc [uvc_device_index] [output.jpg]", prog);
     LOGI("  %s test-yolo <model.rknn> [uvc_index] [capture.jpg] [result.jpg]", prog);
@@ -1125,13 +1198,12 @@ int main(int argc, char** argv)
     int         uvc_index   = (argc >= 4) ? atoi(argv[3]) : 0;
     const char* arm_dev     = (argc >= 5) ? argv[4] : "/dev/ttyS3";
 
-    // Verify the requested motor priority, then return to SCHED_OTHER before
-    // camera/runtime workers are created. LiveDriveTrace raises only the
-    // SET/sleep/STOP action window, so perception remains lower priority.
-    int motor_sched_priority = -1;
-    if (!configure_live_motor_scheduler_from_env(&motor_sched_priority)) return 1;
+    // 在摄像头和 RKNN 工作线程创建前验证优先级，并先恢复到 SCHED_OTHER。
+    // 实时循环中只在感知窗口和电机动作窗口内临时提升当前线程优先级。
+    LivePerfConfig perf_config;
+    if (!load_live_perf_config(&perf_config)) return 1;
 
-    LiveDriveTrace live_trace(motor_sched_priority);
+    LiveDriveTrace live_trace(perf_config.motor_sched_priority);
     if (live_trace.stop_requested()) {
         LOGE("Live-drive trace auto-stop initialization failed");
         return 1;
@@ -1162,6 +1234,7 @@ int main(int argc, char** argv)
 
     // ── Camera ────────────────────────────────────────────────────────────────
     UvcCapture capture;
+    capture.enableFrameMetadata(live_trace.enabled());
     g_capture = &capture;
     if (capture.open(uvc_index, FRAME_WIDTH, FRAME_HEIGHT, 30) != 0) {
         LOGE("Failed to open UVC device %d", uvc_index);
@@ -1172,7 +1245,7 @@ int main(int argc, char** argv)
     // ── RKNN model ────────────────────────────────────────────────────────────
     rknn_app_context_t rknn_ctx;
     g_rknn_ctx = &rknn_ctx;
-    if (detect_init(model_path, &rknn_ctx) != 0) {
+    if (detect_init(model_path, &rknn_ctx, perf_config.npu_core_mode) != 0) {
         LOGE("Failed to load model: %s", model_path);
         return 1;
     }
@@ -1192,16 +1265,70 @@ int main(int argc, char** argv)
     int frame_idx   = 0;
     long total_us   = 0;
     int  frame_cnt  = 0;
+    int64_t last_trace_frame_start_us = -1;
 
     while (!live_trace.stop_requested()) {
         struct timeval t_start, t_end;
         gettimeofday(&t_start, nullptr);
         frame_idx++;
         int64_t trace_frame_start_us = live_trace.frame_start_us();
+        RobotStatus frame_state_before = robot.status;
+        LiveDriveObservation observation;
+        observation.frame_id = frame_idx;
+        observation.frame_start_us = trace_frame_start_us;
+        if (trace_frame_start_us >= 0 && last_trace_frame_start_us >= 0) {
+            observation.control_period_us =
+                trace_frame_start_us - last_trace_frame_start_us;
+        }
+        last_trace_frame_start_us = trace_frame_start_us;
+        observation.state_before = status_name(frame_state_before);
+        observation.state_after = status_name(robot.status);
+
+        if (perf_config.perception_sched_priority >= 0) {
+            const int64_t sched_start_us = live_trace.enabled()
+                                                 ? perf::monotonic_us()
+                                                 : -1;
+            if (!set_current_scheduler_priority(
+                    perf_config.perception_sched_priority)) {
+                LOGE("[perception-sched] failed to enter priority %d",
+                     perf_config.perception_sched_priority);
+                motor.standby();
+                break;
+            }
+            if (sched_start_us >= 0) {
+                observation.perception_sched_enter_us =
+                    perf::monotonic_us() - sched_start_us;
+            }
+        }
 
         // 1. Grab MJPEG frame
-        int jpeg_len = capture.getFrame(mjpeg_buf, MJPEG_BUF, CAPTURE_TIMEOUT_MS);
+        UvcFrameMeta frame_meta;
+        const int64_t capture_start_us = live_trace.enabled()
+                                             ? perf::monotonic_us()
+                                             : -1;
+        int jpeg_len = capture.getFrame(mjpeg_buf, MJPEG_BUF,
+                                        CAPTURE_TIMEOUT_MS, &frame_meta);
+        const int64_t frame_read_us = live_trace.enabled()
+                                          ? perf::monotonic_us()
+                                          : -1;
+        if (capture_start_us >= 0) {
+            observation.capture_wait_us = frame_read_us - capture_start_us;
+        }
+        observation.frame_bytes = jpeg_len > 0 ? jpeg_len : 0;
+        observation.uvc_sequence = frame_meta.sequence;
+        observation.uvc_overwritten_total = frame_meta.overwritten_total;
+        observation.uvc_callback_interval_us = frame_meta.callback_interval_us;
+        observation.frame_arrival_us = frame_meta.arrival_us;
+        if (frame_read_us >= 0 && frame_meta.arrival_us >= 0) {
+            observation.frame_age_at_read_us = frame_read_us - frame_meta.arrival_us;
+        }
         if (jpeg_len <= 0) {
+            if (perf_config.perception_sched_priority >= 0 &&
+                !set_current_scheduler_priority(0)) {
+                LOGE("[perception-sched] failed to restore SCHED_OTHER after capture timeout");
+                motor.standby();
+                break;
+            }
             LOGW("[Frame %d] No frame (timeout)", frame_idx);
             usleep(10000);
             continue;
@@ -1210,25 +1337,70 @@ int main(int argc, char** argv)
         // 2. Decode MJPEG → RGB letterboxed to model input, capture letterbox params
         int lb_pad_x = 0, lb_pad_y = 0;
         float lb_scale = 1.0f;
+        const int64_t decode_start_us = live_trace.enabled()
+                                            ? perf::monotonic_us()
+                                            : -1;
         if (decode_mjpeg_letterbox(mjpeg_buf, jpeg_len, rgb_buf, model_w, model_h,
                                    &lb_pad_x, &lb_pad_y, &lb_scale) != 0) {
+            if (decode_start_us >= 0) {
+                observation.decode_preprocess_us =
+                    perf::monotonic_us() - decode_start_us;
+            }
+            if (perf_config.perception_sched_priority >= 0 &&
+                !set_current_scheduler_priority(0)) {
+                LOGE("[perception-sched] failed to restore SCHED_OTHER after JPEG error");
+                motor.standby();
+                break;
+            }
             LOGW("[Frame %d] JPEG decode failed", frame_idx);
             continue;
+        }
+        if (decode_start_us >= 0) {
+            observation.decode_preprocess_us =
+                perf::monotonic_us() - decode_start_us;
         }
 
         // 3. Inference (suppress library stdout chatter)
         std::vector<detection> dets;
+        int detect_result = -1;
         {
             int saved_stdout = dup(STDOUT_FILENO);
             int devnull = open("/dev/null", O_WRONLY);
             dup2(devnull, STDOUT_FILENO);
             close(devnull);
-            detect_run(&rknn_ctx, rgb_buf, model_w, model_h,
-                       FRAME_WIDTH, FRAME_HEIGHT, lb_pad_x, lb_pad_y, lb_scale,
-                       DETECT_CONF_THRESH, DETECT_IOU_THRESH, dets);
+            detect_result = detect_run(
+                &rknn_ctx, rgb_buf, model_w, model_h,
+                FRAME_WIDTH, FRAME_HEIGHT, lb_pad_x, lb_pad_y, lb_scale,
+                DETECT_CONF_THRESH, DETECT_IOU_THRESH, dets,
+                live_trace.enabled() ? &observation.detect : nullptr,
+                false, DETECT_OUTPUT_FP32);
             fflush(stdout);
             dup2(saved_stdout, STDOUT_FILENO);
             close(saved_stdout);
+        }
+        observation.detect_result = detect_result;
+        observation.detection_count = static_cast<int>(dets.size());
+
+        if (perf_config.perception_sched_priority >= 0) {
+            const int64_t sched_leave_start_us = live_trace.enabled()
+                                                       ? perf::monotonic_us()
+                                                       : -1;
+            if (!set_current_scheduler_priority(0)) {
+                LOGE("[perception-sched] failed to restore SCHED_OTHER after inference");
+                motor.standby();
+                break;
+            }
+            if (sched_leave_start_us >= 0) {
+                observation.perception_sched_leave_us =
+                    perf::monotonic_us() - sched_leave_start_us;
+            }
+        }
+        observation.decision_start_us = live_trace.enabled()
+                                            ? perf::monotonic_us()
+                                            : -1;
+
+        if (detect_result < 0) {
+            LOGW("[Frame %d] inference failed", frame_idx);
         }
 
         // Let UVC auto-exposure and RKNN/camera buffers settle before any motor
@@ -1284,12 +1456,6 @@ int main(int argc, char** argv)
         //   [PRE_GRAB]  近距离对准/抓取确认。
         //   [GRAB]      机械臂抓取。
         //   [SEARCH]    没看到球时的搜索。
-        RobotStatus frame_state_before = robot.status;
-        LiveDriveObservation observation;
-        observation.frame_id = frame_idx;
-        observation.frame_start_us = trace_frame_start_us;
-        observation.state_before = status_name(frame_state_before);
-        observation.state_after = status_name(robot.status);
         const int track_aim_center = FRAME_WIDTH / 2;
         const int grab_aim_center = FRAME_WIDTH / 2 + CAMERA_TO_GRIPPER_OFFSET_PX;
 

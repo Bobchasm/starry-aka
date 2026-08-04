@@ -5,6 +5,7 @@
 #include <stdio.h>
 
 #include "motor/motor.hpp"
+#include "perf/timing.hpp"
 
 struct LiveDriveObservation {
     int frame_id = 0;
@@ -15,11 +16,26 @@ struct LiveDriveObservation {
     int ball_bottom_y = -1;
     float area_ratio = 0.0f;
     float confidence = 0.0f;
+    int frame_bytes = 0;
+    uint64_t uvc_sequence = 0;
+    uint64_t uvc_overwritten_total = 0;
+    int64_t uvc_callback_interval_us = -1;
+    int64_t frame_arrival_us = -1;
+    int64_t frame_age_at_read_us = -1;
+    int64_t control_period_us = -1;
+    int64_t capture_wait_us = -1;
+    int64_t decode_preprocess_us = -1;
+    int64_t perception_sched_enter_us = -1;
+    perf::DetectStageTiming detect;
+    int64_t perception_sched_leave_us = -1;
+    int detect_result = -1;
+    int detection_count = 0;
+    int64_t decision_start_us = -1;
 };
 
-// Executes live-drive actions with deadline compensation and an optional
-// action-window scheduler priority. TENNIS_TRACE_CSV only controls diagnostic
-// recording; the motor timing and scheduler behavior remain active without it.
+// 执行带截止时间补偿的实时底盘动作，并可只在动作窗口提升调度优先级。
+// TENNIS_TRACE_CSV 只控制诊断数据记录；不记录 CSV 时，电机时序补偿和
+// 动作窗口调度仍然生效。
 class LiveDriveTrace {
 public:
     explicit LiveDriveTrace(int motor_sched_priority = -1);

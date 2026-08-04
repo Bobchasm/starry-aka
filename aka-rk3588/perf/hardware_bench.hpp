@@ -1,6 +1,8 @@
 #ifndef PERF_HARDWARE_BENCH_HPP
 #define PERF_HARDWARE_BENCH_HPP
 
+bool set_current_scheduler_priority(int requested_priority);
+
 bool configure_current_scheduler(int requested_priority,
                                  int* observed_policy,
                                  int* observed_priority);
