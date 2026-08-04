@@ -115,6 +115,14 @@ impl DW8250 {
         }
     }
 
+    /// Returns the UART line status register.
+    ///
+    /// This lets platform glue report receive overruns and framing errors while
+    /// keeping register access inside the reusable UART driver.
+    pub fn line_status(&self) -> u32 {
+        self.regs().lsr.get()
+    }
+
     /// DW8250 serial interrupt enable or disable
     pub fn set_ier(&mut self, enable: bool) {
         if enable {

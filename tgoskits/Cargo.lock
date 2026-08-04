@@ -1762,6 +1762,7 @@ dependencies = [
  "axklib",
  "crab-usb",
  "dma-api 0.7.2",
+ "dw_apb_uart",
  "eth-intel",
  "fdt-edit",
  "heapless 0.9.3",
