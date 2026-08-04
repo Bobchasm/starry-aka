@@ -326,12 +326,27 @@ impl<G: BaseGuard> AxRunQueueRef<'_, G> {
             // Since now, the task to be unblocked is in the `Ready` state.
             let cpu_id = self.inner.cpu_id;
             debug!("task unblock: {task_id_name} on run_queue {cpu_id}");
-            // Note: when the task is unblocked on another CPU's run queue,
-            // we just ignore the `resched` flag.
-            if resched && cpu_id == this_cpu_id() {
+            if cpu_id == this_cpu_id() {
                 #[cfg(feature = "preempt")]
-                crate::current().set_preempt_pending(true);
+                {
+                    let current = crate::current();
+                    // `resched` remains an explicit force-preemption hint for
+                    // timers and wait queues. Priority RR additionally needs to
+                    // preempt when a higher-priority I/O waiter becomes ready,
+                    // even though generic async wakers deliberately pass false.
+                    // Same- and lower-priority wakeups retain the old behavior.
+                    #[cfg(feature = "sched-rr")]
+                    let higher_priority_ready =
+                        self.inner.scheduler.lock().should_preempt(&current);
+                    #[cfg(not(feature = "sched-rr"))]
+                    let higher_priority_ready = false;
+                    if resched || higher_priority_ready {
+                        current.set_preempt_pending(true);
+                    }
+                }
             }
+            // A remote run queue still cannot request immediate preemption
+            // until the platform supplies a reschedule IPI.
         }
     }
 }

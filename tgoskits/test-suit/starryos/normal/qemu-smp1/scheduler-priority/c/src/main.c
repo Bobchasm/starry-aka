@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #define BACKGROUND_WORKERS 3
+#define IO_WAKEUP_ITERATIONS 32
 #define ORDERING_WORK 4000000UL
 #define CONTROLLER_PRIORITY 90
 
@@ -342,6 +343,75 @@ static char run_self_demotion_test(void)
     return first;
 }
 
+static int run_io_wakeup_preemption_test(void)
+{
+    int ready[2];
+    int trigger[2];
+    int done[2];
+    if (pipe(ready) != 0 || pipe(trigger) != 0 || pipe(done) != 0) {
+        perror("pipe I/O wakeup");
+        exit(1);
+    }
+
+    _Atomic int *ran = mmap(NULL, sizeof(*ran), PROT_READ | PROT_WRITE,
+                            MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (ran == MAP_FAILED) {
+        perror("mmap I/O wakeup state");
+        exit(1);
+    }
+    atomic_init(ran, 0);
+
+    pid_t waiter = fork();
+    if (waiter == 0) {
+        pin_cpu0();
+        set_policy(SCHED_RR, config.critical_priority);
+        write_byte(ready[1], 'R');
+        for (int i = 0; i < IO_WAKEUP_ITERATIONS; i++) {
+            read_byte(trigger[0]);
+            atomic_store_explicit(ran, i + 1, memory_order_release);
+            write_byte(done[1], 'D');
+        }
+        _exit(0);
+    }
+    if (waiter < 0) {
+        perror("fork I/O waiter");
+        exit(1);
+    }
+
+    pin_cpu0();
+    set_policy(SCHED_OTHER, 0);
+    if (read_byte(ready[0]) != 'R') {
+        fprintf(stderr, "unexpected I/O waiter ready marker\n");
+        exit(1);
+    }
+
+    // The priority-50 child is now blocked in read(). Waking it from this
+    // priority-0 writer must preempt before the writer resumes in userspace.
+    int preempted = 1;
+    for (int i = 0; i < IO_WAKEUP_ITERATIONS; i++) {
+        write_byte(trigger[1], 'T');
+        if (atomic_load_explicit(ran, memory_order_acquire) != i + 1) {
+            preempted = 0;
+        }
+        if (read_byte(done[0]) != 'D') {
+            fprintf(stderr, "unexpected I/O waiter done marker\n");
+            exit(1);
+        }
+    }
+
+    int status;
+    waitpid(waiter, &status, 0);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        failures++;
+    }
+    munmap(ran, sizeof(*ran));
+
+    printf("SCHED_BENCH,priority_io_wakeup_samples,%d\n",
+           IO_WAKEUP_ITERATIONS);
+    printf("SCHED_BENCH,priority_io_wakeup_preempted,%d\n", preempted);
+    return preempted;
+}
+
 static int compare_u64(const void *left, const void *right)
 {
     uint64_t a = *(const uint64_t *)left;
@@ -494,6 +564,7 @@ int main(int argc, char **argv)
     char baseline_first = run_ordering_test("baseline", 0);
     char priority_first = run_ordering_test("priority", 1);
     char self_demotion_first = run_self_demotion_test();
+    int io_wakeup_preempted = run_io_wakeup_preemption_test();
     uint64_t baseline_background = run_latency_test("baseline", 0);
     uint64_t priority_background = run_latency_test("priority", 1);
 
@@ -517,6 +588,12 @@ int main(int argc, char **argv)
         fprintf(stderr,
                 "TEST FAILED: demoted task did not immediately yield to "
                 "higher-priority contender\n");
+        failures++;
+    }
+    if (!io_wakeup_preempted) {
+        fprintf(stderr,
+                "TEST FAILED: higher-priority I/O waiter did not preempt "
+                "the notifier\n");
         failures++;
     }
     if (baseline_background == 0 || priority_background == 0) {
