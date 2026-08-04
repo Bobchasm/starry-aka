@@ -1,6 +1,7 @@
 #include "perf/hardware_bench.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -9,7 +10,9 @@
 
 #include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
 #include <sys/select.h>
+#include <sys/syscall.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -290,6 +293,9 @@ struct MotorBenchOptions {
     int right_rpm = 200;
     int dwell_ms = 50;
     int timeout_ms = 500;
+    // -1 keeps the process's inherited policy unchanged. 0 explicitly selects
+    // SCHED_OTHER; 1..99 selects SCHED_RR with that priority.
+    int sched_priority = -1;
 };
 
 struct MotorBenchSample {
@@ -304,6 +310,8 @@ struct MotorBenchSample {
     int64_t stop_m1_us = 0;
     int64_t stop_m2_us = 0;
     int64_t cycle_us = 0;
+    int sched_policy = SCHED_OTHER;
+    int sched_priority = 0;
 };
 
 bool parse_motor_options(int argc, char** argv, MotorBenchOptions* options)
@@ -334,12 +342,39 @@ bool parse_motor_options(int argc, char** argv, MotorBenchOptions* options)
             }
             if (strcmp(arg, "--dwell-ms") == 0) options->dwell_ms = value;
             else options->timeout_ms = value;
-        } else if (strcmp(arg, "--warmup") == 0 || strcmp(arg, "--repeat") == 0 ||
-                   strcmp(arg, "--csv") == 0) {
-            if (!parse_common_options(argc - i, argv + i, &options->common)) {
+        } else if (strcmp(arg, "--sched-priority") == 0) {
+            if (++i >= argc) {
+                LOGE("--sched-priority requires an integer value");
                 return false;
             }
-            break;
+            int value = 0;
+            if (!parse_nonnegative_int(argv[i], &value) || value > 99) {
+                LOGE("Invalid value for --sched-priority: %s (expected 0..99)", argv[i]);
+                return false;
+            }
+            options->sched_priority = value;
+        } else if (strcmp(arg, "--warmup") == 0 || strcmp(arg, "--repeat") == 0) {
+            if (++i >= argc) {
+                LOGE("%s requires an integer value", arg);
+                return false;
+            }
+            int value = 0;
+            if (!parse_nonnegative_int(argv[i], &value)) {
+                LOGE("Invalid value for %s: %s", arg, argv[i]);
+                return false;
+            }
+            if (strcmp(arg, "--repeat") == 0 && value == 0) {
+                LOGE("--repeat must be greater than zero");
+                return false;
+            }
+            if (strcmp(arg, "--warmup") == 0) options->common.warmup = value;
+            else options->common.repeat = value;
+        } else if (strcmp(arg, "--csv") == 0) {
+            if (++i >= argc || argv[i][0] == '\0') {
+                LOGE("--csv requires a file path");
+                return false;
+            }
+            options->common.csv_path = argv[i];
         } else {
             LOGE("Unknown bench-motor option: %s", arg);
             return false;
@@ -350,21 +385,21 @@ bool parse_motor_options(int argc, char** argv, MotorBenchOptions* options)
 
 void print_motor_usage(const char* prog)
 {
-    LOGI("  %s bench-motor <uart_dev> [--left-rpm N] [--right-rpm N] [--dwell-ms N] [--warmup N] [--repeat N] [--csv PATH]", prog);
+    LOGI("  %s bench-motor <uart_dev> [--left-rpm N] [--right-rpm N] [--dwell-ms N] [--sched-priority 0..99] [--warmup N] [--repeat N] [--csv PATH]", prog);
 }
 
 bool write_motor_csv(const char* path, const std::vector<MotorBenchSample>& samples)
 {
     FILE* f = fopen(path, "wb");
     if (!f) return false;
-    fprintf(f, "iteration,success,left_rpm,right_rpm,init_us,config_us,set_m1_us,set_m2_us,stop_m1_us,stop_m2_us,cycle_us\n");
+    fprintf(f, "iteration,success,left_rpm,right_rpm,init_us,config_us,set_m1_us,set_m2_us,stop_m1_us,stop_m2_us,cycle_us,sched_policy,sched_priority\n");
     for (const auto& s : samples) {
-        fprintf(f, "%d,%d,%d,%d,%lld,%lld,%lld,%lld,%lld,%lld,%lld\n",
+        fprintf(f, "%d,%d,%d,%d,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%d,%d\n",
                 s.iteration, s.success ? 1 : 0, s.left_rpm, s.right_rpm,
                 (long long)s.init_us, (long long)s.config_us,
                 (long long)s.set_m1_us, (long long)s.set_m2_us,
                 (long long)s.stop_m1_us, (long long)s.stop_m2_us,
-                (long long)s.cycle_us);
+                (long long)s.cycle_us, s.sched_policy, s.sched_priority);
     }
     return fclose(f) == 0;
 }
@@ -472,6 +507,43 @@ int count_arm_success(const std::vector<ArmBenchSample>& samples)
 
 } // namespace
 
+bool configure_current_scheduler(int requested_priority,
+                                 int* observed_policy,
+                                 int* observed_priority)
+{
+    if (requested_priority >= 0) {
+        const int requested_policy = requested_priority == 0 ? SCHED_OTHER : SCHED_RR;
+        struct sched_param param{};
+        param.sched_priority = requested_priority;
+        errno = 0;
+        if (syscall(SYS_sched_setscheduler, 0, requested_policy, &param) != 0) {
+            LOGE("sched_setscheduler(policy=%d priority=%d) failed: %s",
+                 requested_policy, requested_priority, strerror(errno));
+            return false;
+        }
+    }
+
+    errno = 0;
+    long policy = syscall(SYS_sched_getscheduler, 0);
+    struct sched_param param{};
+    if (policy < 0 || syscall(SYS_sched_getparam, 0, &param) != 0) {
+        LOGE("scheduler readback failed: %s", strerror(errno));
+        return false;
+    }
+    if (requested_priority >= 0) {
+        const int requested_policy = requested_priority == 0 ? SCHED_OTHER : SCHED_RR;
+        if (policy != requested_policy || param.sched_priority != requested_priority) {
+            LOGE("scheduler readback mismatch: requested=(%d,%d) observed=(%ld,%d)",
+                 requested_policy, requested_priority, policy, param.sched_priority);
+            return false;
+        }
+    }
+
+    *observed_policy = (int)policy;
+    *observed_priority = param.sched_priority;
+    return true;
+}
+
 int cmd_bench_uvc(const char* prog, int uvc_index, int option_argc, char** option_argv)
 {
     UvcBenchOptions options;
@@ -530,6 +602,14 @@ int cmd_bench_motor(const char* prog, const char* uart_dev, int option_argc, cha
         return 1;
     }
 
+    int sched_policy = SCHED_OTHER;
+    int sched_priority = 0;
+    if (!configure_current_scheduler(options.sched_priority, &sched_policy, &sched_priority)) {
+        return 1;
+    }
+    printf("BENCH_MOTOR_SCHED requested_priority=%d policy=%d priority=%d verified=1\n",
+           options.sched_priority, sched_policy, sched_priority);
+
     int fd = -1;
     if (!raw_uart::open_port(uart_dev, fd)) {
         LOGE("Failed to open motor UART: %s", uart_dev);
@@ -548,6 +628,8 @@ int cmd_bench_motor(const char* prog, const char* uart_dev, int option_argc, cha
         sample.iteration = measured ? (i - options.common.warmup + 1) : 0;
         sample.left_rpm = options.left_rpm;
         sample.right_rpm = options.right_rpm;
+        sample.sched_policy = sched_policy;
+        sample.sched_priority = sched_priority;
 
         int64_t cycle_start = perf::monotonic_us();
 

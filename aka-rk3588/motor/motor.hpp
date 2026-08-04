@@ -36,6 +36,9 @@ public:
     // 差速驱动：正值前进，负值后退，范围 [-100, 100]
     void drive(int left_speed, int right_speed);
 
+    void begin_io_trace();
+    MotorIoTrace end_io_trace();
+
 private:
     std::unique_ptr<MotorDriver> driver_;
 };

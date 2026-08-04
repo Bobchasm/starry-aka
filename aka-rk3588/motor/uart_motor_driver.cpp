@@ -4,11 +4,15 @@
 #include <cstring>
 #include <cstdint>
 #include <algorithm>
+#include <cerrno>
+#include <cstdlib>
 
 #include <fcntl.h>
 #include <unistd.h>
 #include <termios.h>
 #include <sys/select.h>
+
+#include "perf/timing.hpp"
 
 // ── Protocol constants ────────────────────────────────────────────────────────
 static const uint8_t FRAME_SOF0 = 0xAA;
@@ -39,11 +43,6 @@ static void put_be16(uint8_t* buf, uint16_t v)
     buf[1] =  v       & 0xFF;
 }
 
-static void put_be16_signed(uint8_t* buf, int16_t v)
-{
-    put_be16(buf, static_cast<uint16_t>(v));
-}
-
 // ── Constructor / Destructor ──────────────────────────────────────────────────
 UartMotorDriver::UartMotorDriver(const std::string& uart_dev,
                                  int speed_scale,
@@ -51,6 +50,12 @@ UartMotorDriver::UartMotorDriver(const std::string& uart_dev,
                                  uint16_t pwm_freq)
     : fd_(-1), speed_scale_(speed_scale), ppr_(ppr), pwm_freq_(pwm_freq)
 {
+    const char* paired_value = getenv("TENNIS_MOTOR_PAIRED_IO");
+    if (paired_value && strcmp(paired_value, "0") == 0) {
+        paired_io_ = false;
+    }
+    printf("MOTOR_UART_IO mode=%s\n", paired_io_ ? "paired" : "sequential");
+
     if (!open_uart(uart_dev)) {
         fprintf(stderr, "[UartMotorDriver] Failed to open %s\n", uart_dev.c_str());
         return;
@@ -112,9 +117,18 @@ void UartMotorDriver::close_uart()
 }
 
 // ── Frame send / recv ─────────────────────────────────────────────────────────
-void UartMotorDriver::send_frame(uint8_t cmd, const uint8_t* payload, uint8_t len)
+void UartMotorDriver::send_frame(uint8_t cmd, const uint8_t* payload, uint8_t len,
+                                 UartCommandTiming* timing)
 {
-    if (fd_ < 0) return;
+    if (timing) {
+        *timing = UartCommandTiming{};
+        timing->tx_us = perf::monotonic_us();
+        timing->expected_bytes = 5 + len;
+    }
+    if (fd_ < 0) {
+        if (timing) timing->write_errno = EBADF;
+        return;
+    }
 
     uint8_t buf[64];
     buf[0] = FRAME_SOF0;
@@ -123,53 +137,107 @@ void UartMotorDriver::send_frame(uint8_t cmd, const uint8_t* payload, uint8_t le
     buf[3] = len;
     if (len > 0 && payload) memcpy(&buf[4], payload, len);
     buf[4 + len] = calc_checksum(cmd, len, payload ? payload : (const uint8_t*)"");
-    ssize_t _w = write(fd_, buf, 5 + len);
-    (void)_w;
+    errno = 0;
+    ssize_t written = write(fd_, buf, 5 + len);
+    if (timing) {
+        timing->bytes_written = static_cast<long>(written);
+        timing->short_write = written != static_cast<ssize_t>(5 + len);
+        if (written < 0) timing->write_errno = errno;
+    }
 }
 
 bool UartMotorDriver::recv_frame(uint8_t* cmd_out, uint8_t* payload_out,
-                                  uint8_t* len_out, int timeout_ms)
+                                  uint8_t* len_out, int timeout_ms,
+                                  UartCommandTiming* timing)
 {
-    if (fd_ < 0) return false;
+    auto finish = [&](bool ok) -> bool {
+        if (timing) {
+            timing->complete_us = perf::monotonic_us();
+            if (timing->tx_us >= 0) {
+                timing->roundtrip_us = timing->complete_us - timing->tx_us;
+            }
+        }
+        return ok;
+    };
 
-    auto wait_byte = [&](uint8_t* b, int ms) -> bool {
+    if (fd_ < 0) {
+        if (timing) timing->read_errno = EBADF;
+        return finish(false);
+    }
+
+    // 1 = byte read, 0 = timeout, -1 = select/read error.
+    int wait_errno = 0;
+    auto wait_byte = [&](uint8_t* b, int ms) -> int {
         fd_set fds;
         FD_ZERO(&fds);
         FD_SET(fd_, &fds);
         struct timeval tv = { ms / 1000, (ms % 1000) * 1000 };
-        if (select(fd_ + 1, &fds, nullptr, nullptr, &tv) <= 0) return false;
-        return read(fd_, b, 1) == 1;
+        errno = 0;
+        int ready = select(fd_ + 1, &fds, nullptr, nullptr, &tv);
+        if (ready == 0) return 0;
+        if (ready < 0) {
+            wait_errno = errno;
+            return -1;
+        }
+        errno = 0;
+        ssize_t read_len = read(fd_, b, 1);
+        if (read_len == 1) return 1;
+        wait_errno = read_len < 0 ? errno : EIO;
+        return -1;
+    };
+
+    auto fail_wait = [&](int result) -> bool {
+        if (timing) {
+            if (result == 0) timing->timeout = true;
+            if (result < 0) timing->read_errno = wait_errno;
+        }
+        return finish(false);
     };
 
     // Wait for SOF
     uint8_t b;
     int deadline = timeout_ms;
     while (deadline > 0) {
-        if (!wait_byte(&b, 10)) { deadline -= 10; continue; }
+        int result = wait_byte(&b, 10);
+        if (result == 0) { deadline -= 10; continue; }
+        if (result < 0) return fail_wait(result);
         if (b != FRAME_SOF0) continue;
-        if (!wait_byte(&b, 10)) return false;
+        result = wait_byte(&b, 10);
+        if (result != 1) return fail_wait(result);
         if (b == FRAME_SOF1) break;
     }
-    if (deadline <= 0) return false;
+    if (deadline <= 0) return fail_wait(0);
 
     uint8_t cmd, len;
-    if (!wait_byte(&cmd, 50)) return false;
-    if (!wait_byte(&len, 50)) return false;
+    int result = wait_byte(&cmd, 50);
+    if (result != 1) return fail_wait(result);
+    result = wait_byte(&len, 50);
+    if (result != 1) return fail_wait(result);
 
     uint8_t payload[32] = {};
     for (uint8_t i = 0; i < len && i < sizeof(payload); i++) {
-        if (!wait_byte(&payload[i], 50)) return false;
+        result = wait_byte(&payload[i], 50);
+        if (result != 1) return fail_wait(result);
     }
 
     uint8_t chk;
-    if (!wait_byte(&chk, 50)) return false;
+    result = wait_byte(&chk, 50);
+    if (result != 1) return fail_wait(result);
 
-    if (calc_checksum(cmd, len, payload) != chk) return false;
+    if (calc_checksum(cmd, len, payload) != chk) {
+        if (timing) timing->checksum_error = true;
+        return finish(false);
+    }
 
     *cmd_out = cmd;
     *len_out = len;
     if (payload_out) memcpy(payload_out, payload, len);
-    return true;
+    if (timing) {
+        timing->response_cmd = cmd;
+        timing->ack_ok = cmd == RSP_ACK;
+        timing->nack = cmd == RSP_NACK;
+    }
+    return finish(true);
 }
 
 // ── Protocol commands ─────────────────────────────────────────────────────────
@@ -201,20 +269,54 @@ void UartMotorDriver::cmd_set_speeds(int16_t m1_rpm, int16_t m2_rpm)
     uint8_t p2[3] = { 0x01,
                       (uint8_t)((uint16_t)m2_rpm >> 8),
                       (uint8_t)((uint16_t)m2_rpm & 0xFF) };
-    send_frame(0x10, p1, 3);   // CMD_SET_SPEED M1
-    // Use 500ms timeout to match tennis.cpp do_cmd behaviour (was 80ms, too short)
+    UartCommandTiming* set_m1 = io_trace_enabled_ ? &io_trace_.set_m1 : nullptr;
+    UartCommandTiming* set_m2 = io_trace_enabled_ ? &io_trace_.set_m2 : nullptr;
     uint8_t cmd, rsp[8], len;
-    recv_frame(&cmd, rsp, &len, 500);
-
-    send_frame(0x10, p2, 3);   // CMD_SET_SPEED M2
-    recv_frame(&cmd, rsp, &len, 500);
+    if (paired_io_) {
+        // Transmit both wheel commands before waiting for either ACK. This
+        // bounds start skew by two short UART frames instead of by a delayed
+        // userspace wakeup after the first ACK. Firmware replies in request
+        // order, so attribute the two ACKs likewise.
+        send_frame(CMD_SET_SPEED, p1, 3, set_m1);
+        send_frame(CMD_SET_SPEED, p2, 3, set_m2);
+        recv_frame(&cmd, rsp, &len, 500, set_m1);
+        recv_frame(&cmd, rsp, &len, 500, set_m2);
+    } else {
+        // Runtime fallback for controller firmware that cannot accept two
+        // framed commands before the first ACK is consumed.
+        send_frame(CMD_SET_SPEED, p1, 3, set_m1);
+        recv_frame(&cmd, rsp, &len, 500, set_m1);
+        send_frame(CMD_SET_SPEED, p2, 3, set_m2);
+        recv_frame(&cmd, rsp, &len, 500, set_m2);
+    }
 }
 
 void UartMotorDriver::cmd_stop(uint8_t motor_id)
 {
-    send_frame(CMD_STOP, &motor_id, 1);
+    UartCommandTiming* timing = nullptr;
+    if (io_trace_enabled_) {
+        timing = motor_id == 0 ? &io_trace_.stop_m1 : &io_trace_.stop_m2;
+    }
+    send_frame(CMD_STOP, &motor_id, 1, timing);
     uint8_t cmd, rsp[8], len;
-    recv_frame(&cmd, rsp, &len, 500);
+    recv_frame(&cmd, rsp, &len, 500, timing);
+}
+
+void UartMotorDriver::cmd_stop_both()
+{
+    const uint8_t m1 = 0;
+    const uint8_t m2 = 1;
+    UartCommandTiming* stop_m1 = io_trace_enabled_ ? &io_trace_.stop_m1 : nullptr;
+    UartCommandTiming* stop_m2 = io_trace_enabled_ ? &io_trace_.stop_m2 : nullptr;
+
+    // Send both STOP frames first. Even if reading an ACK is delayed by UVC or
+    // NPU load, both stop requests have already reached the controller.
+    send_frame(CMD_STOP, &m1, 1, stop_m1);
+    send_frame(CMD_STOP, &m2, 1, stop_m2);
+
+    uint8_t cmd, rsp[8], len;
+    recv_frame(&cmd, rsp, &len, 500, stop_m1);
+    recv_frame(&cmd, rsp, &len, 500, stop_m2);
 }
 
 void UartMotorDriver::cmd_brake(uint8_t motor_id)
@@ -249,6 +351,22 @@ void UartMotorDriver::brake()
 
 void UartMotorDriver::standby()
 {
-    cmd_stop(0);
-    cmd_stop(1);
+    if (paired_io_) {
+        cmd_stop_both();
+    } else {
+        cmd_stop(0);
+        cmd_stop(1);
+    }
+}
+
+void UartMotorDriver::begin_io_trace()
+{
+    io_trace_ = MotorIoTrace{};
+    io_trace_enabled_ = true;
+}
+
+MotorIoTrace UartMotorDriver::end_io_trace()
+{
+    io_trace_enabled_ = false;
+    return io_trace_;
 }

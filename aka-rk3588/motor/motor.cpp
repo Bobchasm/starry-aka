@@ -55,3 +55,13 @@ void Motor::drive(int left_speed, int right_speed)
 {
     driver_->drive(left_speed, right_speed);
 }
+
+void Motor::begin_io_trace()
+{
+    driver_->begin_io_trace();
+}
+
+MotorIoTrace Motor::end_io_trace()
+{
+    return driver_->end_io_trace();
+}

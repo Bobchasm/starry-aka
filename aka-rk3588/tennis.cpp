@@ -39,6 +39,7 @@
 #include "detect/detect.hpp"
 #include "perf/bench_image.hpp"
 #include "perf/hardware_bench.hpp"
+#include "perf/live_drive_trace.hpp"
 
 // ── Build-time tunables ───────────────────────────────────────────────────────
 #define ENABLE_DRAW_BBOX  0
@@ -387,16 +388,21 @@ struct RobotState {
     int         no_ball_count    = 0;
 };
 
-static void handle_no_valid_target(RobotState& robot, Motor& motor, const char* reason)
+static void handle_no_valid_target(RobotState& robot,
+                                   Motor& motor,
+                                   LiveDriveTrace& trace,
+                                   LiveDriveObservation observation,
+                                   const char* reason)
 {
     robot.status = STATUS_SEARCH;
+    observation.state_after = status_name(robot.status);
     robot.grab_confirm_count = 0;
     robot.no_ball_count++;
 
     if (robot.no_ball_count <= LOST_HOLD_FRAMES) {
         LOGD("[SEARCH] %s; hold for reacquire %d/%d",
              reason, robot.no_ball_count, LOST_HOLD_FRAMES);
-        motor.standby();
+        trace.run_stop(motor, observation, "search_hold");
         return;
     }
 
@@ -406,9 +412,9 @@ static void handle_no_valid_target(RobotState& robot, Motor& motor, const char* 
     //   - 也不持续猛转；
     //   - 每帧只给一个很短的左转脉冲，下一帧再看有没有重新看到球。
     LOGD("[SEARCH] %s; pulsed left sweep frame=%d", reason, search_frame);
-    motor.drive(-SEARCH_SPEED, SEARCH_SPEED);
-    usleep(SEARCH_PULSE_US);
-    motor.standby();
+    trace.run_pulse(motor, observation, "search_left",
+                    -SEARCH_SPEED, SEARCH_SPEED, SEARCH_PULSE_US);
+    if (trace.stop_requested()) return;
     usleep(NO_BALL_SLEEP_US);
 }
 
@@ -970,6 +976,43 @@ static int cmd_test_arm(const char* arm_dev, const char* action)
     return ok ? 0 : 1;
 }
 
+static bool configure_live_motor_scheduler_from_env(int* motor_sched_priority)
+{
+    *motor_sched_priority = -1;
+    const char* value = getenv("TENNIS_SCHED_PRIORITY");
+    if (value == nullptr || value[0] == '\0') return true;
+
+    char* end = nullptr;
+    errno = 0;
+    long priority = strtol(value, &end, 10);
+    if (errno != 0 || end == value || *end != '\0' || priority < 0 || priority > 99) {
+        LOGE("Invalid TENNIS_SCHED_PRIORITY=%s (expected 0..99)", value);
+        return false;
+    }
+
+    // Verify the requested policy now, then restore SCHED_OTHER before UVC and
+    // RKNN create worker threads. Only motor action windows are elevated later.
+    int elevated_policy = 0;
+    int elevated_priority = 0;
+    if (!configure_current_scheduler((int)priority,
+                                     &elevated_policy,
+                                     &elevated_priority)) {
+        return false;
+    }
+    int idle_policy = 0;
+    int idle_priority = 0;
+    if (!configure_current_scheduler(0, &idle_policy, &idle_priority)) {
+        return false;
+    }
+
+    *motor_sched_priority = (int)priority;
+    printf("LIVE_MOTOR_SCHED requested_priority=%ld action_policy=%d action_priority=%d "
+           "idle_policy=%d idle_priority=%d scope=action-window verified=1\n",
+           priority, elevated_policy, elevated_priority,
+           idle_policy, idle_priority);
+    return true;
+}
+
 // ── Usage ─────────────────────────────────────────────────────────────────────
 static void usage(const char* prog) {
     LOGI("Usage:");
@@ -980,6 +1023,7 @@ static void usage(const char* prog) {
     LOGI("  arm_uart_dev default: /dev/ttyS3");
     LOGI("  config default: /home/orangepi/starry/app/tennis.conf");
     LOGI("  override config: TENNIS_CONFIG=/path/to/tennis.conf %s ...", prog);
+    LOGI("  motor-action scheduler: TENNIS_SCHED_PRIORITY=0..99 %s ...", prog);
     LOGI("");
     LOGI("  %s test-uvc [uvc_device_index] [output.jpg]", prog);
     LOGI("  %s test-yolo <model.rknn> [uvc_index] [capture.jpg] [result.jpg]", prog);
@@ -987,7 +1031,7 @@ static void usage(const char* prog) {
     LOGI("  %s bench-image <model.rknn> <image.jpg> [--warmup N] [--repeat N] [--mode inference|end-to-end] [--csv PATH] [--output-mode fp32|fp16|auto] [--npu-cores auto|0|1|2|0_1|0_1_2|all]", prog);
     LOGI("  %s bench-dir <model.rknn> <image_dir>   [--warmup N] [--repeat N] [--mode inference|end-to-end] [--csv PATH] [--output-mode fp32|fp16|auto] [--npu-cores auto|0|1|2|0_1|0_1_2|all]", prog);
     LOGI("  %s bench-uvc [uvc_device_index] [--warmup N] [--repeat N] [--timeout-ms N] [--csv PATH]", prog);
-    LOGI("  %s bench-motor <uart_dev> [--left-rpm N] [--right-rpm N] [--dwell-ms N] [--warmup N] [--repeat N] [--csv PATH]", prog);
+    LOGI("  %s bench-motor <uart_dev> [--left-rpm N] [--right-rpm N] [--dwell-ms N] [--sched-priority 0..99] [--warmup N] [--repeat N] [--csv PATH]", prog);
     LOGI("  %s bench-arm <arm_uart_dev> [origin|pick|put|open_gripper|close_gripper] [--warmup N] [--repeat N] [--csv PATH]", prog);
     LOGI("  %s test-motor [uart_dev] [m1=<rpm>] [m2=<rpm>]", prog);
     LOGI("      -- no m1/m2: run auto sequence");
@@ -1081,6 +1125,18 @@ int main(int argc, char** argv)
     int         uvc_index   = (argc >= 4) ? atoi(argv[3]) : 0;
     const char* arm_dev     = (argc >= 5) ? argv[4] : "/dev/ttyS3";
 
+    // Verify the requested motor priority, then return to SCHED_OTHER before
+    // camera/runtime workers are created. LiveDriveTrace raises only the
+    // SET/sleep/STOP action window, so perception remains lower priority.
+    int motor_sched_priority = -1;
+    if (!configure_live_motor_scheduler_from_env(&motor_sched_priority)) return 1;
+
+    LiveDriveTrace live_trace(motor_sched_priority);
+    if (live_trace.stop_requested()) {
+        LOGE("Live-drive trace auto-stop initialization failed");
+        return 1;
+    }
+
     signal(SIGINT,  signal_handler);
     signal(SIGTERM, signal_handler);
 
@@ -1137,10 +1193,11 @@ int main(int argc, char** argv)
     long total_us   = 0;
     int  frame_cnt  = 0;
 
-    while (true) {
+    while (!live_trace.stop_requested()) {
         struct timeval t_start, t_end;
         gettimeofday(&t_start, nullptr);
         frame_idx++;
+        int64_t trace_frame_start_us = live_trace.frame_start_us();
 
         // 1. Grab MJPEG frame
         int jpeg_len = capture.getFrame(mjpeg_buf, MJPEG_BUF, CAPTURE_TIMEOUT_MS);
@@ -1227,6 +1284,12 @@ int main(int argc, char** argv)
         //   [PRE_GRAB]  近距离对准/抓取确认。
         //   [GRAB]      机械臂抓取。
         //   [SEARCH]    没看到球时的搜索。
+        RobotStatus frame_state_before = robot.status;
+        LiveDriveObservation observation;
+        observation.frame_id = frame_idx;
+        observation.frame_start_us = trace_frame_start_us;
+        observation.state_before = status_name(frame_state_before);
+        observation.state_after = status_name(robot.status);
         const int track_aim_center = FRAME_WIDTH / 2;
         const int grab_aim_center = FRAME_WIDTH / 2 + CAMERA_TO_GRIPPER_OFFSET_PX;
 
@@ -1262,6 +1325,10 @@ int main(int argc, char** argv)
 
             robot.area_ratio = area_ratio;
             robot.ball_cx    = ball_cx;
+            observation.ball_cx = ball_cx;
+            observation.ball_bottom_y = ball_bottom_y;
+            observation.area_ratio = area_ratio;
+            observation.confidence = dets[best].score;
 
             // 这条日志是调状态机最重要的观测点：
             //   area 越大，球越近；
@@ -1281,7 +1348,8 @@ int main(int argc, char** argv)
                 // 同时仍然执行 SEARCH，让车继续主动找真正的球。
                 LOGD("[FILTER] ignore low-conf detection conf=%.3f need=%.3f area=%.3f bottom_y=%d cx=%d",
                      dets[best].score, TRACK_CONF_THRESH, area_ratio, ball_bottom_y, ball_cx);
-                handle_no_valid_target(robot, motor, "low-conf only");
+                handle_no_valid_target(robot, motor, live_trace, observation,
+                                       "low-conf only");
                 continue;
             }
 
@@ -1293,7 +1361,8 @@ int main(int argc, char** argv)
                 robot.status = STATUS_SEARCH;
                 LOGD("[FILTER] ignore tiny detection area=%.4f need=%.4f conf=%.3f cx=%d bottom_y=%d",
                      area_ratio, TRACK_MIN_AREA, dets[best].score, ball_cx, ball_bottom_y);
-                handle_no_valid_target(robot, motor, "tiny detection only");
+                handle_no_valid_target(robot, motor, live_trace, observation,
+                                       "tiny detection only");
                 continue;
             }
 
@@ -1367,7 +1436,9 @@ int main(int argc, char** argv)
                 LOGD("[PRE_GRAB] confirm %d/%d area=%.3f bottom_y=%d cx=%d grab_offset=%d conf=%.3f",
                      robot.grab_confirm_count, GRAB_CONFIRM_THRESHOLD,
                      area_ratio, ball_bottom_y, ball_cx, grab_offset, dets[best].score);
-                motor.standby();
+                observation.state_after = status_name(robot.status);
+                live_trace.run_stop(motor, observation, "pre_grab_hold");
+                if (live_trace.stop_requested()) break;
 
                 if (robot.grab_confirm_count >= GRAB_CONFIRM_THRESHOLD) {
                     // 满足连续确认，正式进入抓取。
@@ -1375,7 +1446,9 @@ int main(int argc, char** argv)
                     // 从这里开始，底盘必须保持停止，让机械臂动作在相对稳定的位置执行。
                     // 机械臂 pick 的具体角度在 arm/arm_controller.cpp 顶部调。
                     robot.status = STATUS_GRAB;
-                    motor.standby();
+                    observation.state_after = status_name(robot.status);
+                    live_trace.run_stop(motor, observation, "grab_hold");
+                    if (live_trace.stop_requested()) break;
 
                     // 抓取前固定补偿。
                     //
@@ -1384,11 +1457,14 @@ int main(int argc, char** argv)
                     // CAMERA_TO_GRIPPER_OFFSET_PX 还调不回来时，再打开这个补偿。
                     for (int i = 0; i < GRAB_LEFT_TURN_COUNT; i++) {
                         LOGD("[GRAB] Left turn compensation %d/%d", i + 1, GRAB_LEFT_TURN_COUNT);
-                        motor.drive(-GRAB_LEFT_TURN_SPEED, GRAB_LEFT_TURN_SPEED);
-                        usleep(GRAB_LEFT_TURN_US);
-                        motor.standby();
+                        live_trace.run_pulse(motor, observation, "grab_compensate_left",
+                                             -GRAB_LEFT_TURN_SPEED,
+                                             GRAB_LEFT_TURN_SPEED,
+                                             GRAB_LEFT_TURN_US);
+                        if (live_trace.stop_requested()) break;
                         usleep(100 * 1000);
                     }
+                    if (live_trace.stop_requested()) break;
 
                     // 执行机械臂抓球序列：
                     //   open gripper -> 下探 -> close gripper -> 抬起
@@ -1409,7 +1485,8 @@ int main(int argc, char** argv)
                     // 后续如果要“抓到后放入框里”，可以在这里接 put 或运输状态。
                     robot.status = STATUS_RECOVER;
                     robot.grab_confirm_count = 0;
-                    motor.standby();
+                    observation.state_after = status_name(robot.status);
+                    live_trace.run_stop(motor, observation, "recover_hold");
                     usleep(POST_GRAB_PAUSE_US);
                 }
 
@@ -1423,7 +1500,8 @@ int main(int argc, char** argv)
                 LOGD("[PRE_GRAB] low confidence hold conf=%.3f need=%.3f area=%.3f bottom_y=%d cx=%d grab_offset=%d",
                      dets[best].score, ACTION_CONF_THRESH,
                      area_ratio, ball_bottom_y, ball_cx, grab_offset);
-                motor.standby();
+                observation.state_after = status_name(robot.status);
+                live_trace.run_stop(motor, observation, "low_confidence_hold");
 
             } else if (distance_ready && !grab_centered) {
                 // 距离和大小已经合适，但横向没对准。
@@ -1435,13 +1513,16 @@ int main(int argc, char** argv)
                 LOGD("[ALIGN] close area=%.3f bottom_y=%d cx=%d grab_offset=%d pulse=%dms conf=%.3f",
                      area_ratio, ball_bottom_y, ball_cx, grab_offset,
                      CLOSE_ALIGN_PULSE_US / 1000, dets[best].score);
+                observation.state_after = status_name(robot.status);
                 if (grab_offset < 0) {
-                    motor.drive(-CLOSE_ALIGN_SPEED, CLOSE_ALIGN_SPEED);
+                    live_trace.run_pulse(motor, observation, "close_align_left",
+                                         -CLOSE_ALIGN_SPEED, CLOSE_ALIGN_SPEED,
+                                         CLOSE_ALIGN_PULSE_US);
                 } else {
-                    motor.drive(CLOSE_ALIGN_SPEED, -CLOSE_ALIGN_SPEED);
+                    live_trace.run_pulse(motor, observation, "close_align_right",
+                                         CLOSE_ALIGN_SPEED, -CLOSE_ALIGN_SPEED,
+                                         CLOSE_ALIGN_PULSE_US);
                 }
-                usleep(CLOSE_ALIGN_PULSE_US);
-                motor.standby();
 
             } else {
                 // 远距离追踪分支。
@@ -1455,6 +1536,7 @@ int main(int argc, char** argv)
                 //   左转：左轮慢，右轮快；
                 //   右转：左轮快，右轮慢。
                 robot.status = STATUS_TRACK;
+                observation.state_after = status_name(robot.status);
                 robot.grab_confirm_count = 0;
 
                 int turn_pulse_us = std::max(TURN_PULSE_MIN,
@@ -1471,20 +1553,23 @@ int main(int argc, char** argv)
                         LOGD("[TRACK] near forward nudge area=%.3f bottom_y=%d cx=%d grab_offset=%d pulse=%dms speed=%d conf=%.3f",
                              area_ratio, ball_bottom_y, ball_cx, grab_offset,
                              near_forward_pulse_us / 1000, near_forward_speed, dets[best].score);
-                        motor.forward(near_forward_speed);
-                        usleep(near_forward_pulse_us);
+                        live_trace.run_pulse(motor, observation, "near_forward",
+                                             near_forward_speed, near_forward_speed,
+                                             near_forward_pulse_us);
                     } else {
                         LOGD("[TRACK] near small-align area=%.3f bottom_y=%d cx=%d grab_offset=%d pulse=%dms speed=%d conf=%.3f",
                              area_ratio, ball_bottom_y, ball_cx, grab_offset,
                              CLOSE_ALIGN_PULSE_US / 1000, CLOSE_ALIGN_SPEED, dets[best].score);
                         if (grab_offset < 0) {
-                            motor.drive(-CLOSE_ALIGN_SPEED, CLOSE_ALIGN_SPEED);
+                            live_trace.run_pulse(motor, observation, "near_align_left",
+                                                 -CLOSE_ALIGN_SPEED, CLOSE_ALIGN_SPEED,
+                                                 CLOSE_ALIGN_PULSE_US);
                         } else {
-                            motor.drive(CLOSE_ALIGN_SPEED, -CLOSE_ALIGN_SPEED);
+                            live_trace.run_pulse(motor, observation, "near_align_right",
+                                                 CLOSE_ALIGN_SPEED, -CLOSE_ALIGN_SPEED,
+                                                 CLOSE_ALIGN_PULSE_US);
                         }
-                        usleep(CLOSE_ALIGN_PULSE_US);
                     }
-                    motor.standby();
                 } else if (centered) {
                     // 横向对准后，根据球的远近决定前进速度和脉冲时间：
                     //   - 远：速度更接近 CHASE_SPEED，脉冲更接近 FORWARD_PULSE_US；
@@ -1502,9 +1587,9 @@ int main(int argc, char** argv)
                     LOGD("[TRACK] forward distance-pulse area=%.3f bottom_y=%d cx=%d approach=%.2f pulse=%dms speed=%d conf=%.3f",
                          area_ratio, ball_bottom_y, ball_cx, approach,
                          forward_pulse_us / 1000, forward_speed, dets[best].score);
-                    motor.forward(forward_speed);
-                    usleep(forward_pulse_us);
-                    motor.standby();
+                    live_trace.run_pulse(motor, observation, "forward",
+                                         forward_speed, forward_speed,
+                                         forward_pulse_us);
                 } else if (abs_track_offset <= TRACK_SOFT_MARGIN) {
                     // 中距离方向修正：
                     // 球还没正对时只原地转向，不向前走。等下一帧进入
@@ -1521,15 +1606,17 @@ int main(int argc, char** argv)
                         LOGD("[TRACK] aim left area=%.3f bottom_y=%d cx=%d track_offset=%d approach=%.2f pulse=%dms speed=%d conf=%.3f",
                              area_ratio, ball_bottom_y, ball_cx, track_offset,
                              approach, aim_turn_pulse_us / 1000, aim_turn_speed, dets[best].score);
-                        motor.drive(-aim_turn_speed, aim_turn_speed);
+                        live_trace.run_pulse(motor, observation, "aim_left",
+                                             -aim_turn_speed, aim_turn_speed,
+                                             aim_turn_pulse_us);
                     } else {
                         LOGD("[TRACK] aim right area=%.3f bottom_y=%d cx=%d track_offset=%d approach=%.2f pulse=%dms speed=%d conf=%.3f",
                              area_ratio, ball_bottom_y, ball_cx, track_offset,
                              approach, aim_turn_pulse_us / 1000, aim_turn_speed, dets[best].score);
-                        motor.drive(aim_turn_speed, -aim_turn_speed);
+                        live_trace.run_pulse(motor, observation, "aim_right",
+                                             aim_turn_speed, -aim_turn_speed,
+                                             aim_turn_pulse_us);
                     }
-                    usleep(aim_turn_pulse_us);
-                    motor.standby();
                 } else {
                     // 偏得比较厉害时，再用老式原地短脉冲转向。
                     // 这里只给短一下，避免像连续转向那样过激。
@@ -1537,15 +1624,17 @@ int main(int argc, char** argv)
                         LOGD("[TRACK] turn left area=%.3f bottom_y=%d cx=%d track_offset=%d pulse=%dms speed=%d conf=%.3f",
                              area_ratio, ball_bottom_y, ball_cx, track_offset,
                              turn_pulse_us / 1000, TURN_SPEED, dets[best].score);
-                        motor.drive(-TURN_SPEED, TURN_SPEED);
+                        live_trace.run_pulse(motor, observation, "turn_left",
+                                             -TURN_SPEED, TURN_SPEED,
+                                             turn_pulse_us);
                     } else {
                         LOGD("[TRACK] turn right area=%.3f bottom_y=%d cx=%d track_offset=%d pulse=%dms speed=%d conf=%.3f",
                              area_ratio, ball_bottom_y, ball_cx, track_offset,
                              turn_pulse_us / 1000, TURN_SPEED, dets[best].score);
-                        motor.drive(TURN_SPEED, -TURN_SPEED);
+                        live_trace.run_pulse(motor, observation, "turn_right",
+                                             TURN_SPEED, -TURN_SPEED,
+                                             turn_pulse_us);
                     }
-                    usleep(turn_pulse_us);
-                    motor.standby();
                 }
             }
 
@@ -1560,7 +1649,8 @@ int main(int argc, char** argv)
             //
             // 策略：不要高速乱转，而是低速左右交替扫视。
             // 每次只转 SEARCH_PULSE_US，然后停一下，等待下一帧检测结果。
-            handle_no_valid_target(robot, motor, "no ball");
+            handle_no_valid_target(robot, motor, live_trace, observation,
+                                   "no ball");
         }
 
         // FPS — only print when a ball is detected
@@ -1575,6 +1665,10 @@ int main(int argc, char** argv)
                    1e6f * frame_cnt / total_us,
                    frame_us / 1000.0f);
         }
+    }
+
+    if (live_trace.stop_requested()) {
+        LOGI("[live-trace] automatic stop complete");
     }
 
     free(mjpeg_buf);

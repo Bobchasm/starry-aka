@@ -335,6 +335,7 @@ sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis bench-mo
   --left-rpm 200 \
   --right-rpm 200 \
   --dwell-ms 50 \
+  --sched-priority 0 \
   --warmup 5 \
   --repeat 100 \
   --csv "result/bench-motor_${TS}.csv"
@@ -349,6 +350,8 @@ sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis bench-mo
 | `--left-rpm N` | 左轮目标 RPM，允许负值 |
 | `--right-rpm N` | 右轮目标 RPM，允许负值 |
 | `--dwell-ms N` | 发送速度命令后保持的毫秒数 |
+| `--sched-priority 0` | 显式使用 `SCHED_OTHER 0`，作为调度 A/B 基线 |
+| `--sched-priority 1..99` | 使用对应优先级的 `SCHED_RR`；数值越大优先级越高，需 root 或 `CAP_SYS_NICE` |
 | `--warmup N` | 预热轮数，不计入统计 |
 | `--repeat N` | 正式统计轮数 |
 | `--csv PATH` | 保存逐轮 CSV 数据 |
@@ -364,8 +367,11 @@ CSV 字段：
 | `stop_m1_us` | 停止左轮命令到 ACK 的往返时间 |
 | `stop_m2_us` | 停止右轮命令到 ACK 的往返时间 |
 | `cycle_us` | 一轮完整控制周期总时间 |
+| `sched_policy` | 实际回读的调度策略；Linux/Starry 中 `0` 为 `SCHED_OTHER`，`2` 为 `SCHED_RR` |
+| `sched_priority` | 实际回读的调度优先级 |
 
-适用场景：对比 Linux 和 Starry 的底盘控制回路时，重点看 `cycle_us`、`set_m1_us`、`set_m2_us`。如果 Starry 侧控制更抖、更慢，这几个字段会直接反映出来。
+不指定 `--sched-priority` 时继承启动进程原有调度策略，保持旧版本行为。程序设置后会立即通过原始 syscall 回读校验；终端出现
+`BENCH_MOTOR_SCHED ... verified=1` 才说明设置真正生效。对比 Linux 和 Starry 的底盘控制回路时，重点看 `cycle_us`、`set_m1_us`、`set_m2_us`。
 
 ## 机械臂时序 Benchmark：`bench-arm`
 
@@ -587,6 +593,68 @@ sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis test-arm
 
 ```bash
 sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis tennis.rknn /dev/ttyS6 0 /dev/ttyS3
+```
+
+只在底盘动作窗口使用固定 RR 50 运行同一个完整流程：
+
+```bash
+sudo env \
+  LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib \
+  TENNIS_SCHED_PRIORITY=50 \
+  ./tennis tennis.rknn /dev/ttyS6 0 /dev/ttyS3
+```
+
+启动时必须出现 `LIVE_MOTOR_SCHED requested_priority=50 action_policy=2 action_priority=50 idle_policy=0 idle_priority=0 scope=action-window verified=1`。
+程序在创建 UVC/RKNN 工作线程前恢复为 `SCHED_OTHER 0`，只在每次底盘的
+`SET → pulse sleep → STOP` 窗口把当前控制线程提升到 RR 50，动作结束后立即恢复普通优先级。
+不设置 `TENNIS_SCHED_PRIORITY` 时完全保持原调度行为。首次测试应将轮子悬空，并准备随时按 `Ctrl-C`。
+
+UART 底盘驱动会先连续发送两轮的 SET，再按请求顺序读取两个 ACK；停止时也先连续发送两轮的 STOP，再读取 ACK。这样 ACK 唤醒即使出现长尾，也不会继续扩大左右轮启动/停止时差。
+启动日志中的 `MOTOR_UART_IO mode=paired` 用于确认该路径已启用。若板上控制器固件不接受连续帧并出现 ACK/动作错误，可在同一二进制上临时设置 `TENNIS_MOTOR_PAIRED_IO=0` 回退为旧的逐轮发送、逐轮等待方式。
+
+脉冲截止时间从开始发送 SET 时计算。SET/ACK 已消耗的时间会从后续 sleep 中扣除；如果 ACK 等待已经超过请求脉冲，程序不再额外睡满一次，而是立即发送 STOP。这样串口唤醒长尾不会被无条件叠加到请求动作时长上。
+
+### Live-drive 动作时序诊断
+
+需要判断“单次动作持续过久”还是“慢视觉反馈连续发出多个动作”时，通过环境变量启用动作 CSV：
+
+```bash
+mkdir -p result
+sudo env \
+  LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib \
+  TENNIS_TRACE_CSV=result/trace-starry.csv \
+  TENNIS_TRACE_MAX_ACTIONS=100 \
+  TENNIS_TRACE_STOP_AFTER_MAX=1 \
+  ./tennis tennis.rknn /dev/ttyS6 0 /dev/ttyS3
+```
+
+`TENNIS_TRACE_CSV` 未设置时不会打开文件或读取单调时钟，主流程继续使用原有控制参数和动作顺序。`TENNIS_TRACE_MAX_ACTIONS` 设置记录上限；同时设置 `TENNIS_TRACE_STOP_AFTER_MAX=1` 时，达到上限后底盘会再次执行 STOP，程序自动退出并刷新 CSV。不设置该变量时仍保持原行为：只停止记录，机器人继续运行。
+
+诊断必须在正常的单进程主流程中进行，不要同时启动 `bench-uvc`、`bench-image`、`bench-motor` 或第二个 `tennis`。首次测试应将轮子悬空。
+
+重点字段：
+
+| 字段 | 含义 |
+| --- | --- |
+| `frame_id` / `action_id` | 区分同一帧内的逻辑动作和相邻帧重复动作 |
+| `requested_pulse_us` | 状态机请求的运动脉冲 |
+| `actual_sleep_us` | 扣除 SET/ACK 开销后真正执行的剩余休眠时间；可能小于请求脉冲 |
+| `pulse_overshoot_us` | 两轮主机侧活动时间的较大值减去请求脉冲；正数表示动作仍超时 |
+| `set_m1_us` / `set_m2_us` | 两条启动命令各自的发送到响应时间 |
+| `stop_m1_us` / `stop_m2_us` | 两条停止命令各自的发送到响应时间 |
+| `m1_active_host_us` / `m2_active_host_us` | 对应电机从 SET 发送到 STOP 发送的主机侧活动时间 |
+| `*_ack` / `*_nack` / `*_timeout` | 每条 UART 命令的响应结果 |
+| `*_bytes_written` / `*_short_write` / `*_write_errno` | 非阻塞 UART 写入是否完整以及错误码 |
+| `*_read_errno` | UART 响应等待期间的 `select/read` 错误码 |
+| `actuation_total_us` | 从调用启动命令到两条停止命令返回的总时间，不含 CSV 写入 |
+| `frame_total_us` | 本帧从开始取图到该动作结束的时间，使用单调时钟 |
+
+如果相邻 `frame_id` 出现多个同方向 `action_id`，但 `m1_active_host_us/m2_active_host_us` 接近请求脉冲，说明主要是慢反馈下的重复决策。如果只有一个动作但活动时间或 `actual_sleep_us` 明显放大，则继续检查 StarryOS 的定时器唤醒、UART ACK 等待和单核调度。
+
+Linux 与 Starry 对比前应确认输入文件相同：
+
+```bash
+sha256sum tennis tennis.rknn tennis.conf
 ```
 
 参数：
