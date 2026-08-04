@@ -15,7 +15,7 @@ YOLOV8_ROOT="${YOLOV8_ROOT:-${SCRIPT_DIR}/../yolov8}"
 APP_DIR="${APP_DIR:-/home/orangepi/starry/app}"
 
 # ── Defaults ──────────────────────────────────────────────────────────────────
-BUILD_TYPE=Debug
+BUILD_TYPE="${BUILD_TYPE:-Release}"
 LOG_LEVEL="${1:-INFO}"
 GCC_COMPILER=${GCC_COMPILER:-aarch64-linux-gnu}
 CLEAN=ON

@@ -57,10 +57,6 @@ if(NATIVE_BUILD)
   set(LIBRGA_INCLUDES     ${YOLOV8_ROOT}/3rdparty/librga/include)  # headers still needed for im2d.h
   add_definitions(-DDISABLE_RGA)
 
-  # tennis.rknn is a single-class model (tennis ball only): output=[1,5,N]
-  # Override the default COCO 80-class value so postprocess parses correctly.
-  add_definitions(-DOBJ_CLASS_NUM=1)
-
   # libsndfile: needed by audio_utils.c header inclusion
   pkg_check_modules(LIBSNDFILE REQUIRED sndfile)
   set(LIBSNDFILE          ${LIBSNDFILE_LIBRARIES})
@@ -84,7 +80,7 @@ if(NATIVE_BUILD)
       arm/arm_controller.cpp arm/zp10s_arm_driver.cpp
       capture/uvc_capture.cpp capture/image_decode.cpp
       detect/detect.cpp detect/options.cpp detect/fp16.cpp
-      perf/timing.cpp perf/bench_image.cpp perf/hardware_bench.cpp
+      perf/timing.cpp perf/bench_image.cpp perf/hardware_bench.cpp perf/live_drive_trace.cpp
       ${RKNPU2_SRC}
   )
 
@@ -104,6 +100,15 @@ else()
   add_subdirectory(${YOLOV8_ROOT}/utils    utils.out)
 
   set(LIBJPEG_DIR ${YOLOV8_ROOT}/3rdparty/jpeg_turbo)
+  set(RUNTIME_LIB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../tgoskits/app/runtime_lib"
+      CACHE PATH "Directory containing the deployed aarch64 runtime libraries")
+
+  foreach(RUNTIME_LIB librknnrt.so libuvc.so.0 libusb-1.0.so.0 libturbojpeg.so.0)
+    if(NOT EXISTS "${RUNTIME_LIB_DIR}/${RUNTIME_LIB}")
+      message(FATAL_ERROR
+          "Missing aarch64 runtime library: ${RUNTIME_LIB_DIR}/${RUNTIME_LIB}")
+    endif()
+  endforeach()
 
   include_directories(
       ${CMAKE_CURRENT_SOURCE_DIR}
@@ -121,49 +126,33 @@ else()
       arm/arm_controller.cpp arm/zp10s_arm_driver.cpp
       capture/uvc_capture.cpp capture/image_decode.cpp
       detect/detect.cpp detect/options.cpp detect/fp16.cpp
-      perf/timing.cpp perf/bench_image.cpp perf/hardware_bench.cpp
+      perf/timing.cpp perf/bench_image.cpp perf/hardware_bench.cpp perf/live_drive_trace.cpp
       ${RKNPU2_SRC}
   )
 
-  # Generate empty stub .so so the linker can resolve -luvc etc.
-  foreach(STUBLIB uvc usb-1.0 turbojpeg)
-      if(STUBLIB STREQUAL "uvc")
-          set(STUB_SONAME "libuvc.so.0")
-      elseif(STUBLIB STREQUAL "usb-1.0")
-          set(STUB_SONAME "libusb-1.0.so.0")
-      else()
-          set(STUB_SONAME "libturbojpeg.so.0")
-      endif()
-      set(STUB_SRC ${CMAKE_CURRENT_BINARY_DIR}/stub_${STUBLIB}.c)
-      set(STUB_SO  ${CMAKE_CURRENT_BINARY_DIR}/lib${STUBLIB}.so)
-      file(WRITE ${STUB_SRC} "/* stub */\n")
-      add_custom_command(
-          OUTPUT  ${STUB_SO}
-          COMMAND ${CMAKE_C_COMPILER} -shared -fPIC
-                  -Wl,-soname,${STUB_SONAME} -o ${STUB_SO} ${STUB_SRC}
-          DEPENDS ${STUB_SRC}
-          COMMENT "Generating stub lib${STUBLIB}.so"
-      )
-      list(APPEND STUB_SO_LIST ${STUB_SO})
-  endforeach()
-  add_custom_target(stub_libs ALL DEPENDS ${STUB_SO_LIST})
-  add_dependencies(tennis stub_libs)
-
   target_link_options(tennis PRIVATE
       -Wl,--allow-shlib-undefined
-      -Wl,--unresolved-symbols=ignore-all
-      -L${CMAKE_CURRENT_BINARY_DIR}
   )
 
   target_link_libraries(tennis
       imageutils fileutils imagedrawing
-      ${LIBRKNNRT}
+      ${RUNTIME_LIB_DIR}/librknnrt.so
       -Wl,--no-as-needed
-      -luvc -lusb-1.0 -lturbojpeg
+      ${RUNTIME_LIB_DIR}/libuvc.so.0
+      ${RUNTIME_LIB_DIR}/libusb-1.0.so.0
+      ${RUNTIME_LIB_DIR}/libturbojpeg.so.0
       -Wl,--as-needed
       -lpthread -ldl -lm
   )
 endif()
+
+# tennis.rknn is a single-class model (tennis ball only): output=[1,5,N].
+# Rockchip's postprocess.h defines OBJ_CLASS_NUM unconditionally, so a plain
+# -DOBJ_CLASS_NUM=1 is overwritten. Force-include our model configuration after
+# loading the upstream declarations to keep native and cross builds identical.
+target_compile_options(tennis PRIVATE
+    -include ${CMAKE_CURRENT_SOURCE_DIR}/detect/yolov8_model_config.hpp
+)
 
 set_target_properties(tennis PROPERTIES
     BUILD_WITH_INSTALL_RPATH TRUE
