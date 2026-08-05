@@ -12,6 +12,7 @@ struct UvcFrameMeta {
     int64_t callback_interval_us = -1;
     uint64_t sequence = 0;
     uint64_t overwritten_total = 0;
+    uint64_t dropped_invalid_total = 0;
 };
 
 // UVC camera capture wrapper.
@@ -71,6 +72,7 @@ private:
     uint64_t pending_sequence_ = 0;
     uint64_t callback_count_ = 0;
     uint64_t overwritten_total_ = 0;
+    uint64_t dropped_invalid_total_ = 0;
     bool frame_metadata_enabled_ = false;
 };
 

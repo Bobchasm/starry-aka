@@ -149,11 +149,17 @@ else()
 endif()
 
 # tennis.rknn is a single-class model (tennis ball only): output=[1,5,N].
-# Rockchip's postprocess.h defines OBJ_CLASS_NUM unconditionally, so a plain
-# -DOBJ_CLASS_NUM=1 is overwritten. Force-include our model configuration after
-# loading the upstream declarations to keep native and cross builds identical.
-target_compile_options(tennis PRIVATE
-    -include ${CMAKE_CURRENT_SOURCE_DIR}/detect/yolov8_model_config.hpp
+# Keep the Rockchip OBJ_CLASS_NUM override scoped to YOLO-related translation
+# units. Applying it target-wide also injects yolov8.h into camera, UART, and
+# benchmark plumbing, which makes unrelated paths sensitive to model headers.
+set(YOLOV8_MODEL_CONFIG "${CMAKE_CURRENT_SOURCE_DIR}/detect/yolov8_model_config.hpp")
+set_source_files_properties(
+    ${RKNPU2_SRC}
+    detect/detect.cpp
+    perf/bench_image.cpp
+    perf/live_loop_bench.cpp
+    tennis.cpp
+    PROPERTIES COMPILE_OPTIONS "-include;${YOLOV8_MODEL_CONFIG}"
 )
 
 set_target_properties(tennis PROPERTIES

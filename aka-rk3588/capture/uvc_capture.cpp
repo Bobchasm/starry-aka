@@ -16,6 +16,17 @@ int64_t monotonic_us()
     return static_cast<int64_t>(ts.tv_sec) * 1000000LL + ts.tv_nsec / 1000;
 }
 
+bool is_complete_mjpeg_frame(const uvc_frame_t* frame)
+{
+    if (!frame || !frame->data || frame->data_bytes < 4) return false;
+    if (frame->frame_format != UVC_FRAME_FORMAT_MJPEG) return false;
+
+    const uint8_t* data = static_cast<const uint8_t*>(frame->data);
+    return data[0] == 0xff && data[1] == 0xd8 &&
+           data[frame->data_bytes - 2] == 0xff &&
+           data[frame->data_bytes - 1] == 0xd9;
+}
+
 } // namespace
 
 // ── helpers from uvc-fps.c ────────────────────────────────────────────────────
@@ -131,6 +142,23 @@ void UvcCapture::on_frame(uvc_frame_t* frame)
 
     pthread_mutex_lock(&mutex_);
 
+    if (!is_complete_mjpeg_frame(frame)) {
+        dropped_invalid_total_++;
+        if (dropped_invalid_total_ <= 8) {
+            const uint8_t* data = static_cast<const uint8_t*>(frame->data);
+            const unsigned h0 = frame->data_bytes > 0 ? data[0] : 0;
+            const unsigned h1 = frame->data_bytes > 1 ? data[1] : 0;
+            const unsigned t0 = frame->data_bytes > 1 ? data[frame->data_bytes - 2] : 0;
+            const unsigned t1 = frame->data_bytes > 0 ? data[frame->data_bytes - 1] : 0;
+            fprintf(stderr,
+                    "[UvcCapture] drop invalid MJPEG frame: fmt=%d len=%zu head=%02x%02x tail=%02x%02x dropped=%llu\n",
+                    frame->frame_format, frame->data_bytes, h0, h1, t0, t1,
+                    static_cast<unsigned long long>(dropped_invalid_total_));
+        }
+        pthread_mutex_unlock(&mutex_);
+        return;
+    }
+
     // Grow buffer if needed
     if (pending_cap_ < frame->data_bytes) {
         free(pending_data_);
@@ -183,6 +211,7 @@ int UvcCapture::getFrame(uint8_t* buf, size_t cap, int timeout_ms,
         meta->callback_interval_us = pending_callback_interval_us_;
         meta->sequence = pending_sequence_;
         meta->overwritten_total = overwritten_total_;
+        meta->dropped_invalid_total = dropped_invalid_total_;
     }
     has_pending_ = false;
     pthread_mutex_unlock(&mutex_);
