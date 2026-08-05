@@ -270,7 +270,9 @@ PowerOn operation not yet implemented
 SetProcNice operation not applicable
 ```
 
-`PowerOn` 相关能力需要重点补齐。Linux RKNN runtime 可能会设置 NPU 电源、频率和 QoS；Starry 如果缺失，NPU 可能处在低频或非最优状态。
+本轮已在 RKNPU probe 阶段补齐 NPU 相关 clock gate，并将 `CLK_NPU_DSU0` 目标频率从 600 MHz 提高到 800 MHz，当前 CRU 分频实现预期会配置到约 786 MHz。该修改需要重新构建并刷入 `starryos.bin` 后复测。
+
+`PowerOn`、`SetFreq`、带宽/QoS 相关 action ioctl 仍需要继续核对。Linux RKNN runtime 可能会在这些 ioctl 中调整 NPU 电源、频率和 QoS；Starry 如果只返回成功但没有实际执行，NPU 仍可能处在非最优状态。
 
 ## 当前建议
 

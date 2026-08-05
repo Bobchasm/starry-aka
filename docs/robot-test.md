@@ -700,7 +700,7 @@ sudo env \
 
 ### 一键激进性能模式
 
-时间紧张时可直接启用已经组合好的性能配置：NPU 使用 `0_1_2` 三核 mask，
+时间紧张时可直接启用已经组合好的性能配置：NPU 使用当前实测更快的 `0` core mask，
 取帧、解码和推理窗口使用 RR 30，底盘动作窗口使用更高的 RR 50。感知窗口会在
 状态机决策前恢复为 `SCHED_OTHER 0`，因此不会带着 RR 30 进入机械臂等待或普通业务逻辑。
 
@@ -717,8 +717,8 @@ env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib \
 ```text
 LIVE_MOTOR_SCHED requested_priority=50 ... scope=action-window verified=1
 LIVE_PERCEPTION_SCHED requested_priority=30 ... scope=capture-decode-inference-window verified=1
-LIVE_PERF_CONFIG mode=aggressive npu_cores=0_1_2 perception_priority=30 motor_priority=50 verified=1
-[detect] NPU cores=0_1_2
+LIVE_PERF_CONFIG mode=aggressive npu_cores=0 perception_priority=30 motor_priority=50 verified=1
+[detect] NPU cores=0
 ```
 
 `TENNIS_PERF_MODE=baseline` 明确选择原始的 NPU `auto` 和普通调度；完全不设置该变量也保持旧行为。
@@ -731,7 +731,7 @@ LIVE_PERF_CONFIG mode=aggressive npu_cores=0_1_2 perception_priority=30 motor_pr
 | `TENNIS_SCHED_PRIORITY` | `0..99` | 覆盖底盘动作窗口优先级 |
 
 如果底盘和感知都使用 RR，感知优先级必须低于底盘优先级；不满足时程序会在启动车轮前直接报错退出。
-三核是否真正提速取决于 RKNN 模型的多核切分，不能只凭启动成功判断，必须看 CSV 中的 `rknn_run_us`。
+三核是否真正提速取决于 RKNN 模型的多核切分和 Starry RKNPU 驱动路径，不能只凭启动成功判断，必须看 CSV 中的 `rknn_run_us`。如果要测试三核，在 `TENNIS_PERF_MODE=aggressive` 后额外加 `TENNIS_NPU_CORES=0_1_2` 覆盖默认值。
 
 UART 底盘驱动会先连续发送两轮的 SET，再按请求顺序读取两个 ACK；停止时也先连续发送两轮的 STOP，再读取 ACK。这样 ACK 唤醒即使出现长尾，也不会继续扩大左右轮启动/停止时差。
 启动日志中的 `MOTOR_UART_IO mode=paired` 用于确认该路径已启用。若板上控制器固件不接受连续帧并出现 ACK/动作错误，可在同一二进制上临时设置 `TENNIS_MOTOR_PAIRED_IO=0` 回退为旧的逐轮发送、逐轮等待方式。

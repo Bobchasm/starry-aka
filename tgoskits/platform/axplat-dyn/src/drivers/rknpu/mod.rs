@@ -5,11 +5,35 @@ use rdrive::{PlatformDevice, module_driver, probe::OnProbeError, register::FdtIn
 use rockchip_npu::{Rknpu, RknpuConfig, RknpuType};
 use rockchip_pm::{PowerDomain, RockchipPM};
 
-use crate::drivers::{DmaImpl, iomap, rk3588_get_clock_rate, rk3588_set_clock_rate};
+use crate::drivers::{
+    DmaImpl, iomap, rk3588_enable_clock, rk3588_get_clock_rate, rk3588_set_clock_rate,
+};
 
 static DMA: DmaImpl = DmaImpl;
+const ACLK_NPU1: u32 = 290;
+const HCLK_NPU1: u32 = 291;
+const ACLK_NPU2: u32 = 292;
+const HCLK_NPU2: u32 = 293;
+const HCLK_NPU_CM0_ROOT: u32 = 294;
+const FCLK_NPU_CM0_CORE: u32 = 295;
+const CLK_NPU_CM0_RTC: u32 = 296;
+const PCLK_NPU_PVTM: u32 = 297;
+const PCLK_NPU_GRF: u32 = 298;
+const CLK_NPU_PVTM: u32 = 299;
+const CLK_CORE_NPU_PVTM: u32 = 300;
+const ACLK_NPU0: u32 = 301;
+const HCLK_NPU0: u32 = 302;
+const HCLK_NPU_ROOT: u32 = 303;
 const CLK_NPU_DSU0: u32 = 304;
-const NPU_TARGET_RATE_HZ: u64 = 600_000_000;
+const PCLK_NPU_ROOT: u32 = 305;
+const PCLK_NPU_TIMER: u32 = 306;
+const CLK_NPUTIMER_ROOT: u32 = 307;
+const CLK_NPUTIMER0: u32 = 308;
+const CLK_NPUTIMER1: u32 = 309;
+const PCLK_NPU_WDT: u32 = 310;
+const TCLK_NPU_WDT: u32 = 311;
+
+const NPU_TARGET_RATE_HZ: u64 = 800_000_000;
 
 module_driver!(
     name: "Rockchip NPU",
@@ -47,6 +71,7 @@ fn probe(info: FdtInfo<'_>, plat_dev: PlatformDevice) -> Result<(), OnProbeError
     enable_pm();
 
     info!("NPU power enabled");
+    enable_clocks();
     match rk3588_set_clock_rate(CLK_NPU_DSU0, NPU_TARGET_RATE_HZ) {
         Ok(rate) => info!("NPU clock target={NPU_TARGET_RATE_HZ} Hz, configured={rate} Hz"),
         Err(err) => warn!("Failed to configure NPU clock: {err}"),
@@ -98,4 +123,37 @@ fn enable_pm() {
     pm.power_domain_on(PowerDomain(8)).unwrap(); // NPU
     pm.power_domain_on(PowerDomain(10)).unwrap(); // NPU1
     pm.power_domain_on(PowerDomain(11)).unwrap(); // NPU2
+}
+
+fn enable_clocks() {
+    const CLOCKS: &[(u32, &str)] = &[
+        (ACLK_NPU1, "ACLK_NPU1"),
+        (HCLK_NPU1, "HCLK_NPU1"),
+        (ACLK_NPU2, "ACLK_NPU2"),
+        (HCLK_NPU2, "HCLK_NPU2"),
+        (HCLK_NPU_CM0_ROOT, "HCLK_NPU_CM0_ROOT"),
+        (FCLK_NPU_CM0_CORE, "FCLK_NPU_CM0_CORE"),
+        (CLK_NPU_CM0_RTC, "CLK_NPU_CM0_RTC"),
+        (PCLK_NPU_PVTM, "PCLK_NPU_PVTM"),
+        (PCLK_NPU_GRF, "PCLK_NPU_GRF"),
+        (CLK_NPU_PVTM, "CLK_NPU_PVTM"),
+        (CLK_CORE_NPU_PVTM, "CLK_CORE_NPU_PVTM"),
+        (ACLK_NPU0, "ACLK_NPU0"),
+        (HCLK_NPU0, "HCLK_NPU0"),
+        (HCLK_NPU_ROOT, "HCLK_NPU_ROOT"),
+        (CLK_NPU_DSU0, "CLK_NPU_DSU0"),
+        (PCLK_NPU_ROOT, "PCLK_NPU_ROOT"),
+        (PCLK_NPU_TIMER, "PCLK_NPU_TIMER"),
+        (CLK_NPUTIMER_ROOT, "CLK_NPUTIMER_ROOT"),
+        (CLK_NPUTIMER0, "CLK_NPUTIMER0"),
+        (CLK_NPUTIMER1, "CLK_NPUTIMER1"),
+        (PCLK_NPU_WDT, "PCLK_NPU_WDT"),
+        (TCLK_NPU_WDT, "TCLK_NPU_WDT"),
+    ];
+
+    for (id, name) in CLOCKS {
+        if let Err(err) = rk3588_enable_clock(*id) {
+            warn!("Failed to enable NPU clock {name}: {err}");
+        }
+    }
 }

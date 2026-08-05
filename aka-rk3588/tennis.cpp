@@ -1072,7 +1072,7 @@ static bool load_live_perf_config(LivePerfConfig* config)
             config->mode = "aggressive";
             config->motor_sched_priority = 50;
             config->perception_sched_priority = 30;
-            config->npu_core_mode = DETECT_NPU_CORES_0_1_2;
+            config->npu_core_mode = DETECT_NPU_CORES_0;
         } else if (strcmp(mode, "baseline") == 0 || strcmp(mode, "off") == 0) {
             config->mode = "baseline";
         } else {
