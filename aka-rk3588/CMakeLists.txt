@@ -80,7 +80,8 @@ if(NATIVE_BUILD)
       arm/arm_controller.cpp arm/zp10s_arm_driver.cpp
       capture/uvc_capture.cpp capture/image_decode.cpp
       detect/detect.cpp detect/options.cpp detect/fp16.cpp
-      perf/timing.cpp perf/bench_image.cpp perf/hardware_bench.cpp perf/live_drive_trace.cpp
+      perf/timing.cpp perf/bench_image.cpp perf/hardware_bench.cpp
+      perf/live_drive_trace.cpp perf/live_loop_bench.cpp
       ${RKNPU2_SRC}
   )
 
@@ -126,7 +127,8 @@ else()
       arm/arm_controller.cpp arm/zp10s_arm_driver.cpp
       capture/uvc_capture.cpp capture/image_decode.cpp
       detect/detect.cpp detect/options.cpp detect/fp16.cpp
-      perf/timing.cpp perf/bench_image.cpp perf/hardware_bench.cpp perf/live_drive_trace.cpp
+      perf/timing.cpp perf/bench_image.cpp perf/hardware_bench.cpp
+      perf/live_drive_trace.cpp perf/live_loop_bench.cpp
       ${RKNPU2_SRC}
   )
 

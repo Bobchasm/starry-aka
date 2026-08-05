@@ -37,6 +37,7 @@ Starry shell 通常以 `root` 身份运行，可以根据实际环境省略 `sud
 | `test-npu` | RKNN/NPU 基础推理稳定性 | 不需要 | 需要 | 不需要 |
 | `bench-image` | 单张离线图片的分阶段耗时 | 不需要 | 需要 | 不需要 |
 | `bench-dir` | 多张离线图片的批量分阶段耗时 | 不需要 | 需要 | 不需要 |
+| `bench-live` | 实时摄像头输入下的一次状态机循环分阶段耗时 | 需要 | 需要 | 可选 |
 | `bench-uvc` | 摄像头取帧等待时间和帧间隔抖动 | 需要 | 不需要 | 不需要 |
 | `bench-motor` | 底盘 UART 命令往返时间和控制周期 | 不需要 | 不需要 | 底盘 |
 | `bench-arm` | 机械臂串口连接和动作序列耗时 | 不需要 | 不需要 | 机械臂 |
@@ -47,7 +48,7 @@ Starry shell 通常以 `root` 身份运行，可以根据实际环境省略 `sud
 推荐验证顺序：
 
 ```text
-test-uvc -> test-yolo -> test-npu -> bench-image/bench-dir -> bench-uvc/bench-motor/bench-arm -> test-motor -> test-arm -> 主流程
+test-uvc -> test-yolo -> test-npu -> bench-image/bench-dir -> bench-live -> bench-uvc/bench-motor/bench-arm -> test-motor -> test-arm -> 主流程
 ```
 
 下面的示例命令默认在 `/home/orangepi/starry/app` 运行。目录约定：
@@ -251,6 +252,94 @@ sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis bench-im
   --npu-cores 0_1_2 \
   --csv "result/bench-image-npu012_${TS}.csv"
 ```
+
+## 实时状态机循环 Benchmark：`bench-live`
+
+目的：使用真实 UVC 摄像头作为输入，重复执行“取帧 -> 解码/预处理 -> RKNN 推理 -> 后处理 -> 状态机决策 -> 可选动作执行”的完整单轮循环，并导出逐轮 CSV。这个命令适合直接比较 Linux 与 Starry 在实时控制回路上的差异。
+
+推荐先把球放到视野内，再运行该命令。默认推荐 `observe` 模式，只测实时视觉闭环与状态机决策，不实际驱动底盘和机械臂；如果要额外统计真实动作执行耗时，再使用 `drive` 模式。
+
+观察模式示例：
+
+```bash
+TS=$(date +%Y%m%d_%H%M%S)
+sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis bench-live \
+  tennis.rknn none 0 none \
+  --warmup 5 \
+  --repeat 100 \
+  --mode observe \
+  --require-ball on \
+  --csv "result/bench-live_${TS}.csv"
+```
+
+执行模式示例：
+
+```bash
+TS=$(date +%Y%m%d_%H%M%S)
+sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis bench-live \
+  tennis.rknn /dev/ttyS6 0 /dev/ttyS3 \
+  --warmup 5 \
+  --repeat 100 \
+  --mode drive \
+  --require-ball on \
+  --csv "result/bench-live-drive_${TS}.csv"
+```
+
+位置参数：
+
+| 参数 | 含义 |
+| --- | --- |
+| `bench-live` | 进入实时状态机循环 benchmark |
+| `tennis.rknn` | RKNN 模型文件路径 |
+| `none` / `/dev/ttyS6` | 底盘串口。`observe` 模式推荐填 `none`；`drive` 模式填实际底盘 UART |
+| `0` | UVC 设备索引，通常第一路摄像头为 `0` |
+| `none` / `/dev/ttyS3` | 机械臂串口。`observe` 模式推荐填 `none`；`drive` 模式填实际机械臂 UART |
+
+选项参数：
+
+| 参数 | 含义 |
+| --- | --- |
+| `--warmup N` | 预热轮数，不写入最终统计 |
+| `--repeat N` | 正式统计轮数 |
+| `--timeout-ms N` | 单轮取帧等待超时 |
+| `--mode observe` | 仅执行摄像头、推理、后处理和状态机决策，不驱动底盘/机械臂 |
+| `--mode drive` | 在实时循环中执行真实底盘/机械臂动作，并统计 `actuation_us` |
+| `--require-ball on/off` | 是否要求当前轮存在有效球目标；设为 `on` 时，无球轮次会记为失败 |
+| `--csv PATH` | 保存逐轮 CSV 数据 |
+| `--infer-log on/off` | 是否打印 detect 内部日志，默认 `off` |
+| `--output-mode fp32/fp16/auto` | 检测输出格式，与 `bench-image` 含义一致 |
+| `--npu-cores auto/0/1/2/0_1/0_1_2/all` | NPU core 选择，与 `bench-image` 含义一致 |
+
+CSV 字段：
+
+| 字段 | 含义 |
+| --- | --- |
+| `iteration` | 第几轮统计 |
+| `success` | 当前轮是否成功 |
+| `has_ball` | 当前轮是否存在满足追踪阈值的有效球目标 |
+| `frame_bytes` | 当前帧 MJPEG 字节数 |
+| `detection_count` | 当前轮检测框数量 |
+| `max_confidence` | 当前轮最大检测置信度 |
+| `area_ratio` | 当前目标框面积占整帧图像面积的比例 |
+| `ball_cx` | 当前目标框中心横坐标 |
+| `ball_bottom_y` | 当前目标框底边纵坐标 |
+| `state_before` / `state_after` | 当前轮决策前后的状态机状态 |
+| `action` | 当前轮状态机选择的动作 |
+| `capture_wait_us` | 等待摄像头帧的耗时 |
+| `decode_preprocess_us` | MJPEG 解码和 letterbox 预处理耗时 |
+| `inputs_set_us` | RKNN 输入设置耗时 |
+| `rknn_run_us` | RKNN 推理执行耗时 |
+| `outputs_get_us` | RKNN 输出获取耗时 |
+| `postprocess_us` | 检测后处理耗时 |
+| `decision_us` | 状态机决策耗时，不包含睡眠或真实动作执行 |
+| `actuation_us` | 真实动作执行耗时，仅 `drive` 模式有意义 |
+| `total_us` | 当前轮总耗时 |
+
+建议用法：
+
+1. Linux / Starry 对比实时控制回路性能时，优先使用 `--mode observe`。
+2. 需要确认真实动作执行对总周期的影响时，再补充一次 `--mode drive`。
+3. 如果目标是比较“看到球时”的循环性能，建议加 `--require-ball on`。
 
 ## 批量图片 Benchmark：`bench-dir`
 
