@@ -214,13 +214,13 @@ fatload mmc 1:1 0x48000000 /starry/orangepi-5-plus.dtb
 fdt addr 0x48000000
 fdt resize 0x10000
 fdt rm /chosen bootargs
-fdt set /chosen bootargs "root=PARTUUID=0422d6eb-a1cf-4b40-a42f-414009f24816 rootwait rootfstype=ext4 earlycon=uart8250,mmio32,0xfeb50000 console=ttyS2,1500000"
+fdt set /chosen bootargs "root=PARTUUID=dff40df2-55f0-b544-8a99-83ebee2455f0 rootwait rootfstype=ext4 earlycon=uart8250,mmio32,0xfeb50000 console=ttyS2,1500000"
 fdt set /chosen stdout-path "serial2:1500000n8"
 fdt print /chosen bootargs
 booti 0x00400000 - 0x48000000
 ```
 
-这里写死的是 **2026-08-03** 这次 Linux 重烧后的实际值 `0422d6eb-a1cf-4b40-a42f-414009f24816`。后续如果再次重烧 Linux，不要继续沿用这个值，先在 Linux 中用 `blkid` 或 `lsblk -o ... PARTUUID` 查到新的 rootfs 分区 `PARTUUID`，再替换这条命令。
+这里写死的是 **2026-08-03** 这次 Linux 重烧后的实际值 `dff40df2-55f0-b544-8a99-83ebee2455f0`。后续如果再次重烧 Linux，不要继续沿用这个值，先在 Linux 中用 `blkid` 或 `lsblk -o ... PARTUUID` 查到新的 rootfs 分区 `PARTUUID`，再替换这条命令。
 
 ### 2 测试
 
@@ -373,13 +373,13 @@ fatload mmc 1:1 0x48000000 /starry/orangepi-5-plus.dtb
 fdt addr 0x48000000
 fdt resize 0x10000
 fdt rm /chosen bootargs
-fdt set /chosen bootargs "root=PARTUUID=0422d6eb-a1cf-4b40-a42f-414009f24816 rootwait rootfstype=ext4 earlycon=uart8250,mmio32,0xfeb50000 console=ttyS2,1500000"
+fdt set /chosen bootargs "root=PARTUUID=dff40df2-55f0-b544-8a99-83ebee2455f0 rootwait rootfstype=ext4 earlycon=uart8250,mmio32,0xfeb50000 console=ttyS2,1500000"
 fdt set /chosen stdout-path "serial2:1500000n8"
 fdt print /chosen bootargs
 booti 0x00400000 - 0x48000000
 ```
 
-同样，这里写死的是 **2026-08-03** 这次 Linux 重烧后的实际值 `0422d6eb-a1cf-4b40-a42f-414009f24816`。后续如果再次重烧 Linux，需要重新确认，不要长期假定它固定不变。
+同样，这里写死的是 **2026-08-03** 这次 Linux 重烧后的实际值 `dff40df2-55f0-b544-8a99-83ebee2455f0`。后续如果再次重烧 Linux，需要重新确认，不要长期假定它固定不变。
 
 ### 2 测试
 

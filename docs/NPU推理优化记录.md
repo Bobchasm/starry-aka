@@ -50,6 +50,26 @@ Starry 的 RKNPU probe 原来只设置 `CLK_NPU_DSU0` 到 600 MHz，没有显式
 
 ## 复测命令
 
+主流程运行时模式：
+
+| 命令环境变量 | 含义 |
+| --- | --- |
+| `TENNIS_PERF_MODE=baseline` | NPU `auto`，不启用 RR 调度窗口 |
+| `TENNIS_PERF_MODE=npu0` | 只启用 NPU core0 |
+| `TENNIS_PERF_MODE=rr` | 只启用感知 RR30 和底盘 RR50 |
+| `TENNIS_PERF_MODE=aggressive` | NPU core0 + 感知 RR30 + 底盘 RR50 |
+
+Starry 内核 NPU clock/gate profile 通过 bootargs 控制：
+
+| bootarg | 含义 |
+| --- | --- |
+| `rknpu.clock_profile=full` | 当前快版本，启用 22 路 NPU 相关 gate |
+| `rknpu.clock_profile=no-wdt` | 移除 `PCLK_NPU_WDT` 和 `TCLK_NPU_WDT` |
+| `rknpu.clock_profile=dts` | 只启用 Linux DTS RKNPU 节点声明的 8 路 clock |
+| `rknpu.clock_profile=dts-root` | `dts` 加 `HCLK_NPU_ROOT` |
+| `rknpu.clock_profile=off` | 不额外启用 clock gate |
+| `rknpu.freq_mhz=600/800` | 设置 `CLK_NPU_DSU0` 目标频率 |
+
 默认 aggressive：
 
 ```bash

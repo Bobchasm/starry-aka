@@ -17,6 +17,8 @@
 #include "detect/detect.hpp"
 #include "logger.hpp"
 #include "motor/motor.hpp"
+#include "perf/hardware_bench.hpp"
+#include "perf/live_perf_config.hpp"
 #include "perf/timing.hpp"
 
 namespace {
@@ -594,6 +596,22 @@ void print_usage(const char* prog)
     LOGI("      --npu-cores auto|0|1|2|0_1|0_1_2|all");
 }
 
+bool enter_live_priority(const char* label, int priority)
+{
+    if (priority < 0) return true;
+    if (set_current_scheduler_priority(priority)) return true;
+    LOGE("[bench-live:%s-sched] failed to enter priority %d", label, priority);
+    return false;
+}
+
+bool restore_live_priority(const char* label, int priority)
+{
+    if (priority < 0) return true;
+    if (set_current_scheduler_priority(0)) return true;
+    LOGE("[bench-live:%s-sched] failed to restore SCHED_OTHER", label);
+    return false;
+}
+
 } // namespace
 
 int cmd_bench_live(const char* prog,
@@ -605,11 +623,23 @@ int cmd_bench_live(const char* prog,
                    int option_argc,
                    char** option_argv)
 {
+    LivePerfConfig perf_config;
+    if (!load_live_perf_config(&perf_config)) {
+        return 1;
+    }
+
     LiveBenchOptions options;
+    options.core_mode = perf_config.npu_core_mode;
     if (!parse_options(option_argc, option_argv, &options)) {
         print_usage(prog);
         return 1;
     }
+    printf("BENCH_LIVE_PERF mode=%s effective_npu_cores=%s perception_priority=%d "
+           "motor_priority=%d\n",
+           perf_config.mode,
+           detect_npu_core_mode_name(options.core_mode),
+           perf_config.perception_sched_priority,
+           perf_config.motor_sched_priority);
 
     const bool drive_mode = options.mode == LiveBenchMode::Drive;
     const bool use_motor = drive_mode && motor_dev && strcmp(motor_dev, "none") != 0;
@@ -661,12 +691,21 @@ int cmd_bench_live(const char* prog,
 
         const int64_t loop_t0 = perf::monotonic_us();
 
+        if (!enter_live_priority("perception",
+                                 perf_config.perception_sched_priority)) {
+            break;
+        }
+
         const int64_t cap_t0 = perf::monotonic_us();
         int jpeg_len = capture.getFrame(mjpeg_buf.data(), mjpeg_buf.size(), options.timeout_ms);
         const int64_t cap_t1 = perf::monotonic_us();
         sample.capture_wait_us = cap_t1 - cap_t0;
 
         if (jpeg_len <= 0) {
+            if (!restore_live_priority("perception",
+                                       perf_config.perception_sched_priority)) {
+                break;
+            }
             LOGE("bench-live: frame timeout/error at iter %d", iter + 1);
             sample.total_us = perf::monotonic_us() - loop_t0;
             if (iter >= options.warmup) {
@@ -687,6 +726,10 @@ int cmd_bench_live(const char* prog,
         const int64_t dec_t1 = perf::monotonic_us();
         sample.decode_preprocess_us = dec_t1 - dec_t0;
         if (dec_ret != 0) {
+            if (!restore_live_priority("perception",
+                                       perf_config.perception_sched_priority)) {
+                break;
+            }
             LOGE("bench-live: decode failed at iter %d", iter + 1);
             sample.total_us = perf::monotonic_us() - loop_t0;
             if (iter >= options.warmup) {
@@ -703,6 +746,11 @@ int cmd_bench_live(const char* prog,
                                    0.50f, 0.45f, dets,
                                    &sample.detect, options.infer_log, options.output_mode);
         sample.detection_count = det_count >= 0 ? det_count : 0;
+
+        if (!restore_live_priority("perception",
+                                   perf_config.perception_sched_priority)) {
+            break;
+        }
 
         float best_conf = 0.0f;
         float area_ratio = 0.0f;
@@ -726,11 +774,19 @@ int cmd_bench_live(const char* prog,
                           best_conf >= control.track_conf_thresh;
 
         if (drive_mode) {
+            if (!enter_live_priority("motor",
+                                     perf_config.motor_sched_priority)) {
+                break;
+            }
             sample.actuation_us = run_control_step(robot, dets, control, iter + 1,
                                                    motor_ptr, use_arm ? &arm : nullptr,
                                                    &sample.action, &best_conf,
                                                    &area_ratio, &ball_cx, &ball_bottom_y,
                                                    true);
+            if (!restore_live_priority("motor",
+                                       perf_config.motor_sched_priority)) {
+                break;
+            }
             sample.state_after = robot.status;
         } else {
             sample.actuation_us = 0;

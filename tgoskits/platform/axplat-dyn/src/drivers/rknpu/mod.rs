@@ -1,6 +1,8 @@
 use alloc::vec::Vec;
+use core::ptr::NonNull;
 
 use dma_api::DeviceDma;
+use fdt_edit::Fdt;
 use rdrive::{PlatformDevice, module_driver, probe::OnProbeError, register::FdtInfo};
 use rockchip_npu::{Rknpu, RknpuConfig, RknpuType};
 use rockchip_pm::{PowerDomain, RockchipPM};
@@ -34,6 +36,152 @@ const PCLK_NPU_WDT: u32 = 310;
 const TCLK_NPU_WDT: u32 = 311;
 
 const NPU_TARGET_RATE_HZ: u64 = 800_000_000;
+const RKNPU_BOOTARG_CLOCK_PROFILE: &str = "rknpu.clock_profile";
+const RKNPU_BOOTARG_FREQ_MHZ: &str = "rknpu.freq_mhz";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RknpuClockProfile {
+    Full,
+    NoWatchdog,
+    Dts,
+    DtsRoot,
+    Off,
+}
+
+impl RknpuClockProfile {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "full" => Some(Self::Full),
+            "no-wdt" | "no_watchdog" => Some(Self::NoWatchdog),
+            "dts" => Some(Self::Dts),
+            "dts-root" | "dts_root" => Some(Self::DtsRoot),
+            "off" | "none" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::NoWatchdog => "no-wdt",
+            Self::Dts => "dts",
+            Self::DtsRoot => "dts-root",
+            Self::Off => "off",
+        }
+    }
+
+    fn clocks(self) -> &'static [(u32, &'static str)] {
+        match self {
+            Self::Full => NPU_CLOCKS_FULL,
+            Self::NoWatchdog => NPU_CLOCKS_NO_WATCHDOG,
+            Self::Dts => NPU_CLOCKS_DTS,
+            Self::DtsRoot => NPU_CLOCKS_DTS_ROOT,
+            Self::Off => &[],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RknpuClockConfig {
+    profile: RknpuClockProfile,
+    target_rate_hz: u64,
+}
+
+impl RknpuClockConfig {
+    fn from_bootargs(bootargs: &str) -> Self {
+        let profile = bootarg_value(bootargs, RKNPU_BOOTARG_CLOCK_PROFILE)
+            .and_then(RknpuClockProfile::parse)
+            .unwrap_or(RknpuClockProfile::Full);
+        let target_rate_hz = bootarg_value(bootargs, RKNPU_BOOTARG_FREQ_MHZ)
+            .and_then(parse_mhz)
+            .unwrap_or(NPU_TARGET_RATE_HZ);
+
+        Self {
+            profile,
+            target_rate_hz,
+        }
+    }
+}
+
+impl Default for RknpuClockConfig {
+    fn default() -> Self {
+        Self {
+            profile: RknpuClockProfile::Full,
+            target_rate_hz: NPU_TARGET_RATE_HZ,
+        }
+    }
+}
+
+const NPU_CLOCKS_DTS: &[(u32, &str)] = &[
+    (CLK_NPU_DSU0, "CLK_NPU_DSU0"),
+    (ACLK_NPU0, "ACLK_NPU0"),
+    (HCLK_NPU0, "HCLK_NPU0"),
+    (ACLK_NPU1, "ACLK_NPU1"),
+    (HCLK_NPU1, "HCLK_NPU1"),
+    (ACLK_NPU2, "ACLK_NPU2"),
+    (HCLK_NPU2, "HCLK_NPU2"),
+    (PCLK_NPU_ROOT, "PCLK_NPU_ROOT"),
+];
+
+const NPU_CLOCKS_DTS_ROOT: &[(u32, &str)] = &[
+    (CLK_NPU_DSU0, "CLK_NPU_DSU0"),
+    (ACLK_NPU0, "ACLK_NPU0"),
+    (HCLK_NPU0, "HCLK_NPU0"),
+    (ACLK_NPU1, "ACLK_NPU1"),
+    (HCLK_NPU1, "HCLK_NPU1"),
+    (ACLK_NPU2, "ACLK_NPU2"),
+    (HCLK_NPU2, "HCLK_NPU2"),
+    (PCLK_NPU_ROOT, "PCLK_NPU_ROOT"),
+    (HCLK_NPU_ROOT, "HCLK_NPU_ROOT"),
+];
+
+const NPU_CLOCKS_NO_WATCHDOG: &[(u32, &str)] = &[
+    (ACLK_NPU1, "ACLK_NPU1"),
+    (HCLK_NPU1, "HCLK_NPU1"),
+    (ACLK_NPU2, "ACLK_NPU2"),
+    (HCLK_NPU2, "HCLK_NPU2"),
+    (HCLK_NPU_CM0_ROOT, "HCLK_NPU_CM0_ROOT"),
+    (FCLK_NPU_CM0_CORE, "FCLK_NPU_CM0_CORE"),
+    (CLK_NPU_CM0_RTC, "CLK_NPU_CM0_RTC"),
+    (PCLK_NPU_PVTM, "PCLK_NPU_PVTM"),
+    (PCLK_NPU_GRF, "PCLK_NPU_GRF"),
+    (CLK_NPU_PVTM, "CLK_NPU_PVTM"),
+    (CLK_CORE_NPU_PVTM, "CLK_CORE_NPU_PVTM"),
+    (ACLK_NPU0, "ACLK_NPU0"),
+    (HCLK_NPU0, "HCLK_NPU0"),
+    (HCLK_NPU_ROOT, "HCLK_NPU_ROOT"),
+    (CLK_NPU_DSU0, "CLK_NPU_DSU0"),
+    (PCLK_NPU_ROOT, "PCLK_NPU_ROOT"),
+    (PCLK_NPU_TIMER, "PCLK_NPU_TIMER"),
+    (CLK_NPUTIMER_ROOT, "CLK_NPUTIMER_ROOT"),
+    (CLK_NPUTIMER0, "CLK_NPUTIMER0"),
+    (CLK_NPUTIMER1, "CLK_NPUTIMER1"),
+];
+
+const NPU_CLOCKS_FULL: &[(u32, &str)] = &[
+    (ACLK_NPU1, "ACLK_NPU1"),
+    (HCLK_NPU1, "HCLK_NPU1"),
+    (ACLK_NPU2, "ACLK_NPU2"),
+    (HCLK_NPU2, "HCLK_NPU2"),
+    (HCLK_NPU_CM0_ROOT, "HCLK_NPU_CM0_ROOT"),
+    (FCLK_NPU_CM0_CORE, "FCLK_NPU_CM0_CORE"),
+    (CLK_NPU_CM0_RTC, "CLK_NPU_CM0_RTC"),
+    (PCLK_NPU_PVTM, "PCLK_NPU_PVTM"),
+    (PCLK_NPU_GRF, "PCLK_NPU_GRF"),
+    (CLK_NPU_PVTM, "CLK_NPU_PVTM"),
+    (CLK_CORE_NPU_PVTM, "CLK_CORE_NPU_PVTM"),
+    (ACLK_NPU0, "ACLK_NPU0"),
+    (HCLK_NPU0, "HCLK_NPU0"),
+    (HCLK_NPU_ROOT, "HCLK_NPU_ROOT"),
+    (CLK_NPU_DSU0, "CLK_NPU_DSU0"),
+    (PCLK_NPU_ROOT, "PCLK_NPU_ROOT"),
+    (PCLK_NPU_TIMER, "PCLK_NPU_TIMER"),
+    (CLK_NPUTIMER_ROOT, "CLK_NPUTIMER_ROOT"),
+    (CLK_NPUTIMER0, "CLK_NPUTIMER0"),
+    (CLK_NPUTIMER1, "CLK_NPUTIMER1"),
+    (PCLK_NPU_WDT, "PCLK_NPU_WDT"),
+    (TCLK_NPU_WDT, "TCLK_NPU_WDT"),
+];
 
 module_driver!(
     name: "Rockchip NPU",
@@ -70,10 +218,16 @@ fn probe(info: FdtInfo<'_>, plat_dev: PlatformDevice) -> Result<(), OnProbeError
 
     enable_pm();
 
+    let clock_config = load_clock_config();
+
     info!("NPU power enabled");
-    enable_clocks();
-    match rk3588_set_clock_rate(CLK_NPU_DSU0, NPU_TARGET_RATE_HZ) {
-        Ok(rate) => info!("NPU clock target={NPU_TARGET_RATE_HZ} Hz, configured={rate} Hz"),
+    enable_clocks(clock_config.profile);
+    match rk3588_set_clock_rate(CLK_NPU_DSU0, clock_config.target_rate_hz) {
+        Ok(rate) => info!(
+            "NPU clock profile={} target={} Hz, configured={rate} Hz",
+            clock_config.profile.name(),
+            clock_config.target_rate_hz
+        ),
         Err(err) => warn!("Failed to configure NPU clock: {err}"),
     }
     match rk3588_get_clock_rate(CLK_NPU_DSU0) {
@@ -125,35 +279,57 @@ fn enable_pm() {
     pm.power_domain_on(PowerDomain(11)).unwrap(); // NPU2
 }
 
-fn enable_clocks() {
-    const CLOCKS: &[(u32, &str)] = &[
-        (ACLK_NPU1, "ACLK_NPU1"),
-        (HCLK_NPU1, "HCLK_NPU1"),
-        (ACLK_NPU2, "ACLK_NPU2"),
-        (HCLK_NPU2, "HCLK_NPU2"),
-        (HCLK_NPU_CM0_ROOT, "HCLK_NPU_CM0_ROOT"),
-        (FCLK_NPU_CM0_CORE, "FCLK_NPU_CM0_CORE"),
-        (CLK_NPU_CM0_RTC, "CLK_NPU_CM0_RTC"),
-        (PCLK_NPU_PVTM, "PCLK_NPU_PVTM"),
-        (PCLK_NPU_GRF, "PCLK_NPU_GRF"),
-        (CLK_NPU_PVTM, "CLK_NPU_PVTM"),
-        (CLK_CORE_NPU_PVTM, "CLK_CORE_NPU_PVTM"),
-        (ACLK_NPU0, "ACLK_NPU0"),
-        (HCLK_NPU0, "HCLK_NPU0"),
-        (HCLK_NPU_ROOT, "HCLK_NPU_ROOT"),
-        (CLK_NPU_DSU0, "CLK_NPU_DSU0"),
-        (PCLK_NPU_ROOT, "PCLK_NPU_ROOT"),
-        (PCLK_NPU_TIMER, "PCLK_NPU_TIMER"),
-        (CLK_NPUTIMER_ROOT, "CLK_NPUTIMER_ROOT"),
-        (CLK_NPUTIMER0, "CLK_NPUTIMER0"),
-        (CLK_NPUTIMER1, "CLK_NPUTIMER1"),
-        (PCLK_NPU_WDT, "PCLK_NPU_WDT"),
-        (TCLK_NPU_WDT, "TCLK_NPU_WDT"),
-    ];
-
-    for (id, name) in CLOCKS {
+fn enable_clocks(profile: RknpuClockProfile) {
+    let clocks = profile.clocks();
+    info!(
+        "NPU clock gate profile={} count={}",
+        profile.name(),
+        clocks.len()
+    );
+    for (id, name) in clocks {
         if let Err(err) = rk3588_enable_clock(*id) {
             warn!("Failed to enable NPU clock {name}: {err}");
         }
     }
+}
+
+fn load_clock_config() -> RknpuClockConfig {
+    let Some(fdt_addr) = somehal::fdt_addr().and_then(NonNull::new) else {
+        return RknpuClockConfig::default();
+    };
+    let Ok(fdt) = (unsafe { Fdt::from_ptr(fdt_addr.as_ptr()) }) else {
+        return RknpuClockConfig::default();
+    };
+    let Some(chosen_id) = fdt
+        .node(fdt.root_id())
+        .and_then(|root| root.get_child("chosen"))
+    else {
+        return RknpuClockConfig::default();
+    };
+    let Some(bootargs) = fdt
+        .node(chosen_id)
+        .and_then(|chosen| chosen.get_property("bootargs"))
+        .and_then(|prop| prop.as_str())
+    else {
+        return RknpuClockConfig::default();
+    };
+
+    RknpuClockConfig::from_bootargs(bootargs)
+}
+
+fn bootarg_value<'a>(bootargs: &'a str, key: &str) -> Option<&'a str> {
+    for arg in bootargs.split_ascii_whitespace() {
+        let Some((arg_key, value)) = arg.split_once('=') else {
+            continue;
+        };
+        if arg_key == key {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn parse_mhz(value: &str) -> Option<u64> {
+    let mhz = value.parse::<u64>().ok()?;
+    (mhz > 0).then_some(mhz.saturating_mul(1_000_000))
 }

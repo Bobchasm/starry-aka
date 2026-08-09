@@ -81,7 +81,7 @@ if(NATIVE_BUILD)
       capture/uvc_capture.cpp capture/image_decode.cpp
       detect/detect.cpp detect/options.cpp detect/fp16.cpp
       perf/timing.cpp perf/bench_image.cpp perf/hardware_bench.cpp
-      perf/live_drive_trace.cpp perf/live_loop_bench.cpp
+      perf/live_drive_trace.cpp perf/live_loop_bench.cpp perf/live_perf_config.cpp
       ${RKNPU2_SRC}
   )
 
@@ -128,7 +128,7 @@ else()
       capture/uvc_capture.cpp capture/image_decode.cpp
       detect/detect.cpp detect/options.cpp detect/fp16.cpp
       perf/timing.cpp perf/bench_image.cpp perf/hardware_bench.cpp
-      perf/live_drive_trace.cpp perf/live_loop_bench.cpp
+      perf/live_drive_trace.cpp perf/live_loop_bench.cpp perf/live_perf_config.cpp
       ${RKNPU2_SRC}
   )
 

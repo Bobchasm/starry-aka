@@ -310,6 +310,8 @@ sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis bench-li
 | `--output-mode fp32/fp16/auto` | 检测输出格式，与 `bench-image` 含义一致 |
 | `--npu-cores auto/0/1/2/0_1/0_1_2/all` | NPU core 选择，与 `bench-image` 含义一致 |
 
+`bench-live` 会读取 `TENNIS_PERF_MODE`、`TENNIS_NPU_CORES`、`TENNIS_PERCEPTION_PRIORITY` 和 `TENNIS_SCHED_PRIORITY`。其中 `--npu-cores` 的优先级高于环境变量，适合在同一个性能模式下临时覆盖 NPU core mask。
+
 CSV 字段：
 
 | 字段 | 含义 |
@@ -698,11 +700,20 @@ sudo env \
 `SET → pulse sleep → STOP` 窗口把当前控制线程提升到 RR 50，动作结束后立即恢复普通优先级。
 不设置 `TENNIS_SCHED_PRIORITY` 时完全保持原调度行为。首次测试应将轮子悬空，并准备随时按 `Ctrl-C`。
 
-### 一键激进性能模式
+### Live 性能模式与 A/B 开关
 
-时间紧张时可直接启用已经组合好的性能配置：NPU 使用当前实测更快的 `0` core mask，
-取帧、解码和推理窗口使用 RR 30，底盘动作窗口使用更高的 RR 50。感知窗口会在
-状态机决策前恢复为 `SCHED_OTHER 0`，因此不会带着 RR 30 进入机械臂等待或普通业务逻辑。
+主抓球程序和 `bench-live` 支持 `TENNIS_PERF_MODE`，用于快速开关几个性能优化点。该变量不改变状态机逻辑和抓球参数，只改变 NPU core mask 与关键阶段调度窗口。
+
+| 模式 | NPU core mask | 感知窗口调度 | 底盘动作窗口调度 | 用途 |
+| --- | --- | --- | --- | --- |
+| `baseline` / `off` | `auto` | 默认调度 | 默认调度 | 原始对照 |
+| `npu0` | `0` | 默认调度 | 默认调度 | 只测试单核 NPU mask |
+| `rr` / `sched` | `auto` | RR 30 | RR 50 | 只测试调度窗口 |
+| `aggressive` | `0` | RR 30 | RR 50 | 当前组合性能模式 |
+
+`TENNIS_NPU_CORES`、`TENNIS_PERCEPTION_PRIORITY` 和 `TENNIS_SCHED_PRIORITY` 会在模式之后解析，可用于覆盖其中某一项。
+
+当前组合性能模式：
 
 ```bash
 mkdir -p result
@@ -721,8 +732,38 @@ LIVE_PERF_CONFIG mode=aggressive npu_cores=0 perception_priority=30 motor_priori
 [detect] NPU cores=0
 ```
 
-`TENNIS_PERF_MODE=baseline` 明确选择原始的 NPU `auto` 和普通调度；完全不设置该变量也保持旧行为。
-需要单独 A/B 时可覆盖组合配置：
+`bench-live` 还会额外打印实际 benchmark 使用的配置：
+
+```text
+BENCH_LIVE_PERF mode=aggressive effective_npu_cores=0 perception_priority=30 motor_priority=50
+```
+
+只测 NPU mask：
+
+```bash
+sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib \
+  TENNIS_PERF_MODE=npu0 \
+  ./tennis tennis.rknn /dev/ttyS6 0 /dev/ttyS3
+```
+
+只测 RR 调度窗口：
+
+```bash
+sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib \
+  TENNIS_PERF_MODE=rr \
+  ./tennis tennis.rknn /dev/ttyS6 0 /dev/ttyS3
+```
+
+三核 A/B：
+
+```bash
+sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib \
+  TENNIS_PERF_MODE=aggressive \
+  TENNIS_NPU_CORES=0_1_2 \
+  ./tennis tennis.rknn /dev/ttyS6 0 /dev/ttyS3
+```
+
+低层覆盖变量：
 
 | 环境变量 | 可选值 | 作用 |
 | --- | --- | --- |
@@ -732,6 +773,15 @@ LIVE_PERF_CONFIG mode=aggressive npu_cores=0 perception_priority=30 motor_priori
 
 如果底盘和感知都使用 RR，感知优先级必须低于底盘优先级；不满足时程序会在启动车轮前直接报错退出。
 三核是否真正提速取决于 RKNN 模型的多核切分和 Starry RKNPU 驱动路径，不能只凭启动成功判断，必须看 CSV 中的 `rknn_run_us`。如果要测试三核，在 `TENNIS_PERF_MODE=aggressive` 后额外加 `TENNIS_NPU_CORES=0_1_2` 覆盖默认值。
+
+Starry NPU clock/gate 是内核启动阶段配置，不能通过 `./tennis` 命令改变；需要在 U-Boot bootargs 中设置：
+
+```text
+rknpu.clock_profile=full|no-wdt|dts|dts-root|off
+rknpu.freq_mhz=600|800
+```
+
+默认值为 `rknpu.clock_profile=full rknpu.freq_mhz=800`，即当前快版本配置。`no-wdt` 只移除 NPU watchdog gate，适合验证硬复位；`dts` 只启用 Linux DTS 中 RKNPU 节点声明的 8 路 clock；`dts-root` 在 `dts` 基础上额外启用 `HCLK_NPU_ROOT`。
 
 UART 底盘驱动会先连续发送两轮的 SET，再按请求顺序读取两个 ACK；停止时也先连续发送两轮的 STOP，再读取 ACK。这样 ACK 唤醒即使出现长尾，也不会继续扩大左右轮启动/停止时差。
 启动日志中的 `MOTOR_UART_IO mode=paired` 用于确认该路径已启用。若板上控制器固件不接受连续帧并出现 ACK/动作错误，可在同一二进制上临时设置 `TENNIS_MOTOR_PAIRED_IO=0` 回退为旧的逐轮发送、逐轮等待方式。
