@@ -353,7 +353,7 @@ scp G:\OS\tftpboot\starryos.bin orangepi@192.168.137.250:/home/orangepi/starry/s
 
 ```bash
 sudo install -d -m 0755 /boot/starry
-sudo install -m 0644 /home/orangepi/starry/starryos/starryos.bin \
+sudo install -m 0644 /home/orangepi/starry/starryos/starryos-v0-base.bin \
   /boot/starry/starryos.bin
 sudo install -m 0644 /home/orangepi/starry/starryos/orangepi-5-plus.dtb \
   /boot/starry/orangepi-5-plus.dtb
