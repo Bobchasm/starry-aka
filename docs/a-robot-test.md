@@ -861,3 +861,103 @@ sha256sum tennis tennis.rknn tennis.conf
 完整流程异常时，应先使用前面的单项测试定位异常阶段，再决定是否调整底层驱动、NPU 性能或 `tennis.conf` 参数。
 
 同一 `frame_id` 可能因抓取复合动作产生多行，这些行会重复本帧的感知阶段数据；按帧统计性能时应先按 `frame_id` 去重，动作时序分析则保留全部行。UVC 采集继续采用单槽 latest-frame 策略：消费者尚未取走时，新回调覆盖旧帧；`uvc_sequence` 和 `uvc_overwritten_total` 会把这种丢帧明确记录下来。
+
+## 当前 SOTA 推荐运行流程
+
+本节记录基于 `os/res/state-machine` 和 `os/res/消融` 实测后当前推荐的 StarryOS 配置。结论是：
+
+```text
+Starry 启动：rknpu.clock_profile=full rknpu.freq_mhz=800
+用户程序：TENNIS_PERF_MODE=aggressive
+NPU core：使用 aggressive 默认值，即 core0
+```
+
+`aggressive` 在当前代码中会启用感知/底盘 RR 调度窗口，并默认固定 NPU core0。若额外设置 `TENNIS_NPU_CORES=auto`，会覆盖该默认值；本轮 `drive` 实测最好的流程使用的是 `aggressive` 默认 core0。
+
+### U-Boot 启动 StarryOS
+
+opi 输入：
+
+```bash
+mmc dev 1
+fatload mmc 1:1 0x00400000 /starry/starryos.bin
+fatload mmc 1:1 0x48000000 /starry/orangepi-5-plus.dtb
+fdt addr 0x48000000
+fdt resize 0x10000
+fdt rm /chosen bootargs
+fdt set /chosen bootargs "root=PARTUUID=dff40df2-55f0-b544-8a99-83ebee2455f0 rootwait rootfstype=ext4 earlycon=uart8250,mmio32,0xfeb50000 console=ttyS2,1500000 rknpu.clock_profile=full rknpu.freq_mhz=800"
+fdt set /chosen stdout-path "serial2:1500000n8"
+fdt print /chosen bootargs
+booti 0x00400000 - 0x48000000
+```
+
+如果之后重新烧录 Linux，先在板端 Linux 用下面命令确认 `mmcblk0p2` 的 `PARTUUID`，再同步替换上面的 `root=PARTUUID=...`：
+
+```bash
+lsblk -o NAME,FSTYPE,SIZE,MOUNTPOINT,PARTUUID
+```
+
+### StarryOS 主抓球流程
+
+板端 StarryOS 输入：
+
+```bash
+cd /home/orangepi/starry/app
+env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib \
+  TENNIS_PERF_MODE=aggressive \
+  ./tennis tennis.rknn /dev/ttyS6 0 /dev/ttyS3
+```
+
+启动后重点确认日志中出现：
+
+```text
+LIVE_PERF_CONFIG mode=aggressive npu_cores=0 perception_priority=30 motor_priority=50 verified=1
+MOTOR_UART_IO mode=paired
+[detect] NPU cores=0
+```
+
+### SOTA 状态机 benchmark
+
+用于复现实验数据、导出 CSV：
+
+```bash
+cd /home/orangepi/starry/app
+TS=$(date +%Y%m%d_%H%M%S)
+env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib \
+  TENNIS_PERF_MODE=aggressive \
+  ./tennis bench-live tennis.rknn /dev/ttyS6 0 /dev/ttyS3 \
+  --warmup 5 \
+  --repeat 50 \
+  --mode drive \
+  --require-ball on \
+  --csv "result/bench-live-sota-full800-aggressive_${TS}.csv"
+```
+
+只观察、不带动作的对照命令：
+
+```bash
+cd /home/orangepi/starry/app
+TS=$(date +%Y%m%d_%H%M%S)
+env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib \
+  TENNIS_PERF_MODE=aggressive \
+  ./tennis bench-live tennis.rknn none 0 none \
+  --warmup 5 \
+  --repeat 50 \
+  --mode observe \
+  --require-ball on \
+  --csv "result/bench-live-sota-full800-aggressive-observe_${TS}.csv"
+```
+
+### 结果拉取
+
+Windows CMD/PowerShell：
+
+```bat
+scp -r orangepi@192.168.137.250:/home/orangepi/starry/app/result G:\OS\result
+```
+
+如果重烧 Linux 后提示 host key 变化：
+
+```bat
+ssh-keygen -R 192.168.137.250
+```
