@@ -464,3 +464,24 @@ sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis test-arm
 # 机械臂抓取动作
 sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis test-arm /dev/ttyS3 pick
 ```
+
+
+## starry 与 linux 切换问题
+
+1. 如下
+
+```
+[  5.214584 0 axplat_dyn::drivers::blk::rockchip_sd:58] rockchip-sd at 0xfe2c0000 init attempt 2 failed: command 8 failed with status 0x104, response [0, 0, 0, 0]
+[  5.248624 0 axplat_dyn::drivers::blk::rockchip_sd:58] rockchip-sd at 0xfe2c0000 init attempt 3 failed: command 8 failed with status 0x104, response [0, 0, 0, 0]
+[  5.269966 0 axplat_dyn::drivers::blk::rockchip_sd:72] rockchip-sd at 0xfe2c0000 is not usable by simple-sdmmc: command 8 failed with status 0x104, response [0, 0, 0, 0]
+[  5.326490 0 rsext4::ext4::mount:417] Mount failed: EUCLEAN: Structure needs cleaning
+panicked at os/arceos/modules/axfs-ng/src/lib.rs:119:9:
+failed to initialize filesystem on disk0 partition 2 (<unnamed>, fs=ext4, lba 2158592..60456960): AxErrorKind::Io
+<backtrace disabled>
+```
+
+```bash
+# 板端 linux
+sudo touch /forcefsck
+sudo reboot
+```

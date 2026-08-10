@@ -51,6 +51,8 @@ Starry shell 通常以 `root` 身份运行，可以根据实际环境省略 `sud
 test-uvc -> test-yolo -> test-npu -> bench-image/bench-dir -> bench-live -> bench-uvc/bench-motor/bench-arm -> test-motor -> test-arm -> 主流程
 ```
 
+优化消融实验可参考 `docs/优化消融实验计划.md`。板端也可以使用 `aka-rk3588/tools/run_ablation_case.sh` 生成统一命名的 benchmark 命令；该脚本只封装现有环境变量和参数，不改变应用逻辑。
+
 下面的示例命令默认在 `/home/orangepi/starry/app` 运行。目录约定：
 
 | 目录 | 用途 |
