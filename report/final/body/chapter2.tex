@@ -1,0 +1,176 @@
+\chapter{环境与工作流}
+
+\section{硬件与软件环境}
+
+实验平台由开发机、板端 Linux 和 StarryOS 三部分组成。硬件核心为开发板 Orange Pi 5 Plus，其 SoC 为 RK3588，集成多核 CPU、三核 NPU、多个 UART 控制器和 USB 3.0 控制器。围绕该主板搭建的机器人硬件包括 UVC 摄像头、双轮底盘控制器和串口机械臂等。软件侧则同时维护 Linux 基线环境和 StarryOS 目标环境，用于区分“应用逻辑问题”和“操作系统路径问题”。
+
+\begin{longtable}{p{0.22\textwidth}p{0.30\textwidth}p{0.38\textwidth}}
+\caption{软硬件环境}\\
+\toprule
+\tablehead 类别 & \tablehead 组件 & \tablehead 作用 \\
+\midrule
+计算平台 & Orange Pi 5 Plus / RK3588 & 提供 CPU、NPU、UART、USB 与 eMMC/SD 启动能力 \\
+视觉链路 & UVC 摄像头 + MJPEG 输出 & 作为状态机输入，覆盖采集、解码和预处理路径 \\
+执行链路 & 底盘控制器、机械臂串口控制板 & 对应 drive 模式中的电机与抓取动作 \\
+板端 Linux & Orange Pi Linux + RKNN Runtime & 作为硬件功能与性能基线 \\
+目标系统 & StarryOS / tgoskits & 负责调度、驱动、内存管理与系统级优化 \\
+用户程序 & aka-rk3588 / tennis & 实现检测、状态机、benchmark 和硬件控制 \\
+\bottomrule
+\end{longtable}
+
+\begin{center}
+\fbox{\parbox{0.86\textwidth}{图占位：硬件连接图。建议包含 Orange Pi 5 Plus、摄像头、底盘 UART、机械臂 UART、电源和 PC。}}
+\end{center}
+
+\section{代码与产物布局}
+
+仓库目录结构：
+
+\begin{lstlisting}[language=Bash]
+/project3136859-381631
+  |-- tgoskits/           # Starry 系统工程
+  |-- aka-rk3588/         # tennis 用户程序
+  |-- docs/               # 核心工作、阶段性说明文档
+  |-- data/               # 测试数据
+  `-- report/             # 技术文档 Latex 源码
+\end{lstlisting}
+
+板端 Linux 与 Starry 共享根文件系统，而这目录结构一致：
+
+\begin{lstlisting}[language=Bash]
+/home/orangepi/starry
+  |-- starryos/                    # Starry 构建产物
+  |   |-- orangepi-5-plus.dtb
+  |   `-- starryos.bin
+  |-- aka-rk3588/                  # 应用程序源码
+  |   |-- CMakeLists.txt
+  |   |-- build_rk3588.sh          # 板端/交叉编译脚本
+  |   |-- tools/
+  |   |   `-- photo_infer_pick.sh  # 拍照+推理+抓取+记录辅助脚本
+  |   `-- build/                   # 板端编译输出目录
+  |       |-- tennis               # 编译出的可执行文件
+  |       `-- ...
+  |-- app/                         # 实际运行目录
+  |   |-- tennis                   # 当前运行的主程序
+  |   |-- tennis.conf              # 当前运行使用的配置文件
+  |   |-- tennis.rknn              # 模型文件
+  |   |-- runtime_lib/             # 运行时动态库
+  |   |-- test-images/             # benchmark 输入图片样本
+  |   |-- result/                  # 单步测试输出图片和 benchmark CSV
+  |   `-- uvc-fps-c/               # 相机相关测试/依赖目录
+  `-- yolov8/
+\end{lstlisting}
+
+\section{构建、部署与启动流程}
+
+主流程可以概括为：主机侧构建 StarryOS 镜像，板端 Linux 完成 Starry 安装、用户程序源码编译与硬件基线验证，随后通过 U-Boot 启动 StarryOS，在同一根文件系统下运行同一套用户程序并导出测试结果。
+
+\subsection{主机侧构建}
+
+主机侧主要负责构建 StarryOS 内核镜像。典型命令如下：
+
+\begin{lstlisting}[language=Bash]
+cd /tgoskits
+cargo build --release --target aarch64-unknown-none-softfloat
+\end{lstlisting}
+
+构建完成后，得到的核心产物为 tgoskits/target/aarch64-unknown-none-softfloat/release/starryos.bin，随后上传到板端 /home/orangepi/starry/starryos/ 下。
+
+\subsection{板端 Linux 验证与同步}
+
+板端 Linux 负责 Starry 安装、编译或更新用户程序，作为硬件与性能基线运行同一套应用。典型流程如下：
+
+准备 StarryOS：
+
+\begin{lstlisting}[language=Bash]
+sudo install -d -m 0755 /boot/starry
+sudo install -m 0644 /home/orangepi/starry/starryos/starryos.bin \
+  /boot/starry/starryos.bin
+sudo install -m 0644 /home/orangepi/starry/starryos/orangepi-5-plus.dtb \
+  /boot/starry/orangepi-5-plus.dtb
+sync
+
+sha256sum \
+  /boot/starry/starryos.bin \
+  /boot/starry/orangepi-5-plus.dtb
+\end{lstlisting}
+
+构建用户程序：
+
+\begin{lstlisting}[language=Bash]
+cd /home/orangepi/starry/aka-rk3588
+./build_rk3588.sh
+\end{lstlisting}
+
+在 Linux 下运行主流程或 benchmark 时，统一使用随包携带的运行库路径：
+
+\begin{lstlisting}[language=Bash]
+cd /home/orangepi/starry/app
+env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib \
+  ./tennis tennis.rknn /dev/ttyS6 0 /dev/ttyS3
+\end{lstlisting}
+
+同理，Linux 基线 benchmark 也在相同目录执行，例如：
+
+\begin{lstlisting}[language=Bash]
+TS=$(date +%Y%m%d_%H%M%S)
+sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib \
+  ./tennis bench-live tennis.rknn /dev/ttyS6 0 /dev/ttyS3 \
+  --warmup 5 --repeat 50 --mode drive --require-ball on \
+  --csv "result/linux-drive_${TS}.csv"
+\end{lstlisting}
+
+\subsection{U-Boot 启动 StarryOS}
+
+StarryOS 通过 U-Boot 从启动分区加载镜像和设备树，并在 bootargs 中指定根分区、串口参数以及 NPU 时钟等配置。实际启动流程如下：
+
+\begin{lstlisting}[language=Bash]
+mmc dev 1
+fatload mmc 1:1 0x00400000 /starry/starryos.bin
+fatload mmc 1:1 0x48000000 /starry/orangepi-5-plus.dtb
+fdt addr 0x48000000
+fdt resize 0x10000
+fdt rm /chosen bootargs
+fdt set /chosen bootargs \
+  "root=PARTUUID=<PARTUUID> rootwait rootfstype=ext4 \
+   earlycon=uart8250,mmio32,0xfeb50000 console=ttyS2,1500000 \
+   rknpu.clock_profile=full rknpu.freq_mhz=800"
+booti 0x00400000 - 0x48000000
+\end{lstlisting}
+
+其中，StarryOS 启动参数统一使用 PARTUUID 指定 rootfs，这一约束来自实际调试经验：重新烧录 Linux 或改变 MMC 初始化顺序时，设备名可能变化，使用 PARTUUID 更稳定。
+
+\subsection{板端运行与结果回收}
+
+启动进入 StarryOS 后，用户程序仍然在 Linux 预先准备好的 /home/orangepi/starry/app 目录下运行，并通过 LD\_LIBRARY\_PATH 指向随包携带的运行库。主流程、分阶段测试和 benchmark 都在该目录下执行。
+
+\begin{lstlisting}[language=Bash]
+cd /home/orangepi/starry/app
+export LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib
+\end{lstlisting}
+
+StarryOS 下的主抓球流程：
+
+\begin{lstlisting}[language=Bash]
+cd /home/orangepi/starry/app
+env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib \
+  TENNIS_PERF_MODE=aggressive \
+  ./tennis tennis.rknn /dev/ttyS6 0 /dev/ttyS3
+\end{lstlisting}
+
+StarryOS 下的整环 benchmark：
+
+\begin{lstlisting}[language=Bash]
+TS=$(date +%Y%m%d_%H%M%S)
+env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib \
+  TENNIS_PERF_MODE=aggressive \
+  ./tennis bench-live tennis.rknn /dev/ttyS6 0 /dev/ttyS3 \
+  --warmup 5 --repeat 50 --mode drive --require-ball on \
+  --csv "result/starry-drive_${TS}.csv"
+\end{lstlisting}
+
+测试结果默认写入 result/，随后由开发机回收用于离线分析：
+
+\begin{lstlisting}[language=Bash]
+scp -r orangepi@ip:/home/orangepi/starry/app/result .
+\end{lstlisting}

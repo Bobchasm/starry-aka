@@ -1,0 +1,123 @@
+\chapter{Benchmark 与测试体系}
+
+\section{测试入口设计}
+
+建立分层 benchmark 体系。主要存在实际抓球流程测试、完整闭环独立阶段测试：采集、解码、推理、决策、动作和整环时序。每个测试入口尽量保证参数可控、结果可导出，并与现场真实运行路径复用相同代码。
+
+\begin{longtable}{p{0.15\textwidth}p{0.20\textwidth}p{0.57\textwidth}}
+\caption{主要测试入口}\\
+\toprule
+\tablehead 入口 & \tablehead 层级 & \tablehead 目的 \\
+\midrule
+test-uvc & 采集 & 检查 UVC 打开、取帧和帧大小是否正常 \\
+test-npu & 推理 & 检查模型加载、单次推理、长期运行稳定性 \\
+bench-image & 单图 benchmark & 排除摄像头波动，仅测解码、推理与后处理 \\
+bench-live & 整环 benchmark & 测量摄像头到动作的一轮完整闭环 \\
+bench-motor & 动作链路 & 量化 UART 电机时序，并验证 RR 动作窗口 \\
+bench-arm & 机械臂链路 & 验证机械臂串口与抓取动作序列 \\
+\bottomrule
+\end{longtable}
+
+提供统一测试参数，用于控制预热轮次、正式重复次数、运行模式以及结果导出方式等。把测试入口和实验变量分离开，而无需为每一种实验重新编写独立测试程序。
+
+\begin{longtable}{p{0.28\textwidth}p{0.65\textwidth}}
+\caption{测试入口常用参数}\label{tab:bench-common-options}\\
+\toprule
+\tablehead 参数 & \tablehead 含义 \\
+\midrule
+\texttt{-{}-warmup N} & 预热轮次。前 N 轮仅用于稳定摄像头曝光、缓存与 runtime 状态，不计入最终统计结果 \\
+\texttt{-{}-repeat N} & 正式测试轮次。该参数决定 benchmark 实际统计的样本数量，是批量采样和对比实验中最常用的控制项 \\
+\texttt{-{}-mode observe|drive|inference} & 运行模式。observe 用于只执行感知与影子决策，drive 用于执行真实底盘与机械臂动作，inference 常用于单图推理 benchmark \\
+\texttt{-{}-timeout-ms N} & 单轮采集等待超时时间，主要用于 UVC 与 bench-live 相关测试，用于区分取帧超时和正常慢路径 \\
+\texttt{-{}-require-ball on|off} & 是否要求当前轮必须检测到有效目标。开启后，只有存在可用球目标的样本才计为成功 \\
+\texttt{-{}-csv PATH} & 指定 CSV 输出路径，用于保存不同系统、模式与参数组合下的测试结果 \\
+\texttt{-{}-infer-log on|off} & 是否打印推理阶段详细日志，用于排查坏帧、输出格式与 runtime 异常 \\
+\texttt{-{}-output-mode fp16|fp32|auto} & 指定输出获取与格式转换策略，主要服务于 FP16/output 消融实验 \\
+\texttt{-{}-npu-cores auto|0|1|2|0\_1|0\_1\_2|all} & 指定 RKNN Runtime 使用的 NPU core mask，用于 NPU core 消融和运行时 A/B 测试 \\
+\texttt{-{}-sched-priority 0..99} & 指定动作类测试使用的调度优先级，主要用于 bench-motor 等验证 RR 动作窗口的测试 \\
+\bottomrule
+\end{longtable}
+
+
+
+\section{阶段测试}
+
+用于排查和测试某一阶段/组件不稳定或运行慢。如，当 bench-live 显示整轮耗时很高时，可进一步用 bench-image 排除 UVC 影响；当状态机动作幅度异常时，可用 bench-motor 单独观测 UART 命令发送、ACK 等待和脉冲超时。实例如下：
+
+\begin{lstlisting}[language=Bash]
+# 单图推理 benchmark
+env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib \
+  ./tennis bench-image tennis.rknn test-images/sample.jpg \
+  --warmup 5 --repeat 100 --mode inference \
+  --csv result/bench-image.csv
+
+# 电机动作 benchmark
+env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib \
+  ./tennis bench-motor /dev/ttyS6 forward \
+  --warmup 2 --repeat 20 --sched-priority 50 \
+  --csv result/bench-motor.csv
+\end{lstlisting}
+
+当系统改动影响到了整环数据时，可以快速区分问题出在 NPU 路径、UVC 路径，还是 UART 动作路径。如 MJPEG 坏帧问题最终表现为 bench-live 中的 decode failed，而不是 rknn\_run 本身异常。
+
+\section{状态机整环 benchmark}
+
+bench-live 用于量化一轮状态机闭环，将摄像头采集、解码、预处理、RKNN 推理、后处理、状态机决策和动作阶段拆成具体量化指标。
+
+\begin{lstlisting}[language=Bash]
+env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib \
+  TENNIS_PERF_MODE=aggressive \
+  ./tennis bench-live tennis.rknn /dev/ttyS6 0 /dev/ttyS3 \
+  --warmup 5 --repeat 50 --mode drive --require-ball on \
+  --csv "result/bench-live-sota.csv"
+\end{lstlisting}
+
+bench-live 之所以是决赛阶段最关键的 benchmark，是因为它既保留了真实应用中的摄像头和串口路径，又将整轮时间拆分成可分析字段。在 observe 模式下，状态机会进行“影子决策”但不真正驱动硬件；在 drive 模式下，底盘和机械臂动作会真实执行。因此，同一测试入口既能服务基础性能分析，也能服务最终抓球闭环。
+
+从实现上看，bench-live 的关键流程位于 aka-rk3588/perf/live\_loop\_bench.cpp，其主循环依次调用 capture.getFrame、decode\_mjpeg\_letterbox、detect\_run 和 run\_control\_step，并在感知阶段和动作阶段分别切换调度优先级。
+
+\section{测试指标}
+
+实验分析主要围绕如下指标展开：
+
+\begin{longtable}{p{0.24\textwidth}p{0.70\textwidth}}
+\caption{Benchmark 核心指标}\\
+\toprule
+\tablehead 指标 & \tablehead 含义 \\
+\midrule
+capture\_wait\_us & 等待 UVC 下一帧到来的时间，受摄像头帧率与调度唤醒影响 \\
+decode\_preprocess\_us & MJPEG 解码、resize、letterbox 与颜色格式转换时间 \\
+inputs\_set\_us & 用户态输入拷贝到 RKNN Runtime 的时间 \\
+rknn\_run\_us & NPU 推理主体时间，判断系统级推理优化是否生效的核心指标 \\
+outputs\_get\_us & 输出同步和格式转换时间，与 FP16/output 配置相关 \\
+postprocess\_us & 检测后处理和筛框时间 \\
+decision\_us & 状态机根据检测结果产生动作的时间 \\
+actuation\_us & drive 模式中一次动作窗口的主机侧耗时 \\
+total\_us & 一轮完整闭环的总时间 \\
+success/has\_ball & 是否成功完成当前轮采样，以及当前轮是否具有有效目标 \\
+\bottomrule
+\end{longtable}
+
+\section{测试范式与可靠性}
+
+为保证测试结果可解释，采用几组固定的测试范式。
+
+\subsection{Observe 与 Drive}
+
+observe 模式关闭真实硬件动作，用于分析纯感知链路；drive 模式保留真实底盘与机械臂动作，用于评估闭环行为。前者更适合定位系统瓶颈，后者更接近最终任务。
+
+\subsection{Linux 与 StarryOS}
+
+Linux 结果主要用作参考基线，参考相同模型和硬件在成熟系统上能跑到什么水平；StarryOS 结果用于分析不同系统优化之间的收益边界。
+
+\subsection{Baseline、RR 与 Aggressive}
+
+baseline 表示不显式启用 RR 调度窗口；rr 表示仅启用感知和动作窗口的调度优先级；aggressive 则在此基础上叠加更激进的 NPU core 选择。划分能够区分系统能力和应用使用系统能力的方式。
+
+\subsection{可靠性约束}
+
+现场测试中，电量不足、串口线松动、摄像头忙占、坏帧以及重复运行后的状态残留，都会显著影响数据解释。因此每组正式数据采集前均遵循如下约束：保证机器人单进程运行、相机已重新打开、电机电源充足、球位于可观测区域，并在必要时重启 StarryOS 清理运行时状态。
+
+\begin{center}
+\fbox{\parbox{0.86\textwidth}{图占位：benchmark CSV 字段分解图。建议画出一帧从 UVC 到动作结束的时间轴。}}
+\end{center}
