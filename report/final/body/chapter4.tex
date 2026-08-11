@@ -1,0 +1,99 @@
+\chapter{用户态程序}
+
+\section{硬件控制适配}
+
+决赛阶段用户程序建立在 aka-rk3588 目录下，旨在把看球、追球、对准、抓取组织成一个可以在 Linux 与 StarryOS 间复用的统一程序。为此，在已有检测程序基础上补齐了底盘 UART 控制、机械臂抓取序列、配置文件读取以及 benchmark/trace 导出逻辑，并尽量保持硬件接口与状态机逻辑解耦。用户程序主要分为四层：
+
+\begin{enumerate}
+\item 设备层：UvcCapture、Motor、Zp10sArmDriver 等硬件接口；
+\item 推理层：模型加载、MJPEG 解码、letterbox、detect\_run；
+\item 决策层：状态机和动作选择；
+\item 观测层：bench-live、live-drive trace 和 CSV 导出。
+\end{enumerate}
+
+\section{状态机}
+
+主流程状态机的核心思想是每一帧做一次短动作，然后立即重新观察，不依赖长时间开环动作，而是将一次抓球过程拆成多个短脉冲闭环。对应的状态主要包括搜索、追踪、抓取前对准、抓取和恢复等。
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.92\textwidth]{figures/状态机转移图.png}
+\caption{状态机}
+\end{figure}
+
+单次状态机循环主要逻辑如下，程序首先完成一轮图像采集、解码和检测，随后在所有候选框中选择当前主目标，并基于面积、置信度、中心位置和底边高度等观测量更新状态。若当前帧没有稳定目标，系统不会立即执行大幅度搜索，而是进入 SEARCH，通过短促扫描脉冲或暂时保持来等待下一帧结果；若检测到目标但其面积仍较小，系统进入 TRACK，根据球的横向偏移量和估计距离选择直行、弧线修正或短转向；当球已经靠近抓取区但横向尚未对准时，系统进入 PRE\_GRAB，只执行低速、短时的微调动作，避免继续前冲导致越过目标；当球同时满足距离、横向和置信度条件后，系统会在 PRE\_GRAB 中连续确认若干帧，确认成功后停车并触发机械臂抓取，最后进入 RECOVER，等待抓取动作结束并将控制权交回下一轮视觉循环。伪代码如下：
+
+\begin{lstlisting}
+frame = capture_and_detect()
+
+if frame has no stable ball:
+    enter SEARCH
+    issue short scan pulse or hold-reacquire
+else if close_but_not_centered(ball):
+    enter PRE_GRAB
+    issue short close-align pulse
+else if ready_to_grab(ball):
+    enter PRE_GRAB
+    stop chassis and accumulate confirm count
+    if confirm count reaches threshold:
+        enter GRAB
+        run arm pick sequence
+        enter RECOVER
+else:
+    enter TRACK
+    if near zone:
+        issue short near-forward or near-align pulse
+    else if ball is centered:
+        issue distance-scaled forward pulse
+    else:
+        issue aim-turn or turn pulse
+\end{lstlisting}
+
+其中，SEARCH 与 TRACK 的分界并不以状态名决定，而以视觉条件决定：若当前帧没有稳定目标，状态机回到搜索；若目标存在但尚未达到抓取条件，则进入追踪或近距离微调。
+
+在具体实现中，状态机的参数没有硬编码在控制流程中，而是通过 tennis.conf 暴露为可调阈值，例如抓取面积阈值、抓取前横向容忍范围、搜索速度、追踪脉冲长度等。以 aka-rk3588/tennis.cpp 为例，TRACK\_CONF\_THRESH、TRACK\_MIN\_AREA、GRAB\_AREA 和 GRAB\_BOTTOM\_Y 分别控制“是否接受该检测框”“多远开始追球”和“多近才允许抓取”。
+
+
+\section{机械臂与底盘控制}
+
+底盘和机械臂都通过 UART 控制，但它们在软件中的时序要求完全不同。底盘动作需要高频、短脉冲、可中断；机械臂动作则更像少量长序列命令。用户程序分别实现了：
+
+\begin{itemize}
+\item \textbf{底盘控制}：对左右轮分别下发速度，支持 forward、turn、aim 和 stop 等短动作；
+\item \textbf{机械臂控制}：封装 origin、pick 等高层动作，将多关节角度序列隐藏在控制器内部。
+\end{itemize}
+
+底盘动作直接参与状态机主循环，机械臂动作则只在确认抓取后触发。若把机械臂也放进每帧闭环中，不仅会破坏响应性，还会让 benchmark 数据难以解释。同时程序在发送完启动命令并收到 ACK 后，不再额外完整睡满请求时长，而是从动作开始时刻计算绝对截止时间，把 UART ACK 延迟从动作脉冲中扣除，减少 Sleep 时间过长导致的过冲。
+
+\section{SOTA 用户程序配置}
+
+用户程序的最终推荐配置以最接近真实抓球闭环为目标，同时兼顾 benchmark 数据和现场运行稳定性。
+
+TENNIS\_PERF\_MODE=aggressive 表示用户程序将在感知阶段和动作阶段分别请求更积极的调度支持，并启用当前推荐的实时运行策略；TENNIS\_NPU\_CORES=auto 则保持 RKNN Runtime 的默认核心选择逻辑。
+
+实例状态机循环命令如下：
+
+\begin{lstlisting}[language=Bash]
+cd /home/orangepi/starry/app
+TS=$(date +%Y%m%d_%H%M%S)
+env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib \
+  TENNIS_PERF_MODE=aggressive \
+  TENNIS_NPU_CORES=auto \
+  ./tennis bench-live tennis.rknn /dev/ttyS6 0 /dev/ttyS3 \
+  --warmup 5 \
+  --repeat 50 \
+  --mode drive \
+  --require-ball on \
+  --csv "result/bench-live-sota_${TS}.csv"
+\end{lstlisting}
+
+与该用户程序配置配套的 StarryOS 启动参数为：
+
+\begin{lstlisting}[language=Bash]
+rknpu.clock_profile=full
+rknpu.freq_mhz=800
+\end{lstlisting}
+
+rknpu.clock\_profile=full 表示在 RKNPU 驱动初始化阶段启用当前推荐的一组完整 NPU 相关 clock gate，使 NPU0/NPU1/NPU2、root、timer 和控制通路处于较稳定的工作状态；rknpu.freq\_mhz=800 表示将 NPU DSU 目标频率设置在 800\,MHz 档位。
+
+因此，本文当前的 SOTA 运行方案可以概括为：系统侧使用 full800 启动配置，应用侧使用 TENNIS\_PERF\_MODE=aggressive 和 TENNIS\_NPU\_CORES=auto 运行配置。这样写的目的，是把硬件初始化策略和用户态调度/推理策略明确分开，便于后续实验对系统层和应用层分别进行消融分析。

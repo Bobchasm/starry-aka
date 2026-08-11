@@ -1,0 +1,626 @@
+\chapter{系统层优化}
+
+\section{系统调度}
+
+在基线测试中在离线单图或单次推理场景下，StarryOS 已经能够完成正常推理，单次 NPU 执行时间处于百毫秒量级；但一旦进入 bench-live 这类连续状态机链路，rknn\_run 和整轮闭环时间就被放大到了秒级。以基线数据为例，单图推理测试中 StarryOS 的 rknn\_run 量级约为 176\,ms，而在 bench-live --mode drive 的 baseline 配置下，rknn\_run 的 p50 约为 1759\,ms，非抓取闭环 loop\_total 的 p50 约为 2070\,ms。
+
+这说明，问题并不只是模型推理，而更可能出现在连续实时链路中的等待、唤醒和调度路径上。换言之，单次离线推理更多反映的是 RKNN Runtime 与 NPU 驱动的基础能力，而状态机连续推理反映的则是一个更完整的系统问题：摄像头新帧到来后，感知线程能否及时获得 CPU；底盘线程在 UART/I/O 等待结束后，能否立即恢复执行并发出下一条控制命令；这些环节中的任何一次排队，都可能被累计进看似属于推理的总耗时中。基于这一组数据，考虑将调度优化聚焦在实时视觉链路中的感知窗口、动作窗口以及 I/O 唤醒语义之上。
+
+\subsection{多级队列}
+
+多级队列是后续 RR 优先级语义成立的前提。若 ready queue 仅保留单层 FIFO 或统一 RR 结构，则用户态设置的优先级无法参与内核选核决策，sched\_setscheduler() 也只能停留在接口层。对于本项目的实时视觉闭环，这一缺陷会直接表现为：感知线程、动作线程与普通后台任务被等价对待，关键链路无法获得稳定的调度顺序。
+
+主要实现体现在：components/axsched/src/lib.rs 为调度器抽象补齐了 set\_priority() 和 should\_preempt() 钩子，使优先级成为调度器接口的一部分；components/axsched/src/round\_robin.rs 将原先的单队列 RR 改造为按优先级分层的 ready queue；os/arceos/modules/axtask/src/api.rs 与 run\_queue.rs 将这一能力接入任务创建和入队路径。
+
+
+对于调度算法，主要概括为两层选择。第一层在所有非空 ready queue 中选取最高优先级队列；第二层在该优先级队列内部执行 RR 轮转。每次调度决策遵循如下逻辑：
+
+\begin{enumerate}
+    \item 在所有 ready task 中找到最高优先级 p
+    \item 从优先级 p 对应的队列头部取出一个任务
+    \item 若该任务时间片未耗尽且被抢占，则放回队首
+    \item 否则重置时间片并放回队尾
+    \item 当更高优先级任务进入 ready 状态时，当前任务允许被抢占
+\end{enumerate}
+
+不同优先级之间严格按优先级选择，因而关键线程不会被普通后台线程长期压住；同一优先级内部仍保留 RR 的公平性，不会因为引入优先级而退化为完全静态的固定调度。
+
+在队列设计上，维护一组按优先级分层的就绪队列。每个优先级对应一个链表，链表中的元素是当前处于 ready 状态且优先级相同的任务所有这些链表再由一个按优先级索引的容器统一维护。于是，调度器内部同时存在两类队列语义：纵向上是不同优先级层之间的选择关系，横向上是同一优先级层内部的 RR 队列。调度器需要维护：
+
+\begin{itemize}
+\item 任务入队时必须被放入与其当前优先级一致的链表中，入队路径先设置优先级，再暴露任务
+\item 任务优先级在排队期间可能发生变化，因此调度器除了维护任务的当前逻辑优先级，还需要记录其入队时所在的优先级层，用于在出队时检查是否发生了跨层变更
+\item 某一优先级链表在任务移除后可能变为空，此时需要同时回收该层的空队列，避免 ready queue 中残留无效层级。
+\end{itemize}
+
+关于队列数据结构，多级队列需要改变 ready task 的组织方式。调度器 RRScheduler 不再维护单个链表，而是维护一个以优先级为键的 BTreeMap，每个优先级对应一个链表队列：
+
+\begin{lstlisting}[language=Rust]
+pub struct RRScheduler<T, const MAX_TIME_SLICE: usize> {
+    ready_queues: BTreeMap<isize, List<Arc<RRTask<T, MAX_TIME_SLICE>>>>,
+}
+\end{lstlisting}
+
+队列中的元素为是带有调度元数据的任务对象 RRTask：
+
+\begin{lstlisting}[language=Rust]
+pub struct RRTask<T, const MAX_TIME_SLICE: usize> {
+    inner: T,
+    priority: AtomicIsize,
+    queued_priority: AtomicIsize,
+    time_slice: AtomicIsize,
+    links: Links<Self>,
+}
+\end{lstlisting}
+
+其中，inner 保存底层任务对象；priority 表示任务当前逻辑优先级；queued\_priority 记录任务进入 ready queue 时所属的优先级层；time\_slice 维护 RR 时间片；links 用于将任务挂接到对应优先级链表中。
+
+使用 BTreeMap 是为了在固定优先级范围内直接获取当前最高优先级的非空队列。在此基础上，pick\_next\_task() 通过 last\_key\_value() 选取最高优先级队列，再从该队列头部弹出一个任务；若同优先级下仍有其他任务，则它们继续以 RR 顺序轮转：
+
+\begin{lstlisting}[language=Rust]
+fn pick_next_task(&mut self) -> Option<Self::SchedItem> {
+    let priority = *self.ready_queues.last_key_value()?.0;
+    let task = self.ready_queues
+        .get_mut(&priority)
+        .and_then(List::pop_front)?;
+    if task.priority() == priority {
+        return Some(task);
+    }
+    self.push_back(task);
+    ...
+}
+\end{lstlisting}
+
+queued\_priority 用于处理任务排队期间的优先级变化。若任务在 ready queue 中被远程修改优先级，调度器需要在出队时比较“当前逻辑优先级”和“排队时优先级层”是否一致，并在不一致时进行惰性修复，而不是直接修改其他 run queue 正在持有的链表链接。
+
+用户态和任务系统的接入点位于 axtask/src/api.rs 与 axtask/src/run\_queue.rs。前者新增了按优先级创建和修改任务的接口：
+
+\begin{lstlisting}[language=Rust]
+pub fn spawn_task_with_priority(task: TaskInner, priority: isize)
+    -> Option<AxTaskRef>;
+
+pub fn set_task_priority(task: &AxTaskRef, priority: isize) -> bool;
+\end{lstlisting}
+
+后者把先设置优先级，再暴露任务固化到 run queue 入队路径中：
+
+\begin{lstlisting}[language=Rust]
+pub fn add_task_with_priority(&mut self, task: AxTaskRef, priority: isize) -> bool {
+    let mut scheduler = self.inner.scheduler.lock();
+    if !scheduler.set_priority(&task, priority) {
+        return false;
+    }
+    scheduler.add_task(task);
+    true
+}
+\end{lstlisting}
+
+若任务先以默认优先级进入可运行集合，再由其他路径异步修改优先级，则 ready queue 中会短暂出现语义不一致：任务已经可运行，但其调度层级尚未稳定。当前实现避免了这一中间态，使优先级成为入队原子语义的一部分。相应地，set\_task\_priority() 承担运行期更新职责，用于后续 RR syscall 和关键时间窗口优先级切换。
+
+\subsection{RR 优先级}
+
+在多级 ready queue 建立之后，优先级不仅要在调度器内部存在，还必须能够被用户态显式设置、被内核校验，并在后续查询时稳定回读。否则，应用程序虽然可以在逻辑上区分感知窗口和动作窗口，但这些语义无法真正进入调度器。于是补齐了兼容 POSIX 的 RR 调度接口，使用户程序能够沿用 sched\_setscheduler()、sched\_setparam()、sched\_getscheduler() 和 sched\_getparam() 这一套标准接口，对关键线程实施短时间的实时优先级提升。
+
+与 Linux 全量实时调度不同，这里实现一个范围受控的 RR 优先级子集。系统支持两种策略：普通线程使用 SCHED\_NORMAL，优先级固定为 0；实时线程使用 SCHED\_RR，优先级范围为 1--99。这样接口语义足够接近 Linux，用户程序无需为 StarryOS 额外维护一套私有调度 API；策略空间被严格收敛后，调度器、线程对象和系统调用路径能够围绕同一组不变量实现，不会把复杂性扩散到整个内核。
+
+其首先体现在线程对象内部的调度状态上。系统在 Thread 中增加了一个独立的调度属性块 SchedState，用于保存用户可见的策略与优先级：
+
+\begin{lstlisting}[language=Rust]
+pub struct SchedState {
+    pub policy: i32,
+    pub priority: i32,
+}
+
+pub struct Thread {
+    ...
+    sched: SpinNoIrq<SchedState>,
+}
+\end{lstlisting}
+
+其中，policy 保存线程当前使用的调度策略，priority 保存与该策略对应的优先级；二者并不直接等同于 ready queue 中某一条链表的位置，而是作为线程对象上的稳定语义状态存在。这样的分层是必要的，因为调度器内部维护的是瞬时的 ready queue 结构，而系统调用返回值要求的是可持续、可回读、与线程生命周期绑定的调度属性。将二者拆开之后，线程即使暂时不在 ready queue 中，也仍然能够正确回答当前策略和优先级。
+
+为保证 fork/clone 后的线程语义一致，clone 路径还会显式复制父线程的调度状态，而不重新落回默认值：
+
+\begin{lstlisting}[language=Rust]
+let parent_sched = parent_thread.sched_state();
+...
+thr.set_sched_state(parent_sched);
+\end{lstlisting}
+
+这使由用户程序派生出来的感知线程、动作线程和辅助线程能够继承同一套调度初始语义，避免线程创建后短暂出现内核状态已复制、调度属性却被重置的不一致阶段。
+
+在此基础上，kernel/src/syscall/task/schedule.rs 实现了最小 RR 语义。系统先在 syscall 入口完成策略与优先级约束检查：
+
+\begin{lstlisting}[language=Rust]
+match policy as u32 {
+    SCHED_NORMAL if priority == 0 => ...,
+    SCHED_RR if (1..=99).contains(&priority) => ...,
+    _ => Err(AxError::InvalidInput),
+}
+\end{lstlisting}
+
+保证两个核心不变量：普通调度与实时调度的优先级空间严格分离；线程对象中不会写入调度器无法解释的状态。换言之，非法参数会在进入 ready queue 之前被拦截，而不是等到调度阶段才暴露错误。
+
+随后，系统继续检查调用方是否有权限修改目标线程的调度属性。对应实现既检查线程归属，也检查是否具备 CAP\_SYS\_NICE 权限：
+
+\begin{lstlisting}[language=Rust]
+if caller_cred.euid != 0
+    && caller_cred.euid != target_cred.euid
+    && caller_cred.uid != target_cred.uid
+{
+    return Err(AxError::OperationNotPermitted);
+}
+
+if state.policy as u32 == SCHED_RR && !caller_cred.has_cap_sys_nice() {
+    return Err(AxError::OperationNotPermitted);
+}
+\end{lstlisting}
+
+权限校验之后，syscall 路径不只修改 Thread 中保存的 SchedState，而同时更新调度器中的实际优先级。以 sys\_sched\_setscheduler() 为例，其关键路径如下：
+
+\begin{lstlisting}[language=Rust]
+let state = validate_sched_state(policy, param.sched_priority)?;
+let task = get_sched_thread(pid)?;
+check_sched_permission(task.as_thread(), state)?;
+let _guard = NoPreempt::new();
+if !ax_task::set_task_priority(&task, state.priority as _) {
+    return Err(AxError::InvalidInput);
+}
+task.as_thread().set_sched_state(state);
+\end{lstlisting}
+
+NoPreempt 守卫保证状态切换期间不会发生本地抢占；ax\_task::set\_task\_priority() 负责把优先级真正写入底层调度器，使 ready queue 层级立即可见；只有当底层更新成功之后，线程对象中的 SchedState 才被提交。于是，用户态看到的调度属性与调度器实际使用的优先级保持一致，不会出现查询显示已提升优先级、但 ready queue 仍停留在旧层级的分裂状态。
+
+查询路径则直接从线程对象回读同一份状态：
+
+\begin{lstlisting}[language=Rust]
+pub fn sys_sched_getscheduler(pid: i32) -> AxResult<isize> {
+    let task = get_sched_thread(pid)?;
+    Ok(task.as_thread().sched_state().policy as _)
+}
+
+pub fn sys_sched_getparam(pid: i32, param: *mut SchedParam) -> AxResult<isize> {
+    let task = get_sched_thread(pid)?;
+    let state = task.as_thread().sched_state();
+    param.vm_write(SchedParam {
+        sched_priority: state.priority,
+    })?;
+    Ok(0)
+}
+\end{lstlisting}
+
+因此，RR 优先级在 StarryOS 中形成完整链路：用户态设置策略和优先级，内核完成参数与权限校验，任务系统更新 ready queue 中的优先级层级，线程对象保存可回读的语义状态，查询接口返回同一份结果。
+
+\subsection{I/O 唤醒与中断响应}
+
+多级队列和 RR 优先级建立之后，实时链路中仍然存在延迟来源：任务已经被 I/O 事件唤醒，但没有立即重新获得 CPU。对于本项目的机器人工作负载，这一问题会同时出现在摄像头取帧、RKNN 同步等待以及 UART 控制应答等路径上。以底盘控制为例，线程在等待串口返回时进入阻塞态；ACK 到达之后，若系统只把该线程重新标记为 Ready，而当前 CPU 上的普通任务继续运行到下一次自愿让出时间片，那么这段额外等待会直接累积到 actuation 乃至整轮 loop\_total 统计中。
+
+从内核机制上看，一次阻塞式 I/O 通常包含四个阶段：线程主动睡眠，设备事件或中断到达，等待线程被唤醒，调度器重新选择运行者。前两个阶段更多取决于设备与驱动，后两个阶段则由内核的 wait/wakeup 语义决定。基线问题恰好集中在后半段：等待者已经满足继续运行条件，但系统没有把高优先级等待者刚刚就绪这一事实及时转化为调度动作。
+
+从 wait queue 与异步 waker 的实现方式可以看出。wait\_queue::notify\_one() 在选出一个等待者后，会调用 unblock\_one\_task(task, resched)；而异步 future 路径中的 AxWaker 在被唤醒时，则显式调用 rq.unblock\_task(task, false)：
+
+\begin{lstlisting}[language=Rust]
+pub fn notify_one(&self, resched: bool) -> bool {
+    let mut wq = self.queue.lock();
+    if let Some(task) = wq.pop_front() {
+        unblock_one_task(task, resched);
+        true
+    } else {
+        false
+    }
+}
+
+fn wake_by_ref(self: &Arc<Self>) {
+    if let Some(task) = self.task.upgrade() {
+        let mut rq = select_run_queue::<NoPreemptIrqSave>(&task);
+        *self.woke.lock() = true;
+        rq.unblock_task(task, false);
+    }
+}
+\end{lstlisting}
+
+这里反映出许多通用唤醒路径默认采用 resched=false，即让等待者回到就绪队列，但不强制当前任务立刻让出 CPU。这一语义本身适合普通异步任务，因为它能够减少不必要的抢占；但在本项目的实时视觉链路中，高优先级等待者恢复过慢，会把 I/O 完成后的软件排队时间一并吞进推理和动作统计。
+
+因此，核心优化在当被唤醒任务成功从 Blocked 转为 Ready 后，系统不只沿用原有的 resched 标志，还额外检查当前调度器是否已经认为新就绪任务应当抢占当前任务：
+
+\begin{lstlisting}[language=Rust]
+if self.inner.put_task_with_state(task, TaskState::Blocked, resched) {
+    if cpu_id == this_cpu_id() {
+        #[cfg(feature = "preempt")]
+        {
+            let current = crate::current();
+            #[cfg(feature = "sched-rr")]
+            let higher_priority_ready =
+                self.inner.scheduler.lock().should_preempt(&current);
+            #[cfg(not(feature = "sched-rr"))]
+            let higher_priority_ready = false;
+            if resched || higher_priority_ready {
+                current.set_preempt_pending(true);
+            }
+        }
+    }
+}
+\end{lstlisting}
+
+首先，原有的显式重调度路径完全保留，定时器和 wait queue 中那些本来就要求立刻切换的调用者不受影响。其次，在 RR 调度启用时，若新唤醒任务的优先级已经高于当前运行任务，即使上层调用者传入的是 resched=false，系统仍会设置 preempt\_pending，使本地 CPU 尽快进入重新调度。最后，同优先级或更低优先级的唤醒维持原行为，从而把额外抢占限制在真正影响实时性的场景中。
+
+这与前述多级队列形成直接配合。多级队列负责决定当前 ready task 中谁更重要，I/O 唤醒路径负责判断高优先级等待者刚刚变为 ready 时，是否应当立刻体现这种重要性。前者决定排序规则，后者决定排序结果何时生效；二者结合之后，RR 优先级才真正作用于摄像头、NPU 和 UART 等具有阻塞等待特征的路径。
+
+从验证结果看，QEMU 单核测试中，普通路径下 I/O 等待者从被唤醒到重新运行的延迟 p50 约为 149986\,$\mu$s，p99 约为 150248\,$\mu$s；启用优先级唤醒后，p50 降至 59\,$\mu$s，p99 降至 176\,$\mu$s。该结果说明，这一优化首先改变的是关键线程重新拿到 CPU 的时间点。在实时闭环场景中，这类等待缩短会继续传导到后续取帧、推理和动作阶段，因而能够解释连续链路中观测到的显著改善。
+
+\subsection{Linux 调度接口兼容}
+
+完成 RR 语义和唤醒路径改造后，还需要解决如何让同一套用户程序在 Linux 与 StarryOS 上以一致方式启用这些能力。如果应用直接调用 StarryOS 私有接口，那么 benchmark、状态机主程序和后续消融实验都需要维护分叉版本，测试结果也难以横向对齐。因此，系统侧选择补齐 Linux 常用的调度接口子集，使应用继续沿用标准调度 API，在不同系统上只切换实现环境，不切换调用方式。
+
+实际接入的接口包括 sched\_setscheduler、sched\_setparam、sched\_getscheduler、sched\_getparam 以及 sched\_get\_priority\_min/max。它们与前述 RR 实现共用同一套校验和状态更新逻辑，因此兼容层并不是额外包一层适配代码，而是把标准接口直接接入线程调度属性与底层 ready queue 更新路径。这样应用可以显式表达感知阶段和动作阶段的优先级要求，而内核返回值、调度器状态和后续行为都围绕同一组语义组织。
+
+在 perf/live\_perf\_config.cpp 中，load\_live\_perf\_config() 负责解析 TENNIS\_PERF\_MODE、TENNIS\_SCHED\_PRIORITY、TENNIS\_PERCEPTION\_PRIORITY 和 TENNIS\_NPU\_CORES 等环境变量，并在启动阶段完成参数检查与调度验证：
+
+\begin{lstlisting}[language=C++]
+if (strcmp(mode, "aggressive") == 0) {
+    config->mode = "aggressive";
+    config->motor_sched_priority = 50;
+    config->perception_sched_priority = 30;
+    config->npu_core_mode = DETECT_NPU_CORES_0;
+} else if (strcmp(mode, "rr") == 0 || strcmp(mode, "sched") == 0) {
+    config->mode = "rr";
+    config->motor_sched_priority = 50;
+    config->perception_sched_priority = 30;
+}
+\end{lstlisting}
+
+其中，rr 模式仅启用分阶段 RR 优先级；aggressive 模式在相同调度配置基础上进一步指定 NPU core 策略；baseline 则保持普通调度和默认 NPU 设置。应用先由配置模块给出本轮运行的目标策略，再由后续感知窗口和动作窗口分别请求对应调度状态。
+
+为了避免出现配置值合法、内核实际未生效的情况，应用启动时还会主动执行一次设置和回读验证：
+
+\begin{lstlisting}[language=C++]
+if (!configure_current_scheduler(priority, &elevated_policy, &elevated_priority)) {
+    return false;
+}
+...
+printf("LIVE_PERCEPTION_SCHED requested_priority=%d perception_policy=%d "
+       "perception_priority=%d ... verified=1\n",
+       priority, elevated_policy, elevated_priority);
+\end{lstlisting}
+
+这样用户程序、benchmark 和整机状态机共享同一套运行时开关，避免为了测试而维护额外控制路径；实验控制与应用逻辑本身被清晰分离，后续做运行时模式消融时，只需更换环境变量组合即可复现实验条件，而无需反复修改主程序代码。
+
+\begin{lstlisting}[language=Bash]
+TENNIS_PERF_MODE=rr
+TENNIS_PERF_MODE=aggressive
+\end{lstlisting}
+
+\section{内存管理}
+
+调度优化后，在实际操作时发现，系统仍然出现因为内存生命周期错误而表现出偶发坏帧、多轮运行后异常、长期压测后推理路径不稳定等问题。于是聚焦修复长期运行中的正确性问题，并为后续性能分析清理噪声。
+
+\subsection{RKNPU GEM 生命周期}
+
+RKNPU 驱动中的 GEM 缓冲承担着模型输入、输出、任务描述符以及 runtime 共享内存的承载职责，它的生命周期问题直接表现为两类故障
+
+\begin{itemize}
+\item 句柄已经销毁，但底层 DMA backing 仍被映射或被后续提交路径引用
+\item 句柄表迟迟不回收，长时间运行后不断累积无效对象。
+\end{itemize}
+
+两者分别对应悬垂访问风险与真实泄漏风险。对内存管理的修复，首先聚焦于这一组所有权关系的重新划分。
+
+核心思路是把用户态可见句柄与底层 DMA backing 的生命周期显式分离。驱动内部不再把一个 GEM 对象简单建模为 handle 到裸缓冲区的直接映射，而是引入带引用计数的 GemBuffer，由 Arc 持有真实 backing storage，GemPool 中的 handle 表只保存其中一个引用：
+
+\begin{lstlisting}[language=Rust]
+pub struct GemBuffer {
+    data: Mutex<DArray<u8>>,
+    size: usize,
+    lifetime: Arc<GemLifetimeStats>,
+}
+
+pub type GemBufferRetainer = Arc<GemBuffer>;
+
+pub struct GemPool {
+    dma: DeviceDma,
+    pool: BTreeMap<u32, GemBufferRetainer>,
+    handle_counter: u32,
+    created: u64,
+    destroyed: u64,
+    lifetime: Arc<GemLifetimeStats>,
+}
+\end{lstlisting}
+
+GemPool 主要负责维护用户态 handle 到 GemBuffer 的索引关系，负责 create、destroy、sync 以及提交前后的缓存一致性维护；GemBuffer 则负责真正持有 DArray<u8> 这一块 DMA 一致性内存。只要还有其他路径持有 Arc 引用，即使 handle 已经从 pool 中删除，底层缓冲区也不会立刻释放。
+
+缓冲区创建路径首先从 DeviceDma 分配页对齐的 DMA backing，然后封装为 Arc<GemBuffer> 放入句柄表，并把 obj\_addr、dma\_addr 和 size 返回给用户态：
+
+\begin{lstlisting}[language=Rust]
+let data = self
+    .dma
+    .array_zero_with_align::<u8>(args.size as _, 0x1000, DmaDirection::Bidirectional)
+    .map_err(|_| RknpuError::DmaError)?;
+
+let data = Arc::new(GemBuffer::new(data, self.lifetime.clone()));
+let handle = self.handle_counter;
+...
+args.handle = handle;
+args.dma_addr = data.dma_addr();
+args.obj_addr = data.obj_addr() as _;
+self.pool.insert(args.handle, data);
+\end{lstlisting}
+
+其中，obj\_addr 是 CPU 可见地址，供用户态 runtime 和任务描述符访问；dma\_addr 是 NPU 侧可见物理地址，供硬件提交路径使用。驱动后续在 submit 与 sync 流程中需要同时利用两类地址，因此它不能只保存单一的虚地址或物理地址视图。
+
+销毁路径的问题的本质在 destroy 若只记录日志而不从 pool 中移除句柄，那么 live handle 会不断累积；但如果 destroy 直接等价于释放 DMA backing，又会破坏仍在 mmap、PRIME fd 或其他映射路径中的对象。当前实现将 destroy 限定为移除句柄表中的这一份拥有关系：
+
+\begin{lstlisting}[language=Rust]
+pub fn destroy(&mut self, handle: u32) -> Result<(), RknpuError> {
+    self.pool.remove(&handle).ok_or(RknpuError::InvalidHandle)?;
+    self.destroyed = self.destroyed.saturating_add(1);
+    Ok(())
+}
+\end{lstlisting}
+
+真正的物理内存回收则延迟到最后一个 Arc 引用释放时，由 GemBuffer 的 Drop 完成 resident\_buffers 与 resident\_bytes 的回收统计。也就是说，destroy 对应的是 handle 生命周期结束，而不是 backing storage 生命周期结束。这个区别是整个修复成立的前提。
+
+为确保这一语义可验证，驱动还显式暴露了 buffer\_retainer() 与 stats()。前者允许映射路径在句柄销毁后继续保留 backing 引用，后者分别统计 live\_handles 与 resident\_buffers，从而区分句柄表是否回收、底层 DMA 是否仍然存活：
+
+\begin{lstlisting}[language=Rust]
+pub fn buffer_retainer(&self, handle: u32) -> Option<GemBufferRetainer> {
+    self.pool.get(&handle).cloned()
+}
+
+pub fn stats(&self) -> GemPoolStats {
+    GemPoolStats {
+        live_handles: self.pool.len(),
+        resident_buffers: self.lifetime.resident_buffers.load(Ordering::Relaxed),
+        resident_bytes: self.lifetime.resident_bytes.load(Ordering::Relaxed),
+        ...
+    }
+}
+\end{lstlisting}
+
+围绕这一语义，gem.rs 中还增加了单元测试 destroy\_drops\_handle\_but\_retainer\_keeps\_dma\_alive()，用于验证以下不变量：destroy 之后 handle 表应当为空；只要 retainer 仍在，resident\_buffers 仍为 1；直到最后一个 retainer 被释放，底层 DMA backing 才真正 dealloc。该测试使修复不只停留在设计层，而是具备了可重复验证的行为约束。
+
+GEM 生命周期修复还与提交路径中的缓存一致性维护直接相关。提交前，驱动需要根据 task\_obj\_addr 和寄存器命令地址集合定位对应 GEM 缓冲，并执行 confirm\_write；提交完成后，则只对相关任务描述符执行 prepare\_read，使用户态能够读取硬件回填的中断状态：
+
+\begin{lstlisting}[language=Rust]
+self.gem
+    .confirm_write_submission(args.task_obj_addr, &regcmd_addrs)?;
+...
+self.gem.prepare_read_by_obj_addr(args.task_obj_addr)?;
+\end{lstlisting}
+
+GEM 管理不再只是内存分配和释放问题，还承担提交路径中的地址解析与 cache maintenance 职责。若对象生命周期与这些读写同步关系处理不当，系统即使暂时能够完成一次推理，也会在多轮运行后逐渐表现为坏帧、异常返回或稳定性下降。
+
+\subsection{UVC 帧稳定性}
+
+除 NPU GEM 之外，另一类会显著污染性能数据的问题来自 UVC 采集链路。实测中，坏帧主要表现为两种形式：其一，采集到的 MJPEG 数据缺少合法的 JPEG 起止边界；其二，起止边界存在，但解码阶段仍然出现 header 或 decompress 错误。这类故障若直接并入推理统计，容易被误判为 NPU 执行慢或后处理异常，因此内存管理阶段还需要把采集侧的不稳定因素显式隔离出来。
+
+UVC 回调路径中的第一层处理发生在帧入队之前。UvcCapture::on\_frame() 在拿到 libuvc 回调后，不会立即把帧交给消费者，而是先检查 frame\_format、data\_bytes 以及 JPEG 边界；只有满足完整 MJPEG 帧条件时，才会写入 pending buffer。无效帧则直接丢弃并累计 dropped\_invalid\_total：
+
+\begin{lstlisting}[language=C++]
+if (!is_complete_mjpeg_frame(frame)) {
+    dropped_invalid_total_++;
+    fprintf(stderr,
+            "[UvcCapture] drop invalid MJPEG frame: ... dropped=%llu\n",
+            ...);
+    pthread_mutex_unlock(&mutex_);
+    return;
+}
+\end{lstlisting}
+
+这一层过滤的意义在于把明显不完整的采集结果挡在解码之前。否则，后续 JPEG 解码阶段会同时承担格式校验与异常诊断职责，导致 decode failed 的统计混入本应在采集层暴露的问题。
+
+当帧格式合法后，UVC 模块还会维护一组与时序稳定性直接相关的状态，包括 pending\_arrival\_us、pending\_callback\_interval\_us、callback\_count 以及 overwritten\_total。对应实现中，新的完整帧会覆盖旧的 pending buffer，并记录当前帧到达时间与 callback 间隔：
+
+\begin{lstlisting}[language=C++]
+if (frame_metadata_enabled_ && has_pending_) overwritten_total_++;
+memcpy(pending_data_, frame->data, frame->data_bytes);
+pending_len_ = frame->data_bytes;
+pending_arrival_us_ = arrival_us;
+pending_callback_interval_us_ =
+    last_callback_us_ >= 0 ? arrival_us - last_callback_us_ : -1;
+last_callback_us_ = arrival_us;
+pending_sequence_ = ++callback_count_;
+\end{lstlisting}
+
+记录 overwritten 与 callback interval 主要区分：是摄像头根本没有稳定产出完整帧还是帧已经到达，但消费者读取不及时，导致 pending buffer 被后续帧覆盖。前者更接近设备或底层采集异常，后者则更接近系统调度与实时性问题。
+
+其次在 JPEG 解码阶段，decode\_mjpeg\_letterbox() 会先在原始采集缓冲中重新搜索合法 JPEG payload，再调用 turbojpeg 完成 header 解析与 decompress。若边界提取失败、header 解析失败或解压失败，系统会分别记录 jpeg-boundary、header 和 decompress 三类错误，而不是统一归结为一条模糊的 decode failed：
+
+\begin{lstlisting}[language=C++]
+if (!find_jpeg_payload(jpeg_data, jpeg_len, &payload, &payload_len)) {
+    log_decode_failure_once("jpeg-boundary", ...);
+    return -1;
+}
+...
+if (tjDecompress2(...) < 0) {
+    log_decode_failure_once("decompress", ...);
+    return -1;
+}
+\end{lstlisting}
+
+同时为让这些问题能够进入实验分析，bench-live 把它们写回样本记录。主循环中，capture.getFrame() 的等待时间被单独记录为 capture\_wait\_us；若取帧超时，样本会以 frame timeout/error 结束；若解码失败，则样本会保留 decode\_preprocess\_us 与 total\_us 后进入数据记录：
+
+\begin{lstlisting}[language=C++]
+int jpeg_len = capture.getFrame(..., options.timeout_ms);
+sample.capture_wait_us = cap_t1 - cap_t0;
+if (jpeg_len <= 0) {
+    LOGE("bench-live: frame timeout/error at iter %d", iter + 1);
+    ...
+    continue;
+}
+...
+if (dec_ret != 0) {
+    LOGE("bench-live: decode failed at iter %d", iter + 1);
+    ...
+    continue;
+}
+\end{lstlisting}
+
+\section{NPU 推理路径}
+
+推理路径是决定整机响应速度的核心环节。用户程序观测到的单轮推理时间，并不等于 NPU 核心计算时间。对 RK3588 平台上的 YOLOv8 工作负载而言，一次完整推理至少包含图像解码与缩放、输入张量提交、NPU 执行、输出张量回收以及后处理五类阶段。若不做分解，inputs\_set、outputs\_get 或用户态格式转换的开销会与 rknn\_run 混在一起，无法定位真正的瓶颈。
+
+\subsection{推理链路拆分}
+
+为此，在用户程序和 benchmark 中都显式维护了阶段级计时。detect\_run() 将一次推理流程固定拆分为输入提交、NPU 执行、输出获取和候选框解析四段；bench-live 再在外层叠加 capture 与 decode/letterbox 计时，形成完整闭环链路：
+
+\begin{lstlisting}[language=C++]
+capture -> decode/letterbox -> inputs_set
+        -> rknn_run -> outputs_get -> postprocess
+\end{lstlisting}
+
+detect\_run() 内部的实现与这一分解一一对应。输入 RGB 数据首先通过 rknn\_inputs\_set() 提交给 runtime，随后执行 rknn\_run()，再通过 rknn\_outputs\_get() 回收输出，最后在用户态完成候选框筛选和 NMS；每一步都单独写入 DetectStageTiming：
+
+\begin{lstlisting}[language=C++]
+ret = rknn_inputs_set(ctx->rknn_ctx, 1, inputs);
+if (timing) timing->inputs_set_us = stage_end - stage_start;
+...
+ret = rknn_run(ctx->rknn_ctx, nullptr);
+if (timing) timing->run_us = stage_end - stage_start;
+...
+ret = rknn_outputs_get(ctx->rknn_ctx, n_out, outputs.data(), nullptr);
+if (timing) timing->outputs_get_us = stage_end - stage_start;
+\end{lstlisting}
+
+此后，rknn\_run 被解释为更接近 NPU 核心执行的时间，而非整个推理路径的笼统计数；inputs\_set、decode\_preprocess 和 outputs\_get 能与 rknn\_run 分离观察，从而识别剩余开销究竟来自 runtime 提交、用户态预处理，还是 NPU 本体。后续实验部分对 StarryOS 与 Linux 的比较，也建立在此阶段拆分之上。
+
+\subsection{NPU core 分配}
+
+Rockchip NPU runtime 允许上层在提交模型后设置 core mask，从而指定本次推理可使用的 NPU core 组合。这里的控制粒度仍然停留在 runtime 接口层，应用并不直接调度 NPU 硬件，只是把 core 选择作为一项策略输入传给 RKNN Runtime。设计对应的两层入口分别为 detect\_init() 中的 core\_mode 参数，以及 bench-live 的命令行选项 --npu-cores 和环境变量 TENNIS\_NPU\_CORES。
+
+若选择 AUTO，程序不会主动修改 runtime 当前状态，而是保留平台默认行为；只有在显式指定 0、1、2、0\_1 或 0\_1\_2 等模式时，才调用 detect\_apply\_npu\_core\_mode() 写入 core mask：
+
+\begin{lstlisting}[language=C++]
+if (core_mode != DETECT_NPU_CORES_AUTO) {
+    const int ret = detect_apply_npu_core_mode(ctx->rknn_ctx, core_mode);
+    if (ret != RKNN_SUCC) {
+        ...
+        return -1;
+    }
+}
+\end{lstlisting}
+
+这样 AUTO 保留 Linux 或 StarryOS 当前 runtime 的自然行为，便于建立不带额外干预的基线。显式 core mask 可以作为消融变量使用，用来回答多核是否真正提升了当前模型在当前系统配置下的运行效率。但多核并不必然优于单核。对当前工作负载而言，更多 core 可能带来额外的任务拆分、同步等待和输出回收成本，因此 core mask 的收益通过后文的测试得出。
+
+\subsection{推理精度转换}
+
+RKNN 支持在输出阶段同时支持 FP32、FP16 和 AUTO 三种模式，可以控制输出张量在 runtime 与用户态之间的搬运和转换方式。为此测试了不同精度的效果。detect\_run() 会先根据模型输出张量属性判断当前模型是否满足原生 FP16 输出条件，再决定是否让 rknn\_outputs\_get() 直接返回 FP16 缓冲：
+
+\begin{lstlisting}[language=C++]
+const bool fp16_compatible =
+    n_out == 1 && ctx->output_attrs[0].type == RKNN_TENSOR_FLOAT16;
+const bool use_native_fp16 =
+    output_mode == DETECT_OUTPUT_FP16 ||
+    (output_mode == DETECT_OUTPUT_AUTO && fp16_compatible);
+...
+outputs[i].want_float = use_native_fp16 ? 0 : 1;
+\end{lstlisting}
+
+若使用 FP32 模式，RKNN Runtime 会在输出阶段完成类型转换，用户态直接读取 float 缓冲；若使用原生 FP16，runtime 返回半精度张量，用户态在候选框筛选阶段按需把单个元素转为 FP32 再参与计算：
+
+\begin{lstlisting}[language=C++]
+if (use_native_fp16) {
+    const uint16_t* fp16 = static_cast<const uint16_t*>(outputs[0].buf);
+    parse_candidates([&](int index) { return detect_fp16_to_fp32(fp16[index]); });
+} else {
+    const float* fp32 = static_cast<const float*>(outputs[0].buf);
+    parse_candidates([&](int index) { return fp32[index]; });
+}
+\end{lstlisting}
+
+这主要影响 outputs\_get 与后处理阶段的成本分配。FP16 原生输出减少了 runtime 的统一转换负担，尤其适用于大量低置信度候选框会在后处理早期就被丢弃的场景；相应地，用户态需要承担按需解码半精度值的工作。由于这一变化发生在 NPU 执行之后，它不会改变 rknn\_run 本身，只会影响输出回收和候选框解析路径。
+
+% \subsection{后续推理优化设想}
+
+% 从当前实现看，推理链路的主要结构已经稳定，剩余优化空间更集中在三个方向。第一，输入路径仍存在进一步压缩空间，例如预分配长期复用的输入工作区、减少 RGB 缓冲的重复构造与拷贝。第二，runtime 提交与回收路径仍可继续核查，例如 action ioctl、QoS 配置和同步等待是否还有与 Linux 不一致之处。第三，采集、解码和推理之间仍存在跨阶段耦合，后续可继续围绕缓存同步、带宽配置和流水化提交进行系统级优化。
+
+\section{NPU 时钟与频率配置}
+
+在用户程序、调度与推理链路保持不变的前提下，StarryOS 与 Linux 之间仍出现明显的 rknn\_run 时间差，这说明问题并不完全位于用户态。进一步分析后，硬件初始化状态是一个重要的系统因素。若 NPU 电源域未完全上电，或关键时钟 gate 与目标频率处于保守配置，那么同一模型在同一芯片上的执行时间也会表现出显著差异。基于这一判断，将 NPU 时钟与频率控制前移到驱动 probe 阶段，在设备注册之前显式完成电源、gate 与目标频率配置。
+
+\subsection{配置入口}
+
+时钟配置通过 U-Boot 写入设备树的 /chosen/bootargs，再由 RKNPU 驱动在 probe 阶段解析。当前驱动识别两个参数：rknpu.clock\_profile 用于选择时钟 gate 组合，rknpu.freq\_mhz 用于指定 NPU DSU 的目标频率。实验中使用的典型配置如下：
+
+\begin{lstlisting}[language=Bash]
+rknpu.clock_profile=full rknpu.freq_mhz=800
+rknpu.clock_profile=no-wdt rknpu.freq_mhz=800
+rknpu.clock_profile=dts-root rknpu.freq_mhz=800
+\end{lstlisting}
+
+驱动内部使用 RknpuClockConfig 统一承载这两个参数：
+
+\begin{lstlisting}[language=Rust]
+struct RknpuClockConfig {
+    profile: RknpuClockProfile,
+    target_rate_hz: u64,
+}
+\end{lstlisting}
+
+其中，profile 由 bootarg 中的字符串值解析得到，target\_rate\_hz 则先按 MHz 读取，再统一换算为 Hz。若 bootargs 中未显式给出配置，驱动默认采用 Full profile 和 800\,MHz。这样保证启动路径始终拥有确定的默认硬件运行点，而不会依赖外部历史状态。
+
+\subsection{Clock Profile}
+
+驱动把 gate 使能操作抽象为若干 profile：
+
+\begin{lstlisting}[language=Rust]
+enum RknpuClockProfile {
+    Full,
+    NoWatchdog,
+    Dts,
+    DtsRoot,
+    Off,
+}
+\end{lstlisting}
+
+每个 profile 都映射到一组静态时钟表，再由 clocks() 方法返回。Full profile 会显式打开 NPU0/NPU1/NPU2 的 ACLK/HCLK、root、timer、PVTM 与 watchdog 等相关 gate；NoWatchdog 去掉 watchdog；Dts 与 DtsRoot 则更接近设备树暴露的保守子集。对应代码如下：
+
+\begin{lstlisting}[language=Rust]
+impl RknpuClockProfile {
+    fn clocks(self) -> &'static [(u32, &'static str)] {
+        match self {
+            Self::Full => NPU_CLOCKS_FULL,
+            Self::NoWatchdog => NPU_CLOCKS_NO_WATCHDOG,
+            Self::Dts => NPU_CLOCKS_DTS,
+            Self::DtsRoot => NPU_CLOCKS_DTS_ROOT,
+            Self::Off => &[],
+        }
+    }
+}
+\end{lstlisting}
+
+\subsection{RKNPU Probe}
+
+RKNPU 驱动在注册设备之前完成完整的电源与时钟准备流程。probe 主干步骤依次为：映射寄存器地址空间，拉起 NPU 电源域，读取 bootargs 中的时钟配置，按 profile 打开所需 gate，设置 DSU 目标频率，最后实例化 Rknpu 对象并注册设备。关键流程如下：
+
+\begin{lstlisting}[language=Rust]
+enable_pm();
+
+let clock_config = load_clock_config();
+enable_clocks(clock_config.profile);
+
+rk3588_set_clock_rate(
+    CLK_NPU_DSU0,
+    clock_config.target_rate_hz,
+);
+\end{lstlisting}
+
+其中，enable\_pm() 负责显式开启 RK3588 上与 NPU 对应的四个电源域：
+
+\begin{lstlisting}[language=Rust]
+pm.power_domain_on(PowerDomain(9)).unwrap();  // NPUTOP
+pm.power_domain_on(PowerDomain(8)).unwrap();  // NPU
+pm.power_domain_on(PowerDomain(10)).unwrap(); // NPU1
+pm.power_domain_on(PowerDomain(11)).unwrap(); // NPU2
+\end{lstlisting}
+
+enable\_clocks() 则按当前 profile 返回的时钟表逐项调用 rk3588\_enable\_clock()：
+
+\begin{lstlisting}[language=Rust]
+for (id, name) in clocks {
+    if let Err(err) = rk3588_enable_clock(*id) {
+        warn!("Failed to enable NPU clock {name}: {err}");
+    }
+}
+\end{lstlisting}
+
+与此同时，load\_clock\_config() 会从当前 FDT 的 /chosen 节点读取 bootargs 字符串，再通过 bootarg\_value() 检索 rknpu.clock\_profile 与 rknpu.freq\_mhz。这样，板级启动参数就能够直接控制 NPU 的运行点，无需为每一种时钟配置重新编译驱动或内核。

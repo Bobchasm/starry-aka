@@ -1,0 +1,229 @@
+\chapter{实验设计与结果分析}
+
+\section{基础实验}
+
+\subsection{实验描述}
+
+基础实验主要验证：
+
+\begin{itemize}
+\item 摄像头、电机、机械臂和串口链路在 Linux 与 StarryOS 上是否均能正常工作
+\item 在不启用额外优化时，两套系统在观察模式和驱动模式下分别呈现怎样的基线性能
+\item 在完成系统优化后，整机是否能够在真实抓球任务中形成稳定闭环
+\end{itemize}
+
+\subsection{测试命令与操作}
+
+测试前需保证摄像头独占打开，电机与机械臂供电稳定，UART 连线正确，并将球放置在摄像头可稳定观测的区域。除硬件可用性测试外，正式 benchmark 均采用 warmup=5、repeat=50，仅统计正式轮次。
+
+硬件可用性测试用于确认摄像头、底盘电机与机械臂在当前系统上均能正常响应。若这一阶段失败，后续基线与整机闭环结果将失去解释意义。
+
+\begin{lstlisting}[language=Bash]
+# 摄像头单帧验证
+env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib \
+  ./tennis test-cam 0
+
+# 底盘串口与动作验证
+env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib \
+  ./tennis test-motor /dev/ttyS6
+
+# 机械臂串口与动作验证
+env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib \
+  ./tennis test-arm /dev/ttyS3 origin
+\end{lstlisting}
+
+在确认硬件链路正常后，分别在 Linux 与 StarryOS 上运行不带额外优化的 observe 基线，用于建立感知链路的性能上界与下界。Linux 结果主要作为 RKNN Runtime 与硬件能力的参考，Starry baseline 则作为后续系统优化的起点。
+
+\begin{lstlisting}[language=Bash]
+# Linux / StarryOS baseline observe
+cd /home/orangepi/starry/app
+TS=$(date +%Y%m%d_%H%M%S)
+env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib \
+  TENNIS_PERF_MODE=baseline \
+  TENNIS_NPU_CORES=auto \
+  ./tennis bench-live tennis.rknn none 0 none \
+  --warmup 5 \
+  --repeat 50 \
+  --mode observe \
+  --require-ball on \
+  --csv "result/bench-live-baseline-observe_${TS}.csv"
+\end{lstlisting}
+
+observe 模式用于观察纯感知链路，drive 模式进一步引入控制决策与串口动作，用于评估完整状态机循环。二者共同构成整机闭环前的中间层测试。
+
+\begin{lstlisting}[language=Bash]
+# observe 模式
+TS=$(date +%Y%m%d_%H%M%S)
+env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib \
+  TENNIS_PERF_MODE=aggressive \
+  ./tennis bench-live tennis.rknn none 0 none \
+  --warmup 5 \
+  --repeat 50 \
+  --mode observe \
+  --require-ball on \
+  --csv "result/bench-live-observe_${TS}.csv"
+
+# drive 模式
+TS=$(date +%Y%m%d_%H%M%S)
+env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib \
+  TENNIS_PERF_MODE=aggressive \
+  ./tennis bench-live tennis.rknn /dev/ttyS6 0 /dev/ttyS3 \
+  --warmup 5 \
+  --repeat 50 \
+  --mode drive \
+  --require-ball on \
+  --csv "result/bench-live-drive_${TS}.csv"
+\end{lstlisting}
+
+完整抓球验证不以固定 repeat 为目标，直接运行最终版状态机程序，观察系统是否能够从搜索、跟踪、靠近到抓取完成整轮闭环。该组实验同时记录日志、视频或现场截图，用于说明最终配置已具备实际任务能力。
+
+\begin{lstlisting}[language=Bash]
+# 最终整机抓球验证
+env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib \
+  TENNIS_PERF_MODE=aggressive \
+  ./tennis tennis.rknn /dev/ttyS6 0 /dev/ttyS3
+\end{lstlisting}
+
+
+\section{消融实验}
+
+为展现优化点的实际效果，进行了多组消融实验对照。这里统一采用以下统计口径：只统计 success=1 的样本耗时；rknn\_run 表示 NPU 推理主体时间；total 是整轮循环时间；zero\_frame 和 MJPEG 坏帧单独作为稳定性指标。
+
+\subsection{系统级优化消融}
+
+固定当前用户程序与运行库，只替换不同优化版本的 StarryOS 镜像，观察系统层优化带来的变化。版本顺序为 v0-base、v1-queue、v2-infer、v3-gem、v4-io-wakeup、v5-live-rr、v6-uvc。
+
+\begin{longtable}{p{0.22\textwidth}p{0.12\textwidth}p{0.18\textwidth}p{0.18\textwidth}p{0.18\textwidth}}
+\caption{系统版本消融统计}\\
+\toprule
+\tablehead 版本/模式 & \tablehead 成功率 & \tablehead total mean/p50 & \tablehead rknn mean/p50 \\
+\midrule
+v0-base baseline & 96\% & 1848.6 / 1836.6 & 1742.4 / 1741.2 \\
+v1-queue rr & 100\% & 888.0 / 890.0 & 624.8 / 625.8 \\
+v4-io-wakeup rr & 100\% & 362.7 / 398.4 & 177.6 / 177.4 \\
+v6-uvc rr & 98\% & 403.0 / 400.1 & 177.5 / 177.2 \\
+\bottomrule
+\end{longtable}
+
+可以看出多级队列本身不直接把 baseline 从秒级变成百毫秒级，它为 RR 提供了必要语义；真正的跃迁发生在 v4-io-wakeup 前后。决定快路径能否真正更快，不只是 ready queue 中有没有优先级，还包括 I/O 等待者被唤醒后能否及时抢占当前任务。
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.92\textwidth]{figures/ablation_system_versions.pdf}
+\caption{系统消融}
+\end{figure}
+
+\subsection{运行时模式消融}
+
+固定同一 StarryOS 镜像，比较 baseline、npu0、rr、aggressive 等模式对整条视觉控制链路的影响。
+
+\begin{lstlisting}[language=Bash]
+cd /home/orangepi/starry/app
+TS=$(date +%Y%m%d_%H%M%S)
+env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib \
+  TENNIS_PERF_MODE=rr \
+  TENNIS_NPU_CORES=auto \
+  ./tennis bench-live tennis.rknn none 0 none \
+  --warmup 5 \
+  --repeat 50 \
+  --mode observe \
+  --require-ball on \
+  --csv "result/bench-live-starry-observe-rr-auto_${TS}.csv"
+\end{lstlisting}
+
+\begin{longtable}{p{0.22\textwidth}p{0.10\textwidth}p{0.16\textwidth}p{0.16\textwidth}p{0.24\textwidth}}
+\caption{运行时模式消融统计}\\
+\toprule
+\tablehead 配置 & \tablehead 成功率 & \tablehead total mean/p50 & \tablehead rknn mean/p50 & \tablehead 备注 \\
+\midrule
+baseline auto & 96\% & 1959.6 / 1956.5 & 1856.6 / 1843.9 & 秒级慢路径 \\
+npu0 & 98\% & 2354.5 / 2178.5 & 2217.4 / 2049.1 & 单独锁核为负优化 \\
+rr auto & 92\% & 395.1 / 398.5 & 177.1 / 177.1 & 快路径成立，但采样等待较高 \\
+aggressive & 94\% & 411.5 / 400.1 & 177.0 / 176.6 & 更适合闭环运行 \\
+\bottomrule
+\end{longtable}
+
+baseline 与 rr/aggressive 的巨大差距表明，StarryOS 本轮性能提升主要是系统和运行时共同决定的关键路径调度。其次，aggressive 并不必然让 observe 的单项 benchmark 最低，但它在 drive 模式中更接近真实闭环需要的配置，因此最终被作为推荐运行时模式。
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.9\textwidth]{figures/ablation_runtime_modes.pdf}
+\caption{运行时模式消融对闭环关键指标的影响}
+\end{figure}
+
+\subsection{NPU core}
+
+比较 auto、0、0\_1\_2 等 core mask 对 NPU 推理阶段的影响。
+
+\begin{longtable}{p{0.14\textwidth}p{0.08\textwidth}p{0.18\textwidth}p{0.18\textwidth}p{0.32\textwidth}}
+\caption{NPU core 消融统计}\\
+\toprule
+\tablehead 配置 & \tablehead 成功率 & \tablehead total mean/p50 & \tablehead rknn mean/p50 & \tablehead 备注 \\
+\midrule
+auto & 95\% & 395.1 / 398.5 & 177.1 / 177.1 & 默认推荐配置 \\
+0 & 94\% & 407.8 / 429.3 & 177.3 / 177.1 & 与 auto 接近，无稳定优势 \\
+0\_1\_2 & 92\% & 382.1 / 400.0 & 179.8 / 179.4 & 偶有收益，但波动更大 \\
+\bottomrule
+\end{longtable}
+
+NPU core 消融说明，多核并不是当前系统下稳定有效的默认策略。虽然个别轮次或个别场景下 0\_1\_2 可能降低 total，但从 rknn\_run 与成功率的整体表现看，auto 更稳健。同时还对比了 Linux 和 Starry 分别设置不同的核心对照，发现二者三种不同的配置相对差距接近，这表明本任务中使用的模型和推理框架多核收益并不显著。换言之，本任务中多核能力更适合作为研究变量，而非最终工作流默认配置。
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.92\textwidth]{figures/ablation_npu_cores.pdf}
+\caption{不同 NPU core mask 的时延分布比较}
+\end{figure}
+
+\subsection{FP16/output 消融}
+
+FP16/output 消融主要比较 FP16、FP32 和 output-auto 对输出获取、后处理以及检测置信度的影响。该组实验统一采用 StarryOS + rr + auto core，在 observe 模式下统计成功样本。
+
+\begin{longtable}{p{0.16\textwidth}p{0.10\textwidth}p{0.16\textwidth}p{0.14\textwidth}p{0.12\textwidth}p{0.12\textwidth}}
+\caption{FP16/output 消融统计}\\
+\toprule
+\tablehead 配置 & \tablehead 成功率 & \tablehead total mean/p50 & \tablehead rknn mean/p50 & \tablehead outputs\_get mean/p50 & \tablehead max\_conf mean/p50 \\
+\midrule
+fp16 & 94\% & 358.5 / 390.1 & 177.7 / 177.3 & 0.161 / 0.161 & 0.9326 / 0.9326 \\
+fp32 & 95\% & 381.4 / 400.0 & 177.5 / 177.2 & 1.472 / 1.460 & 0.9328 / 0.9326 \\
+output-auto & 90\% & 387.8 / 391.5 & 177.4 / 177.0 & 0.162 / 0.161 & 0.9326 / 0.9326 \\
+\bottomrule
+\end{longtable}
+
+从结果看，三组配置的 rknn\_run 基本一致，说明 NPU 主体推理时间并不受输出格式显著影响；差异主要集中在 outputs\_get 与后处理路径。FP32 需要在输出阶段完成更重的数据搬运与格式展开，其 outputs\_get 明显高于 FP16。FP16 与 output-auto 在输出获取阶段接近，但 FP16 的整轮 total 更低。同时三组配置的 max\_confidence 均稳定在 0.9326 左右，检测框数量也保持为 1。这说明本轮 FP16 优化并未通过牺牲检测置信度换取速度收益，性能提升主要来自输出链路开销下降，而非检测质量退化。基于这一结果，后续正式配置优先采用 FP16 输出路径。
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.96\textwidth]{figures/ablation_fp_output.pdf}
+\caption{输出格式消融中的性能与置信度比较}
+\end{figure}
+
+\subsection{Clock Profile 消融}
+
+比较 full、off、dts、dts-root、no-wdt 等启动配置对 NPU 硬件状态和整体稳定性的影响。
+
+\begin{lstlisting}[language=Bash]
+fdt set /chosen bootargs \
+  "root=PARTUUID=<PARTUUID> rootwait rootfstype=ext4 \
+   earlycon=uart8250,mmio32,0xfeb50000 console=ttyS2,1500000 \
+   rknpu.clock_profile=full rknpu.freq_mhz=800"
+\end{lstlisting}
+
+\begin{longtable}{p{0.18\textwidth}p{0.12\textwidth}p{0.16\textwidth}p{0.16\textwidth}p{0.26\textwidth}}
+\caption{clock profile 消融统计}\\
+\toprule
+\tablehead 配置 & \tablehead 成功率 & \tablehead total mean/p50 & \tablehead rknn mean/p50 & \tablehead 备注 \\
+\midrule
+full800 & 98\% & 484.9 / 340.0 & 178.8 / 178.7 & 当前正式推荐配置 \\
+full600 & 90\% & 509.4 / 330.0 & 178.8 / 179.0 & 动作波动偏大 \\
+off600 & 92\% & 399.7 / 408.7 & 177.4 / 177.1 & capture\_wait 较高 \\
+no-wdt800 & 80\% & 522.6 / 340.0 & 178.8 / 178.8 & 存在稳定性风险 \\
+\bottomrule
+\end{longtable}
+
+clock profile 消融表明，时钟配置的主要作用主要改善系统稳定性和硬件运行状态。四组配置的 rknn\_run 非常接近，但成功率、capture\_wait 和坏帧现象并不相同。综合现场结果与稳定性考虑，full800 更适合作为正式 SOTA 配置，而不是仅追求某一次 total mean 最低的 profile。
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.96\textwidth]{figures/ablation_clock_profiles.pdf}
+\caption{时钟配置对稳定性指标的影响}
+\end{figure}
