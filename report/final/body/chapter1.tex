@@ -14,26 +14,13 @@
 
 Linux 与 StarryOS 的用户程序层和硬件层保持基本一致，主要差异在系统层。Linux 侧已经具备较成熟的驱动、调度和运行时环境，主要承担硬件基线与性能参考的角色；StarryOS 是目标优化对象，在相同用户程序和硬件条件下，通过补齐驱动能力、优化调度唤醒、修正内存生命周期和改善 NPU 运行状态，逐步逼近并超越 Linux 的任务表现。
 
-\begin{center}
-\fbox{\parbox{0.86\textwidth}{图占位：系统分层架构图
+\newpage
 
-用户程序层
-  |-- tennis 主程序
-  |-- 状态机 / benchmark / trace
-  |-- detect / motor / arm / config
-
-系统层
-  |-- StarryOS 或 Linux 内核
-  |-- 调度 / 内存管理 / 文件系统
-  |-- UVC / RKNPU / UART 驱动
-
-硬件层
-  |-- UVC 摄像头
-  |-- RK3588 NPU
-  |-- 底盘电机控制器
-  `-- 机械臂串口设备
-}}
-\end{center}
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.92\textwidth]{figures/系统分层架构图.png}
+\caption{系统分层架构图}
+\end{figure}
 
 
 

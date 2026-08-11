@@ -109,10 +109,8 @@ v6-uvc rr & 98\% & 403.0 / 400.1 & 177.5 / 177.2 \\
 
 \begin{figure}[htbp]
 \centering
-\fbox{\parbox{0.88\textwidth}{
-图占位：系统版本消融柱状图。建议横轴为系统版本 v0-base、v1-queue、v4-io-wakeup、v6-uvc，左纵轴绘制 total mean，右纵轴绘制 rknn\_run mean，采用双轴分组柱状图；可在柱顶标注 success rate，用于突出从秒级到百毫秒级的阶段性跃迁。
-}}
-\caption{系统版本消融的阶段性收益示意图}
+\includegraphics[width=0.92\textwidth]{figures/ablation_system_versions.pdf}
+\caption{系统消融}
 \end{figure}
 
 \subsection{运行时模式消融}
@@ -138,7 +136,7 @@ env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib \
 \toprule
 \tablehead 配置 & \tablehead 成功率 & \tablehead total mean/p50 & \tablehead rknn mean/p50 & \tablehead 备注 \\
 \midrule
-baseline auto & 9\% & 1959.6 / 1956.5 & 1856.6 / 1843.9 & 秒级慢路径 \\
+baseline auto & 96\% & 1959.6 / 1956.5 & 1856.6 / 1843.9 & 秒级慢路径 \\
 npu0 & 98\% & 2354.5 / 2178.5 & 2217.4 / 2049.1 & 单独锁核为负优化 \\
 rr auto & 92\% & 395.1 / 398.5 & 177.1 / 177.1 & 快路径成立，但采样等待较高 \\
 aggressive & 94\% & 411.5 / 400.1 & 177.0 / 176.6 & 更适合闭环运行 \\
@@ -149,9 +147,7 @@ baseline 与 rr/aggressive 的巨大差距表明，StarryOS 本轮性能提升�
 
 \begin{figure}[htbp]
 \centering
-\fbox{\parbox{0.88\textwidth}{
-图占位：运行时模式消融雷达图或分组柱状图。建议至少展示 total mean、rknn\_run mean、success rate 三个指标；若采用雷达图，可把 baseline、npu0、rr、aggressive 四种模式叠加，用于直观看出 baseline 的短板与 rr/aggressive 的综合优势。
-}}
+\includegraphics[width=0.9\textwidth]{figures/ablation_runtime_modes.pdf}
 \caption{运行时模式消融对闭环关键指标的影响}
 \end{figure}
 
@@ -174,9 +170,7 @@ NPU core 消融说明，多核并不是当前系统下稳定有效的默认策�
 
 \begin{figure}[htbp]
 \centering
-\fbox{\parbox{0.88\textwidth}{
-图占位：NPU core 消融箱线图。建议横轴为 auto、0、0\_1\_2，纵轴为 total 或 rknn\_run，分别绘制 Linux 与 StarryOS 两组箱线；该图适合展示多核配置的波动范围、中位数和异常值，而不仅是均值。
-}}
+\includegraphics[width=0.92\textwidth]{figures/ablation_npu_cores.pdf}
 \caption{不同 NPU core mask 的时延分布比较}
 \end{figure}
 
@@ -199,9 +193,7 @@ output-auto & 90\% & 387.8 / 391.5 & 177.4 / 177.0 & 0.162 / 0.161 & 0.9326 / 0.
 
 \begin{figure}[htbp]
 \centering
-\fbox{\parbox{0.88\textwidth}{
-图占位：FP16/output 消融双图组合。左图建议使用分组柱状图，对比 fp16、fp32、output-auto 的 outputs\_get mean 与 total mean；右图建议使用折线图或点图，对比三组配置的 max\_confidence mean/p50。若版面允许，可额外叠加 detection count 作为辅助标注。
-}}
+\includegraphics[width=0.96\textwidth]{figures/ablation_fp_output.pdf}
 \caption{输出格式消融中的性能与置信度比较}
 \end{figure}
 
@@ -232,16 +224,6 @@ clock profile 消融表明，时钟配置的主要作用主要改善系统稳定
 
 \begin{figure}[htbp]
 \centering
-\fbox{\parbox{0.88\textwidth}{
-图占位：clock profile 消融折线+柱状组合图。建议横轴为 full800、full600、off600、no-wdt800；左纵轴绘制 success rate 柱状图，右纵轴绘制 capture\_wait mean 或坏帧比例折线图。该图用于说明时钟配置主要影响稳定性，而非显著改变 rknn\_run。
-}}
+\includegraphics[width=0.96\textwidth]{figures/ablation_clock_profiles.pdf}
 \caption{时钟配置对稳定性指标的影响}
-\end{figure}
-
-\begin{figure}[htbp]
-\centering
-\fbox{\parbox{0.88\textwidth}{
-图占位：消融实验总览图。建议使用一张多子图拼版：第一行放系统版本消融与运行时模式消融，第二行放 NPU core、FP16/output、clock profile。整页统一配色，StarryOS 推荐配置可用深色高亮，便于汇总全文实验结论。
-}}
-\caption{消融实验总览图版式建议}
 \end{figure}

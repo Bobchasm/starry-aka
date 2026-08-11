@@ -168,6 +168,13 @@
 \renewcommand{\thetable}{\arabic{chapter}-\arabic{table}}         % 使表编号为 7-1 的格式
 \renewcommand{\theequation}{\arabic{chapter}-\arabic{equation}}   % 使公式编号为 7-1 的格式
 
+% 调整浮动体与正文的垂直间距，使图片与上方段落保留更清晰的留白
+\setlength{\textfloatsep}{1.15\baselineskip plus 3pt minus 2pt}
+\setlength{\intextsep}{1.15\baselineskip plus 3pt minus 2pt}
+\setlength{\floatsep}{0.95\baselineskip plus 2pt minus 2pt}
+\setlength{\abovecaptionskip}{0.35\baselineskip}
+\setlength{\belowcaptionskip}{0.2\baselineskip}
+
 %%%%%% 定制浮动图形和表格标题样式 %%%%%%
 \makeatletter
 \long\def\@makecaption#1#2{
