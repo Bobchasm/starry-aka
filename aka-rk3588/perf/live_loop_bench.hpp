@@ -23,8 +23,8 @@ struct LiveLoopControlConfig {
     int turn_pulse_min_us = 35 * 1000;
     int turn_pulse_max_us = 85 * 1000;
     float k_turn_pulse = 260.0f;
-    int search_speed = 24;
-    int search_pulse_us = 80 * 1000;
+    int search_speed = 28;
+    int search_pulse_us = 90 * 1000;
     int close_align_speed = 14;
     int close_align_pulse_us = 38 * 1000;
 

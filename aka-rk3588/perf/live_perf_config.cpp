@@ -47,7 +47,7 @@ static bool verify_live_scheduler(const char* label, int priority)
     } else {
         printf("LIVE_PERCEPTION_SCHED requested_priority=%d perception_policy=%d "
                "perception_priority=%d idle_policy=%d idle_priority=%d "
-               "scope=capture-decode-inference-window verified=1\n",
+               "scope=rknn-input-run-window verified=1\n",
                priority, elevated_policy, elevated_priority,
                idle_policy, idle_priority);
     }

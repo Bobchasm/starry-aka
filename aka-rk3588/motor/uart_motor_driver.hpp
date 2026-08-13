@@ -38,6 +38,7 @@ public:
     void drive(int left_speed, int right_speed) override;
     void brake() override;
     void standby() override;
+    bool healthy() const override;
     void begin_io_trace() override;
     MotorIoTrace end_io_trace() override;
 
@@ -54,9 +55,10 @@ private:
     void cmd_init();
     void cmd_config(uint16_t ppr, uint16_t pwm_freq);
     void cmd_set_speeds(int16_t m1_rpm, int16_t m2_rpm);
-    void cmd_stop(uint8_t motor_id);
-    void cmd_stop_both();
+    bool cmd_stop(uint8_t motor_id);
+    bool cmd_stop_both();
     void cmd_brake(uint8_t motor_id);
+    void emergency_stop();
 
     int fd_;
     int speed_scale_;
@@ -64,6 +66,8 @@ private:
     uint16_t pwm_freq_;
     bool paired_io_ = true;
     bool io_trace_enabled_ = false;
+    bool command_healthy_ = true;
+    bool drive_refusal_reported_ = false;
     MotorIoTrace io_trace_;
 };
 

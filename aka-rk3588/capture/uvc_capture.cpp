@@ -7,6 +7,8 @@
 #include <cstring>
 #include <time.h>
 
+#include "perf/hardware_bench.hpp"
+
 namespace {
 
 int64_t monotonic_us()
@@ -51,6 +53,7 @@ int UvcCapture::open(int device_index, int width, int height, int fps)
 {
     width_  = width;
     height_ = height;
+    callback_scheduler_attempted_ = false;
 
     // uvc_init
     int res = uvc_init(&ctx_, nullptr);
@@ -128,6 +131,16 @@ void UvcCapture::close()
     }
 }
 
+void UvcCapture::discardMotionFrames(unsigned int complete_frames)
+{
+    pthread_mutex_lock(&mutex_);
+    has_pending_ = false;
+    if (complete_frames > discard_complete_frames_) {
+        discard_complete_frames_ = complete_frames;
+    }
+    pthread_mutex_unlock(&mutex_);
+}
+
 // ── frame callback (libuvc thread) ───────────────────────────────────────────
 void UvcCapture::frame_cb(uvc_frame_t* frame, void* ptr)
 {
@@ -136,6 +149,26 @@ void UvcCapture::frame_cb(uvc_frame_t* frame, void* ptr)
 
 void UvcCapture::on_frame(uvc_frame_t* frame)
 {
+    if (!callback_scheduler_attempted_) {
+        callback_scheduler_attempted_ = true;
+        if (callback_sched_priority_ >= 0) {
+            int observed_policy = 0;
+            int observed_priority = 0;
+            if (configure_current_scheduler(callback_sched_priority_,
+                                            &observed_policy,
+                                            &observed_priority)) {
+                printf("UVC_CALLBACK_SCHED requested_priority=%d policy=%d "
+                       "priority=%d scope=stream-thread verified=1\n",
+                       callback_sched_priority_, observed_policy,
+                       observed_priority);
+            } else {
+                fprintf(stderr,
+                        "[UvcCapture] failed to configure callback priority %d\n",
+                        callback_sched_priority_);
+            }
+        }
+    }
+
     if (!frame->data || frame->data_bytes == 0) return;
 
     const int64_t arrival_us = frame_metadata_enabled_ ? monotonic_us() : -1;
@@ -155,6 +188,12 @@ void UvcCapture::on_frame(uvc_frame_t* frame)
                     frame->frame_format, frame->data_bytes, h0, h1, t0, t1,
                     static_cast<unsigned long long>(dropped_invalid_total_));
         }
+        pthread_mutex_unlock(&mutex_);
+        return;
+    }
+
+    if (discard_complete_frames_ > 0) {
+        discard_complete_frames_--;
         pthread_mutex_unlock(&mutex_);
         return;
     }

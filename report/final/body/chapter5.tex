@@ -261,7 +261,6 @@ if (strcmp(mode, "aggressive") == 0) {
     config->mode = "aggressive";
     config->motor_sched_priority = 50;
     config->perception_sched_priority = 30;
-    config->npu_core_mode = DETECT_NPU_CORES_0;
 } else if (strcmp(mode, "rr") == 0 || strcmp(mode, "sched") == 0) {
     config->mode = "rr";
     config->motor_sched_priority = 50;
@@ -269,7 +268,11 @@ if (strcmp(mode, "aggressive") == 0) {
 }
 \end{lstlisting}
 
-其中，rr 模式仅启用分阶段 RR 优先级；aggressive 模式在相同调度配置基础上进一步指定 NPU core 策略；baseline 则保持普通调度和默认 NPU 设置。应用先由配置模块给出本轮运行的目标策略，再由后续感知窗口和动作窗口分别请求对应调度状态。
+其中，rr 模式仅启用分阶段 RR 优先级；aggressive 模式保留相同的调度配置，并允许通过独立环境变量覆盖 NPU core 策略；baseline 则保持普通调度和默认 NPU 设置。应用先由配置模块给出本轮运行的目标策略，再由后续 NPU 运行窗口和动作窗口分别请求对应调度状态。
+
+整机测试进一步表明，如果把感知 RR 从取帧一直覆盖到推理结束，虽然能够缩短 NPU 等待线程的唤醒延迟，却会压缩普通优先级 USB/UVC 路径的运行机会，引入取帧超时和 MJPEG 内部损坏。因此，应用侧将实时窗口收窄到 RKNN 输入提交与 \texttt{rknn\_run} 调用：UVC 取帧和 JPEG 解码保持 \texttt{SCHED\_OTHER}，完整 RGB 输入准备好后才临时进入 RR，完成 NPU 输入提交并等待完成中断，随后立即恢复普通调度；输出获取与后处理同样在普通优先级下运行。该设计既保留输入提交和 NPU 完成唤醒的低延迟，又避免实时线程以高优先级等待摄像头数据。
+
+由于 libuvc 使用独立工作线程处理 USB 事件和帧回调，仅降低主控制线程的取帧优先级仍不足以保证组帧及时性。因此，RR 模式还会在首个 UVC 回调中把实际 stream 回调线程设置为与感知窗口相同的优先级。该线程只有在 USB 事件到达时短暂执行边界检查、内存复制和条件变量通知，其余时间保持阻塞；它与 NPU 窗口同级轮转，底盘动作 RR50 仍具有更高抢占等级。baseline 不设置该属性，保持原始调度行为。
 
 为了避免出现配置值合法、内核实际未生效的情况，应用启动时还会主动执行一次设置和回读验证：
 

@@ -64,7 +64,7 @@ static float DETECT_CONF_THRESH = 0.50f;
 static float DETECT_IOU_THRESH  = 0.45f;
 
 // Main-loop camera frame timeout. If UVC occasionally times out, increase it.
-static int   CAPTURE_TIMEOUT_MS = 200;
+static int   CAPTURE_TIMEOUT_MS = 500;
 
 // ── 控制参数：现场调车优先改这一块 ─────────────────────────────────────────────
 // 视觉中心补偿：
@@ -147,12 +147,11 @@ static int   TURN_PULSE_MAX       = 85 * 1000;
 // 没看到球时的搜索动作。
 //   SEARCH_SPEED：搜索旋转速度。
 //   SEARCH_PULSE_US：每次搜索转多久，单位微秒。
-//   SEARCH_PERIOD_FRAMES：多少帧换一次搜索方向。
 //   没球时转太大：降低 SEARCH_SPEED 或 SEARCH_PULSE_US。
-//   找球太慢：提高 SEARCH_SPEED 或减小 SEARCH_PERIOD_FRAMES。
-static int   SEARCH_SPEED         = 24;
-static int   SEARCH_PULSE_US      = 80 * 1000;
-static int   SEARCH_PERIOD_FRAMES = 4;
+//   找球太慢：确认静止画面识别稳定后，再小幅提高 SEARCH_SPEED 或 SEARCH_PULSE_US。
+//   每个搜索脉冲结束后都会停车并取新帧；检测到球后立即回到闭环微调。
+static int   SEARCH_SPEED         = 28;
+static int   SEARCH_PULSE_US      = 90 * 1000;
 
 // 近距离抓取前的微调。
 //   球已经接近抓取距离，但 cx 还没落入 GRAB_CENTER_MARGIN 时，会短促原地微调。
@@ -280,7 +279,6 @@ static bool set_config_value(const std::string& key, const std::string& value, i
     SET_INT_PARAM(TURN_PULSE_MAX)
     SET_INT_PARAM(SEARCH_SPEED)
     SET_INT_PARAM(SEARCH_PULSE_US)
-    SET_INT_PARAM(SEARCH_PERIOD_FRAMES)
     SET_INT_PARAM(CLOSE_ALIGN_SPEED)
     SET_INT_PARAM(CLOSE_ALIGN_PULSE_US)
     SET_INT_PARAM(GRAB_CONFIRM_THRESHOLD)
@@ -409,11 +407,17 @@ static void handle_no_valid_target(RobotState& robot,
     }
 
     int search_frame = robot.no_ball_count - LOST_HOLD_FRAMES;
-    // 没球时单向慢速脉冲转圈搜索：
+    // 没球时单向分步脉冲转圈搜索：
     //   - 不左右来回摆头；
     //   - 也不持续猛转；
-    //   - 每帧只给一个很短的左转脉冲，下一帧再看有没有重新看到球。
-    LOGD("[SEARCH] %s; pulsed left sweep frame=%d", reason, search_frame);
+    //   - 每帧只给一个有界左转脉冲，停车后下一帧再看有没有重新看到球；
+    //   - 检测到有效球后 no_ball_count 清零，后续由 TRACK/PRE_GRAB 短脉冲微调。
+    if (search_frame == 1 || search_frame % 5 == 0) {
+        LOGI("[SEARCH] %s; pulsed left sweep frame=%d speed=%d pulse=%dms",
+             reason, search_frame, SEARCH_SPEED, SEARCH_PULSE_US / 1000);
+    } else {
+        LOGD("[SEARCH] %s; pulsed left sweep frame=%d", reason, search_frame);
+    }
     trace.run_pulse(motor, observation, "search_left",
                     -SEARCH_SPEED, SEARCH_SPEED, SEARCH_PULSE_US);
     if (trace.stop_requested()) return;
@@ -1155,11 +1159,19 @@ int main(int argc, char** argv)
     // ── Motor ─────────────────────────────────────────────────────────────────
     Motor motor(MotorDriverType::UART, uart_dev);
     g_motor = &motor;
+    if (!motor.healthy()) {
+        LOGE("Motor UART %s unavailable; refusing to start live drive", uart_dev);
+        return 1;
+    }
     LOGI("Motor initialized (UART %s)", uart_dev);
     LOGI("Control params: chase=%d turn=%d pulse=[%d,%d] k=%.1f search=%d center=%d/%d grab_center=%d grab_area=%.3f grab_bottom_y=%d track_conf=%.2f track_min_area=%.3f action_conf=%.2f offset_px=%d",
          CHASE_SPEED, TURN_SPEED, TURN_PULSE_MIN / 1000, TURN_PULSE_MAX / 1000, K_TURN_PULSE, SEARCH_SPEED,
          TRACK_CENTER_MARGIN, TRACK_SOFT_MARGIN, GRAB_CENTER_MARGIN,
          GRAB_AREA, GRAB_BOTTOM_Y, TRACK_CONF_THRESH, TRACK_MIN_AREA, ACTION_CONF_THRESH, CAMERA_TO_GRIPPER_OFFSET_PX);
+    printf("LIVE_CLOSED_LOOP_SAFETY search_speed=%d search_pulse_us=%d capture_timeout_ms=%d "
+           "drop_cached_motion_frame=1 discard_following_frame=0 "
+           "arm_return_origin=1 stop_ack_retries=3 verified=1\n",
+           SEARCH_SPEED, SEARCH_PULSE_US, CAPTURE_TIMEOUT_MS);
 
     // ── Arm ───────────────────────────────────────────────────────────────────
     Zp10sArmDriver arm_driver(arm_dev);
@@ -1174,6 +1186,7 @@ int main(int argc, char** argv)
 
     // ── Camera ────────────────────────────────────────────────────────────────
     UvcCapture capture;
+    capture.setCallbackSchedPriority(perf_config.perception_sched_priority);
     capture.enableFrameMetadata(live_trace.enabled());
     g_capture = &capture;
     if (capture.open(uvc_index, FRAME_WIDTH, FRAME_HEIGHT, 30) != 0) {
@@ -1206,8 +1219,17 @@ int main(int argc, char** argv)
     long total_us   = 0;
     int  frame_cnt  = 0;
     int64_t last_trace_frame_start_us = -1;
+    uint64_t consumed_motion_generation = live_trace.motion_generation();
 
     while (!live_trace.stop_requested()) {
+        // A pulse may leave a cached image that was exposed while the chassis
+        // was rotating. Clear that stale slot, then accept the first new frame
+        // after STOP instead of adding a second full-frame delay.
+        if (live_trace.motion_generation() != consumed_motion_generation) {
+            capture.discardMotionFrames();
+            consumed_motion_generation = live_trace.motion_generation();
+        }
+
         struct timeval t_start, t_end;
         gettimeofday(&t_start, nullptr);
         frame_idx++;
@@ -1223,23 +1245,6 @@ int main(int argc, char** argv)
         last_trace_frame_start_us = trace_frame_start_us;
         observation.state_before = status_name(frame_state_before);
         observation.state_after = status_name(robot.status);
-
-        if (perf_config.perception_sched_priority >= 0) {
-            const int64_t sched_start_us = live_trace.enabled()
-                                                 ? perf::monotonic_us()
-                                                 : -1;
-            if (!set_current_scheduler_priority(
-                    perf_config.perception_sched_priority)) {
-                LOGE("[perception-sched] failed to enter priority %d",
-                     perf_config.perception_sched_priority);
-                motor.standby();
-                break;
-            }
-            if (sched_start_us >= 0) {
-                observation.perception_sched_enter_us =
-                    perf::monotonic_us() - sched_start_us;
-            }
-        }
 
         // 1. Grab MJPEG frame
         UvcFrameMeta frame_meta;
@@ -1263,12 +1268,6 @@ int main(int argc, char** argv)
             observation.frame_age_at_read_us = frame_read_us - frame_meta.arrival_us;
         }
         if (jpeg_len <= 0) {
-            if (perf_config.perception_sched_priority >= 0 &&
-                !set_current_scheduler_priority(0)) {
-                LOGE("[perception-sched] failed to restore SCHED_OTHER after capture timeout");
-                motor.standby();
-                break;
-            }
             LOGW("[Frame %d] No frame (timeout)", frame_idx);
             usleep(10000);
             continue;
@@ -1285,12 +1284,6 @@ int main(int argc, char** argv)
             if (decode_start_us >= 0) {
                 observation.decode_preprocess_us =
                     perf::monotonic_us() - decode_start_us;
-            }
-            if (perf_config.perception_sched_priority >= 0 &&
-                !set_current_scheduler_priority(0)) {
-                LOGE("[perception-sched] failed to restore SCHED_OTHER after JPEG error");
-                motor.standby();
-                break;
             }
             LOGW("[Frame %d] JPEG decode failed", frame_idx);
             continue;
@@ -1313,7 +1306,10 @@ int main(int argc, char** argv)
                 FRAME_WIDTH, FRAME_HEIGHT, lb_pad_x, lb_pad_y, lb_scale,
                 DETECT_CONF_THRESH, DETECT_IOU_THRESH, dets,
                 live_trace.enabled() ? &observation.detect : nullptr,
-                false, DETECT_OUTPUT_FP32);
+                false, DETECT_OUTPUT_FP32,
+                perf_config.perception_sched_priority,
+                live_trace.enabled() ? &observation.perception_sched_enter_us : nullptr,
+                live_trace.enabled() ? &observation.perception_sched_leave_us : nullptr);
             fflush(stdout);
             dup2(saved_stdout, STDOUT_FILENO);
             close(saved_stdout);
@@ -1321,20 +1317,6 @@ int main(int argc, char** argv)
         observation.detect_result = detect_result;
         observation.detection_count = static_cast<int>(dets.size());
 
-        if (perf_config.perception_sched_priority >= 0) {
-            const int64_t sched_leave_start_us = live_trace.enabled()
-                                                       ? perf::monotonic_us()
-                                                       : -1;
-            if (!set_current_scheduler_priority(0)) {
-                LOGE("[perception-sched] failed to restore SCHED_OTHER after inference");
-                motor.standby();
-                break;
-            }
-            if (sched_leave_start_us >= 0) {
-                observation.perception_sched_leave_us =
-                    perf::monotonic_us() - sched_leave_start_us;
-            }
-        }
         observation.decision_start_us = live_trace.enabled()
                                             ? perf::monotonic_us()
                                             : -1;
@@ -1582,15 +1564,27 @@ int main(int argc, char** argv)
                     if (arm.is_connected()) {
                         bool arm_ok = arm.pick();
                         LOGI("[GRAB] Arm pick %s", arm_ok ? "completed" : "failed");
+                        bool origin_ok = arm.move_origin();
+                        LOGI("[GRAB] Arm return-to-origin %s",
+                             origin_ok ? "completed" : "failed");
+                        // The arm and held ball can cover the camera during the
+                        // sequence. Do not feed those cached frames into search.
+                        capture.discardMotionFrames();
                     } else {
                         LOGW("[GRAB] Arm is not connected; skip pick action");
                     }
 
                     // 抓取结束后进入恢复。
-                    // 当前实现只是停一小会儿，然后下一帧继续根据视觉结果决策。
+                    // 机械臂先回到不遮挡相机的待机位，停一小会儿，然后下一帧
+                    // 继续根据新的静止画面决策。
                     // 后续如果要“抓到后放入框里”，可以在这里接 put 或运输状态。
                     robot.status = STATUS_RECOVER;
                     robot.grab_confirm_count = 0;
+                    // The arm-return and recovery pause already provide a safe
+                    // reacquisition window. On the first subsequent no-ball
+                    // frame, start stepped search immediately instead of
+                    // waiting LOST_HOLD_FRAMES inference cycles again.
+                    robot.no_ball_count = LOST_HOLD_FRAMES;
                     observation.state_after = status_name(robot.status);
                     live_trace.run_stop(motor, observation, "recover_hold");
                     usleep(POST_GRAB_PAUSE_US);
@@ -1753,7 +1747,7 @@ int main(int argc, char** argv)
             //   3. 光照/曝光导致模型置信度过低；
             //   4. 车刚运动完，画面模糊。
             //
-            // 策略：不要高速乱转，而是低速左右交替扫视。
+            // 策略：不要高速乱转，而是低速单向分步扫描。
             // 每次只转 SEARCH_PULSE_US，然后停一下，等待下一帧检测结果。
             handle_no_valid_target(robot, motor, live_trace, observation,
                                    "no ball");

@@ -43,6 +43,10 @@ public:
     // All outputs disabled (coast)
     virtual void standby() = 0;
 
+    // False means a safety-critical motor command failed. Callers must stop
+    // issuing movement commands and leave the live loop.
+    virtual bool healthy() const { return true; }
+
     // Optional diagnostics. Backends that do not support command-level timing
     // keep the default no-op implementation.
     virtual void begin_io_trace() {}

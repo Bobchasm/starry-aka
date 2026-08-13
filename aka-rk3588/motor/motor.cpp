@@ -49,6 +49,11 @@ void Motor::standby()
     driver_->standby();
 }
 
+bool Motor::healthy() const
+{
+    return driver_->healthy();
+}
+
 // Author: Zhihang Shao <dio_ro@outlook.com>
 // Source: aka0-ref commits 755a885, 9c69f3f
 void Motor::drive(int left_speed, int right_speed)

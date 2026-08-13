@@ -30,6 +30,7 @@ public:
     void right(int speed);
     void brake();
     void standby();
+    bool healthy() const;
 
     // Author: Zhihang Shao <dio_ro@outlook.com>
     // Source: aka0-ref commits 755a885, 9c69f3f

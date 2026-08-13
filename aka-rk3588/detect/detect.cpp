@@ -10,6 +10,7 @@
 #include "detect/fp16.hpp"
 #include "image_utils.h"
 #include "common.h"
+#include "perf/hardware_bench.hpp"
 
 // ── NMS ───────────────────────────────────────────────────────────────────────
 static float iou_cx(float ax, float ay, float aw, float ah,
@@ -145,10 +146,15 @@ int detect_run(rknn_app_context_t* ctx,
                std::vector<detection>& dets,
                perf::DetectStageTiming* timing,
                bool verbose,
-               detect_output_mode_t output_mode)
+               detect_output_mode_t output_mode,
+               int npu_sched_priority,
+               int64_t* sched_enter_us,
+               int64_t* sched_leave_us)
 {
     dets.clear();
     if (timing) memset(timing, 0, sizeof(*timing));
+    if (sched_enter_us) *sched_enter_us = -1;
+    if (sched_leave_us) *sched_leave_us = -1;
     if (!ctx || !rgb_data || ctx->io_num.n_output == 0) {
         fprintf(stderr, "[detect] invalid inference arguments\n");
         return -1;
@@ -166,7 +172,21 @@ int detect_run(rknn_app_context_t* ctx,
         output_mode == DETECT_OUTPUT_FP16 ||
         (output_mode == DETECT_OUTPUT_AUTO && fp16_compatible);
 
-    // 1. Set input
+    // 1. Submit input and run inference. Keep capture and JPEG decode at
+    // SCHED_OTHER so the UVC worker can assemble the frame that the main
+    // thread is waiting for. Elevate only after a complete RGB input exists.
+    if (npu_sched_priority >= 0) {
+        const int64_t sched_start = perf::monotonic_us();
+        if (!set_current_scheduler_priority(npu_sched_priority)) {
+            fprintf(stderr, "[detect] failed to enter NPU priority %d\n",
+                    npu_sched_priority);
+            return -1;
+        }
+        if (sched_enter_us) {
+            *sched_enter_us = perf::monotonic_us() - sched_start;
+        }
+    }
+
     rknn_input inputs[1];
     memset(inputs, 0, sizeof(inputs));
     inputs[0].index  = 0;
@@ -179,14 +199,33 @@ int detect_run(rknn_app_context_t* ctx,
     int ret = rknn_inputs_set(ctx->rknn_ctx, 1, inputs);
     int64_t stage_end = perf::monotonic_us();
     if (timing) timing->inputs_set_us = stage_end - stage_start;
-    if (ret < 0) { fprintf(stderr, "[detect] rknn_inputs_set %d\n", ret); return -1; }
+    if (ret < 0) {
+        if (npu_sched_priority >= 0 && !set_current_scheduler_priority(0)) {
+            fprintf(stderr, "[detect] failed to restore SCHED_OTHER after input error\n");
+        }
+        fprintf(stderr, "[detect] rknn_inputs_set %d\n", ret);
+        return -1;
+    }
 
-    // 2. Run
+    // 2. Run and wait for the NPU completion interrupt.
     stage_start = perf::monotonic_us();
     ret = rknn_run(ctx->rknn_ctx, nullptr);
     stage_end = perf::monotonic_us();
     if (timing) timing->run_us = stage_end - stage_start;
+
+    bool scheduler_restored = true;
+    if (npu_sched_priority >= 0) {
+        const int64_t sched_start = perf::monotonic_us();
+        scheduler_restored = set_current_scheduler_priority(0);
+        if (sched_leave_us) {
+            *sched_leave_us = perf::monotonic_us() - sched_start;
+        }
+    }
     if (ret < 0) { fprintf(stderr, "[detect] rknn_run %d\n", ret); return -1; }
+    if (!scheduler_restored) {
+        fprintf(stderr, "[detect] failed to restore SCHED_OTHER after NPU window\n");
+        return -1;
+    }
 
     // 3. Get either the legacy FP32-converted tensor or the native FP16 tensor.
     // Native FP16 avoids converting low-confidence boxes that postprocess drops.
