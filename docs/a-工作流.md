@@ -4,7 +4,7 @@ fatload mmc 1:1 0x48000000 /starry/orangepi-5-plus.dtb
 fdt addr 0x48000000
 fdt resize 0x10000
 fdt rm /chosen bootargs
-fdt set /chosen bootargs "root=PARTUUID=d5623266-ac45-fe4d-977a-2e84426ad40a rootwait rootfstype=ext4 earlycon=uart8250,mmio32,0xfeb50000 console=ttyS2,1500000 rknpu.clock_profile=full rknpu.freq_mhz=600"
+fdt set /chosen bootargs "root=PARTUUID=ca1756ae-fb89-419b-86d9-f138892010b4 rootwait rootfstype=ext4 earlycon=uart8250,mmio32,0xfeb50000 console=ttyS2,1500000 rknpu.clock_profile=full rknpu.freq_mhz=600"
 fdt set /chosen stdout-path "serial2:1500000n8"
 fdt print /chosen bootargs
 booti 0x00400000 - 0x48000000
@@ -220,27 +220,18 @@ sha256sum \
 板子开电源马上 `ctrl+c` 进入 opi 后：
 
 ```bash
-mmc dev 1
-fatload mmc 1:1 0x00400000 /starry/starryos.bin
-fatload mmc 1:1 0x48000000 /starry/orangepi-5-plus.dtb
-fdt addr 0x48000000
-fdt resize 0x10000
-fdt rm /chosen bootargs
-fdt set /chosen bootargs "root=PARTUUID=d5623266-ac45-fe4d-977a-2e84426ad40a rootwait rootfstype=ext4 earlycon=uart8250,mmio32,0xfeb50000 console=ttyS2,1500000 rknpu.clock_profile=full rknpu.freq_mhz=800"
-fdt set /chosen stdout-path "serial2:1500000n8"
-fdt print /chosen bootargs
-booti 0x00400000 - 0x48000000//fwl
 //下面是解决aggresive以后的
-mmc dev 1
-fatload mmc 1:1 0x00400000 /starry/starryos.bin
-fatload mmc 1:1 0x48000000 /starry/orangepi-5-plus.dtb
+mmc dev 0
+fatload mmc 0:1 0x00400000 /starry/starryos.bin
+fatload mmc 0:1 0x48000000 /starry/orangepi-5-plus.dtb
 fdt addr 0x48000000
 fdt resize 0x10000
 fdt rm /chosen bootargs
-fdt set /chosen bootargs "root=PARTUUID=d5623266-ac45-fe4d-977a-2e84426ad40a rootwait rootfstype=ext4 earlycon=uart8250,mmio32,0xfeb50000 console=ttyS2,1500000 rknpu.clock_profile=full rknpu.freq_mhz=600"
+fdt set /chosen bootargs "root=PARTUUID=ca3a6742-73b5-0e47-88fc-957069dd5ead rootwait rootfstype=ext4 earlycon=uart8250,mmio32,0xfeb50000 console=ttyS2,1500000 rknpu.clock_profile=full rknpu.freq_mhz=600"
 fdt set /chosen stdout-path "serial2:1500000n8"
 fdt print /chosen bootargs
-booti 0x00400000 - 0x48000000/
+booti 0x00400000 - 0x48000000
+
 //进入starry以后修改参数
 cd /home/orangepi/starry/app
 export LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib
@@ -400,13 +391,13 @@ sha256sum \
 板子开电源马上 `ctrl+c` 进入 opi 后：
 
 ```bash
-mmc dev 1
-fatload mmc 1:1 0x00400000 /starry/starryos.bin
-fatload mmc 1:1 0x48000000 /starry/orangepi-5-plus.dtb
+mmc dev 0
+fatload mmc 0:1 0x00400000 /starry/starryos.bin
+fatload mmc 0:1 0x48000000 /starry/orangepi-5-plus.dtb
 fdt addr 0x48000000
 fdt resize 0x10000
 fdt rm /chosen bootargs
-fdt set /chosen bootargs "root=PARTUUID=ca1756ae-fb89-419b-86d9-f138892010b4 rootwait rootfstype=ext4 earlycon=uart8250,mmio32,0xfeb50000 console=ttyS2,1500000 rknpu.clock_profile=full rknpu.freq_mhz=800"
+fdt set /chosen bootargs "root=PARTUUID=ca3a6742-73b5-0e47-88fc-957069dd5ead rootwait rootfstype=ext4 earlycon=uart8250,mmio32,0xfeb50000 console=ttyS2,1500000 rknpu.clock_profile=full rknpu.freq_mhz=600"
 fdt set /chosen stdout-path "serial2:1500000n8"
 fdt print /chosen bootargs
 booti 0x00400000 - 0x48000000
