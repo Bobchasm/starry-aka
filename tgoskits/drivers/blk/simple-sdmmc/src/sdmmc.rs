@@ -1,6 +1,6 @@
 use core::{fmt, ptr::NonNull};
 
-use log::{debug, info, trace};
+use log::{debug, info, trace, warn};
 use volatile::VolatilePtr;
 
 use crate::{
@@ -65,6 +65,12 @@ where
 {
     // TODO: yield?
     while !f() {
+        core::hint::spin_loop();
+    }
+}
+
+fn short_delay(iterations: usize) {
+    for _ in 0..iterations {
         core::hint::spin_loop();
     }
 }
@@ -291,12 +297,35 @@ impl SdMmc {
         self.send_cmd(Command::GoIdleState)?;
         trace!("idle state set");
 
-        let resp = self.send_cmd(Command::SendIfCond(0x1aa)).map_err(|err| {
-            debug!("CMD8 failed during SD init: {err}");
-            err
-        })?;
-        if resp[0] & 0xff != 0xaa {
-            return Err(SdMmcError::UnsupportedVersion);
+        let mut cmd8_ok = false;
+        for attempt in 1..=3 {
+            match self.send_cmd(Command::SendIfCond(0x1aa)) {
+                Ok(resp) if resp[0] & 0xff == 0xaa => {
+                    cmd8_ok = true;
+                    break;
+                }
+                Ok(resp) => {
+                    warn!(
+                        "CMD8 attempt {attempt} returned unexpected response {:?}; retrying/falling back",
+                        resp
+                    );
+                }
+                Err(err) => {
+                    warn!("CMD8 attempt {attempt} failed during SD init: {err}");
+                }
+            }
+
+            // U-Boot may leave the controller/card in a partially initialized
+            // state after reading Starry from the same SD card. Re-issuing
+            // CMD0 and waiting a moment gives the card another chance to enter
+            // the identification state cleanly.
+            self.send_cmd(Command::GoIdleState)?;
+            short_delay(200_000);
+        }
+        if !cmd8_ok {
+            warn!(
+                "CMD8 never produced the SD 2.0 check pattern; continuing with ACMD41 fallback"
+            );
         }
 
         loop {

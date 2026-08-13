@@ -214,13 +214,13 @@ fatload mmc 1:1 0x48000000 /starry/orangepi-5-plus.dtb
 fdt addr 0x48000000
 fdt resize 0x10000
 fdt rm /chosen bootargs
-fdt set /chosen bootargs "root=PARTUUID=d5623266-ac45-fe4d-977a-2e84426ad40a rootwait rootfstype=ext4 earlycon=uart8250,mmio32,0xfeb50000 console=ttyS2,1500000 rknpu.clock_profile=full rknpu.freq_mhz=800"
+fdt set /chosen bootargs "root=PARTUUID=ca1756ae-fb89-419b-86d9-f138892010b4 rootwait rootfstype=ext4 earlycon=uart8250,mmio32,0xfeb50000 console=ttyS2,1500000 rknpu.clock_profile=full rknpu.freq_mhz=800"
 fdt set /chosen stdout-path "serial2:1500000n8"
 fdt print /chosen bootargs
 booti 0x00400000 - 0x48000000
 ```
 
-这里写死的是 **2026-08-03** 这次 Linux 重烧后的实际值 `d5623266-ac45-fe4d-977a-2e84426ad40a`。后续如果再次重烧 Linux，不要继续沿用这个值，先在 Linux 中用 `blkid` 或 `lsblk -o ... PARTUUID` 查到新的 rootfs 分区 `PARTUUID`，再替换这条命令。
+这里写死的是 **2026-08-03** 这次 Linux 重烧后的实际值 `ca1756ae-fb89-419b-86d9-f138892010b4`。后续如果再次重烧 Linux，不要继续沿用这个值，先在 Linux 中用 `blkid` 或 `lsblk -o ... PARTUUID` 查到新的 rootfs 分区 `PARTUUID`，再替换这条命令。
 
 ### 2 测试
 
@@ -373,13 +373,13 @@ fatload mmc 1:1 0x48000000 /starry/orangepi-5-plus.dtb
 fdt addr 0x48000000
 fdt resize 0x10000
 fdt rm /chosen bootargs
-fdt set /chosen bootargs "root=PARTUUID=d5623266-ac45-fe4d-977a-2e84426ad40a rootwait rootfstype=ext4 earlycon=uart8250,mmio32,0xfeb50000 console=ttyS2,1500000 rknpu.clock_profile=full rknpu.freq_mhz=800"
+fdt set /chosen bootargs "root=PARTUUID=ca1756ae-fb89-419b-86d9-f138892010b4 rootwait rootfstype=ext4 earlycon=uart8250,mmio32,0xfeb50000 console=ttyS2,1500000 rknpu.clock_profile=full rknpu.freq_mhz=800"
 fdt set /chosen stdout-path "serial2:1500000n8"
 fdt print /chosen bootargs
 booti 0x00400000 - 0x48000000
 ```
 
-同样，这里写死的是 **2026-08-03** 这次 Linux 重烧后的实际值 `d5623266-ac45-fe4d-977a-2e84426ad40a`。后续如果再次重烧 Linux，需要重新确认，不要长期假定它固定不变。
+同样，这里写死的是 **2026-08-03** 这次 Linux 重烧后的实际值 `ca1756ae-fb89-419b-86d9-f138892010b4`。后续如果再次重烧 Linux，需要重新确认，不要长期假定它固定不变。
 
 ### 2 测试
 
@@ -487,3 +487,14 @@ failed to initialize filesystem on disk0 partition 2 (<unnamed>, fs=ext4, lba 21
 sudo touch /forcefsck
 sudo reboot
 ```
+
+
+fatload mmc 0:1 0x00400000 /starry/starryos.bin
+fatload mmc 0:1 0x48000000 /starry/orangepi-5-plus.dtb
+fdt addr 0x48000000
+fdt resize 0x10000
+fdt rm /chosen bootargs
+fdt set /chosen bootargs "root=UUID=ca1756ae-fb89-419b-86d9-f138892010b4 rootwait rootfstype=ext4 earlycon=uart8250,mmio32,0xfeb50000 console=ttyS2,1500000"
+fdt set /chosen stdout-path "serial2:1500000n8"
+fdt print /chosen bootargs
+booti 0x00400000 - 0x48000000
