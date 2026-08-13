@@ -291,32 +291,61 @@ void UartMotorDriver::cmd_set_speeds(int16_t m1_rpm, int16_t m2_rpm)
     }
 }
 
-void UartMotorDriver::cmd_stop(uint8_t motor_id)
+bool UartMotorDriver::cmd_stop(uint8_t motor_id)
 {
     UartCommandTiming* timing = nullptr;
     if (io_trace_enabled_) {
         timing = motor_id == 0 ? &io_trace_.stop_m1 : &io_trace_.stop_m2;
     }
-    send_frame(CMD_STOP, &motor_id, 1, timing);
-    uint8_t cmd, rsp[8], len;
-    recv_frame(&cmd, rsp, &len, 500, timing);
+    for (int attempt = 1; attempt <= 3; attempt++) {
+        send_frame(CMD_STOP, &motor_id, 1, timing);
+        uint8_t cmd = 0, rsp[8] = {}, len = 0;
+        if (recv_frame(&cmd, rsp, &len, 500, timing) && cmd == RSP_ACK) {
+            if (attempt > 1) {
+                fprintf(stderr,
+                        "[UartMotorDriver] STOP motor %u succeeded on retry %d\n",
+                        motor_id, attempt);
+            }
+            return true;
+        }
+        fprintf(stderr,
+                "[UartMotorDriver] STOP motor %u ACK failed (attempt %d/3)\n",
+                motor_id, attempt);
+    }
+    return false;
 }
 
-void UartMotorDriver::cmd_stop_both()
+bool UartMotorDriver::cmd_stop_both()
 {
     const uint8_t m1 = 0;
     const uint8_t m2 = 1;
     UartCommandTiming* stop_m1 = io_trace_enabled_ ? &io_trace_.stop_m1 : nullptr;
     UartCommandTiming* stop_m2 = io_trace_enabled_ ? &io_trace_.stop_m2 : nullptr;
 
-    // Send both STOP frames first. Even if reading an ACK is delayed by UVC or
-    // NPU load, both stop requests have already reached the controller.
-    send_frame(CMD_STOP, &m1, 1, stop_m1);
-    send_frame(CMD_STOP, &m2, 1, stop_m2);
+    for (int attempt = 1; attempt <= 3; attempt++) {
+        // Send both STOP frames first. Even if reading an ACK is delayed by UVC
+        // or NPU load, both stop requests have already reached the controller.
+        send_frame(CMD_STOP, &m1, 1, stop_m1);
+        send_frame(CMD_STOP, &m2, 1, stop_m2);
 
-    uint8_t cmd, rsp[8], len;
-    recv_frame(&cmd, rsp, &len, 500, stop_m1);
-    recv_frame(&cmd, rsp, &len, 500, stop_m2);
+        uint8_t cmd1 = 0, cmd2 = 0, rsp[8] = {}, len = 0;
+        const bool m1_ok = recv_frame(&cmd1, rsp, &len, 500, stop_m1) &&
+                           cmd1 == RSP_ACK;
+        const bool m2_ok = recv_frame(&cmd2, rsp, &len, 500, stop_m2) &&
+                           cmd2 == RSP_ACK;
+        if (m1_ok && m2_ok) {
+            if (attempt > 1) {
+                fprintf(stderr,
+                        "[UartMotorDriver] paired STOP succeeded on retry %d\n",
+                        attempt);
+            }
+            return true;
+        }
+        fprintf(stderr,
+                "[UartMotorDriver] paired STOP ACK failed m1=%d m2=%d (attempt %d/3)\n",
+                m1_ok ? 1 : 0, m2_ok ? 1 : 0, attempt);
+    }
+    return false;
 }
 
 void UartMotorDriver::cmd_brake(uint8_t motor_id)
@@ -324,6 +353,21 @@ void UartMotorDriver::cmd_brake(uint8_t motor_id)
     send_frame(CMD_BRAKE, &motor_id, 1);
     uint8_t cmd, rsp[8], len;
     recv_frame(&cmd, rsp, &len, 500);
+}
+
+void UartMotorDriver::emergency_stop()
+{
+    if (fd_ < 0) return;
+
+    // Fail closed: request active braking for both wheels and reset the motor
+    // controller. We intentionally do not wait for ACKs here because this path
+    // is entered precisely when the normal STOP/ACK exchange is unreliable.
+    const uint8_t m1 = 0;
+    const uint8_t m2 = 1;
+    send_frame(CMD_BRAKE, &m1, 1);
+    send_frame(CMD_BRAKE, &m2, 1);
+    send_frame(CMD_RESET, nullptr, 0);
+    (void)tcdrain(fd_);
 }
 
 // ── MotorDriver interface ─────────────────────────────────────────────────────
@@ -339,6 +383,14 @@ static int16_t to_rpm(int speed, int scale)
 
 void UartMotorDriver::drive(int left_speed, int right_speed)
 {
+    if (!healthy()) {
+        if (!drive_refusal_reported_) {
+            fprintf(stderr,
+                    "[UartMotorDriver] refusing drive command after motor I/O failure\n");
+            drive_refusal_reported_ = true;
+        }
+        return;
+    }
     cmd_set_speeds(to_rpm(left_speed, speed_scale_),
                    to_rpm(right_speed, speed_scale_));
 }
@@ -351,12 +403,27 @@ void UartMotorDriver::brake()
 
 void UartMotorDriver::standby()
 {
+    if (fd_ < 0 || !command_healthy_) return;
+
+    bool stopped = false;
     if (paired_io_) {
-        cmd_stop_both();
+        stopped = cmd_stop_both();
     } else {
-        cmd_stop(0);
-        cmd_stop(1);
+        const bool m1_ok = cmd_stop(0);
+        const bool m2_ok = cmd_stop(1);
+        stopped = m1_ok && m2_ok;
     }
+    if (!stopped) {
+        fprintf(stderr,
+                "[UartMotorDriver] FATAL: STOP not acknowledged; applying BRAKE+RESET and disabling drive\n");
+        emergency_stop();
+        command_healthy_ = false;
+    }
+}
+
+bool UartMotorDriver::healthy() const
+{
+    return fd_ >= 0 && command_healthy_;
 }
 
 void UartMotorDriver::begin_io_trace()

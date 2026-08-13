@@ -1,5 +1,7 @@
 # NPU 推理优化记录
 
+> 后续调整（2026-08-12）：当前主线已取消 aggressive 默认 core0，恢复 NPU auto；板端复测还确认 full800 会触发 RKNPU 提交超时，因此当前验证基线改为 full600。下文“本轮修改”保留此前从三核改为单核的历史过程，当前运行语义以“复测命令”表格为准。
+
 ## 背景
 
 `data/` 下的 live-drive 数据显示，Starry 与 Linux 的主要差距在 `rknn_run_us`：
@@ -56,8 +58,8 @@ Starry 的 RKNPU probe 原来只设置 `CLK_NPU_DSU0` 到 600 MHz，没有显式
 | --- | --- |
 | `TENNIS_PERF_MODE=baseline` | NPU `auto`，不启用 RR 调度窗口 |
 | `TENNIS_PERF_MODE=npu0` | 只启用 NPU core0 |
-| `TENNIS_PERF_MODE=rr` | 只启用感知 RR30 和底盘 RR50 |
-| `TENNIS_PERF_MODE=aggressive` | NPU core0 + 感知 RR30 + 底盘 RR50 |
+| `TENNIS_PERF_MODE=rr` | 只在 RKNN 输入与 `rknn_run` 窗口启用 RR30，并在底盘动作窗口启用 RR50 |
+| `TENNIS_PERF_MODE=aggressive` | NPU auto + RKNN 输入/运行窗口 RR30 + 底盘 RR50 |
 
 Starry 内核 NPU clock/gate profile 通过 bootargs 控制：
 

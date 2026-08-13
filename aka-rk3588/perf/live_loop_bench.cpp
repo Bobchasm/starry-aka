@@ -140,6 +140,26 @@ const char* action_name(ActionKind action)
     return "unknown";
 }
 
+bool action_moves_chassis(ActionKind action)
+{
+    switch (action) {
+    case ActionKind::SearchSweep:
+    case ActionKind::CloseAlignLeft:
+    case ActionKind::CloseAlignRight:
+    case ActionKind::NearForward:
+    case ActionKind::NearAlignLeft:
+    case ActionKind::NearAlignRight:
+    case ActionKind::Forward:
+    case ActionKind::AimLeft:
+    case ActionKind::AimRight:
+    case ActionKind::TurnLeft:
+    case ActionKind::TurnRight:
+        return true;
+    default:
+        return false;
+    }
+}
+
 bool parse_nonnegative_int(const char* text, int* value)
 {
     if (!text || !*text) return false;
@@ -315,6 +335,7 @@ int64_t execute_grab_sequence(Motor* motor,
     }
     if (arm && arm->is_connected()) {
         (void)arm->pick();
+        (void)arm->move_origin();
     }
     do_standby(motor);
     maybe_sleep_us(cfg.post_grab_pause_us, sleep_enabled);
@@ -402,6 +423,7 @@ int64_t run_control_step(LoopRobotState& robot,
             int64_t act_us = execute_grab_sequence(motor, arm, cfg, sleep_enabled);
             robot.status = LOOP_STATUS_RECOVER;
             robot.grab_confirm_count = 0;
+            robot.no_ball_count = cfg.lost_hold_frames;
             return act_us;
         }
         return perf::monotonic_us() - t0;
@@ -653,12 +675,17 @@ int cmd_bench_live(const char* prog,
         motor_guard.reset(new Motor(MotorDriverType::UART, motor_dev));
         motor_ptr = motor_guard.get();
         motor_ptr->standby();
+        if (!motor_ptr->healthy()) {
+            LOGE("bench-live: motor failed initial STOP check");
+            return 1;
+        }
     }
     if (use_arm) {
         (void)arm.connect();
     }
 
     UvcCapture capture;
+    capture.setCallbackSchedPriority(perf_config.perception_sched_priority);
     if (capture.open(uvc_index, control.frame_width, control.frame_height, 30) != 0) {
         LOGE("Failed to open UVC device %d", uvc_index);
         return 1;
@@ -691,21 +718,12 @@ int cmd_bench_live(const char* prog,
 
         const int64_t loop_t0 = perf::monotonic_us();
 
-        if (!enter_live_priority("perception",
-                                 perf_config.perception_sched_priority)) {
-            break;
-        }
-
         const int64_t cap_t0 = perf::monotonic_us();
         int jpeg_len = capture.getFrame(mjpeg_buf.data(), mjpeg_buf.size(), options.timeout_ms);
         const int64_t cap_t1 = perf::monotonic_us();
         sample.capture_wait_us = cap_t1 - cap_t0;
 
         if (jpeg_len <= 0) {
-            if (!restore_live_priority("perception",
-                                       perf_config.perception_sched_priority)) {
-                break;
-            }
             LOGE("bench-live: frame timeout/error at iter %d", iter + 1);
             sample.total_us = perf::monotonic_us() - loop_t0;
             if (iter >= options.warmup) {
@@ -726,10 +744,6 @@ int cmd_bench_live(const char* prog,
         const int64_t dec_t1 = perf::monotonic_us();
         sample.decode_preprocess_us = dec_t1 - dec_t0;
         if (dec_ret != 0) {
-            if (!restore_live_priority("perception",
-                                       perf_config.perception_sched_priority)) {
-                break;
-            }
             LOGE("bench-live: decode failed at iter %d", iter + 1);
             sample.total_us = perf::monotonic_us() - loop_t0;
             if (iter >= options.warmup) {
@@ -744,13 +758,9 @@ int cmd_bench_live(const char* prog,
                                    control.frame_width, control.frame_height,
                                    pad_x, pad_y, scale,
                                    0.50f, 0.45f, dets,
-                                   &sample.detect, options.infer_log, options.output_mode);
+                                   &sample.detect, options.infer_log, options.output_mode,
+                                   perf_config.perception_sched_priority);
         sample.detection_count = det_count >= 0 ? det_count : 0;
-
-        if (!restore_live_priority("perception",
-                                   perf_config.perception_sched_priority)) {
-            break;
-        }
 
         float best_conf = 0.0f;
         float area_ratio = 0.0f;
@@ -786,6 +796,14 @@ int cmd_bench_live(const char* prog,
             if (!restore_live_priority("motor",
                                        perf_config.motor_sched_priority)) {
                 break;
+            }
+            if (motor_ptr && !motor_ptr->healthy()) {
+                LOGE("bench-live: motor STOP failed; aborting drive benchmark");
+                break;
+            }
+            if ((motor_ptr && action_moves_chassis(sample.action)) ||
+                (use_arm && sample.action == ActionKind::Grab)) {
+                capture.discardMotionFrames();
             }
             sample.state_after = robot.status;
         } else {

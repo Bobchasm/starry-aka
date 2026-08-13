@@ -117,6 +117,8 @@ head=ffd8 tail=ffd9 err=Corrupt JPEG data: bad Huffman code
 - 连续坏帧后重启 UVC stream。
 - 在 Starry USB/UVC 驱动中排查包重组、DMA、缓存一致性问题。
 
+后续 100 轮调度复测进一步发现，当 RKNN 输入提交与运行窗口使用 RR、而 libuvc 回调线程仍为普通优先级时，RKNN 长尾能够消除，但内部 JPEG 损坏率会上升。当前实现因此在 `rr/aggressive` 模式下让 libuvc stream 回调线程使用与感知窗口相同的 RR 优先级；主控制线程仍以普通优先级等待和解码帧。启动时通过 `UVC_CALLBACK_SCHED ... scope=stream-thread verified=1` 确认设置作用于真正的回调线程，而不是主线程。
+
 ## 结论
 
 此次问题的直接原因是采集层把不完整 MJPEG 帧发布给上层，导致解码失败和 benchmark 大量无效数据。

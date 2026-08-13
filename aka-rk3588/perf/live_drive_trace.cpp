@@ -193,6 +193,11 @@ void LiveDriveTrace::run_pulse(Motor& motor,
         motor.drive(left_command, right_command);
         sleep_to_pulse_deadline(action_start_us, requested_pulse_us);
         motor.standby();
+        motion_generation_++;
+        if (!motor.healthy()) {
+            LOGE("[motor] STOP failed; stopping live drive");
+            stop_requested_ = true;
+        }
         leave_motor_scheduler();
         return;
     }
@@ -205,9 +210,15 @@ void LiveDriveTrace::run_pulse(Motor& motor,
     sleep_to_pulse_deadline(action_start_us, requested_pulse_us);
     int64_t sleep_end_us = perf::monotonic_us();
     motor.standby();
+    motion_generation_++;
     int64_t action_end_us = perf::monotonic_us();
     MotorIoTrace io = motor.end_io_trace();
     leave_motor_scheduler();
+
+    if (!motor.healthy()) {
+        LOGE("[motor] STOP failed; stopping live drive");
+        stop_requested_ = true;
+    }
 
     write_row(observation, action, left_command, right_command,
               requested_pulse_us,
@@ -233,6 +244,10 @@ void LiveDriveTrace::run_stop(Motor& motor,
 
     if (!enabled()) {
         motor.standby();
+        if (!motor.healthy()) {
+            LOGE("[motor] STOP failed; stopping live drive");
+            stop_requested_ = true;
+        }
         leave_motor_scheduler();
         return;
     }
@@ -243,6 +258,11 @@ void LiveDriveTrace::run_stop(Motor& motor,
     int64_t action_end_us = perf::monotonic_us();
     MotorIoTrace io = motor.end_io_trace();
     leave_motor_scheduler();
+
+    if (!motor.healthy()) {
+        LOGE("[motor] STOP failed; stopping live drive");
+        stop_requested_ = true;
+    }
 
     write_row(observation, action, 0, 0, 0,
               0, 0, action_end_us - action_start_us,

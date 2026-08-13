@@ -1,3 +1,15 @@
+mmc dev 1
+fatload mmc 1:1 0x00400000 /starry/starryos.bin
+fatload mmc 1:1 0x48000000 /starry/orangepi-5-plus.dtb
+fdt addr 0x48000000
+fdt resize 0x10000
+fdt rm /chosen bootargs
+fdt set /chosen bootargs "root=PARTUUID=d5623266-ac45-fe4d-977a-2e84426ad40a rootwait rootfstype=ext4 earlycon=uart8250,mmio32,0xfeb50000 console=ttyS2,1500000 rknpu.clock_profile=full rknpu.freq_mhz=600"
+fdt set /chosen stdout-path "serial2:1500000n8"
+fdt print /chosen bootargs
+booti 0x00400000 - 0x48000000
+
+
 # 开发工作流
 
 ---
@@ -46,8 +58,8 @@
 blkid
 lsblk -o NAME,FSTYPE,SIZE,MOUNTPOINT,PARTUUID
 ```
-找到 `/dev/mmcblk0p2` 对应的最新 `PARTUUID`，然后在本文档中查找旧id全文替换成新的UUID，即修改后面uboot中输入的uuid
 
+找到 `/dev/mmcblk0p2` 对应的最新 `PARTUUID`，然后在本文档中查找旧id全文替换成新的UUID，即修改后面uboot中输入的uuid
 
 2. UART overlay
    - 重烧后通常会丢失底盘和机械臂串口的设备树 overlay
@@ -76,9 +88,9 @@ done
 ```
 
 - 期望至少看到：
-   - `/dev/ttyS3`
-   - `/dev/ttyS6`
-   - 对应 `serial@...: okay`
+  - `/dev/ttyS3`
+  - `/dev/ttyS6`
+  - 对应 `serial@...: okay`
 
 3. 目录准备
 
@@ -103,6 +115,7 @@ printf "nameserver 223.5.5.5\nnameserver 8.8.8.8\n" | sudo tee /etc/resolv.conf
 ping -c 3 192.168.137.1
 ping -c 3 8.8.8.8
 ```
+
 ```bash
 # 本机电脑
 ssh-keygen -R 192.168.137.250  # 清理旧密钥
@@ -141,7 +154,6 @@ scp G:\OS\tftpboot\starryos.bin orangepi@192.168.137.250:/home/orangepi/starry/s
 cd /home/orangepi/starry/app
 mkdir result test-images
 ```
-
 
 ## 原生 Linux
 
@@ -217,7 +229,28 @@ fdt rm /chosen bootargs
 fdt set /chosen bootargs "root=PARTUUID=d5623266-ac45-fe4d-977a-2e84426ad40a rootwait rootfstype=ext4 earlycon=uart8250,mmio32,0xfeb50000 console=ttyS2,1500000 rknpu.clock_profile=full rknpu.freq_mhz=800"
 fdt set /chosen stdout-path "serial2:1500000n8"
 fdt print /chosen bootargs
-booti 0x00400000 - 0x48000000
+booti 0x00400000 - 0x48000000//fwl
+//下面是解决aggresive以后的
+mmc dev 1
+fatload mmc 1:1 0x00400000 /starry/starryos.bin
+fatload mmc 1:1 0x48000000 /starry/orangepi-5-plus.dtb
+fdt addr 0x48000000
+fdt resize 0x10000
+fdt rm /chosen bootargs
+fdt set /chosen bootargs "root=PARTUUID=d5623266-ac45-fe4d-977a-2e84426ad40a rootwait rootfstype=ext4 earlycon=uart8250,mmio32,0xfeb50000 console=ttyS2,1500000 rknpu.clock_profile=full rknpu.freq_mhz=600"
+fdt set /chosen stdout-path "serial2:1500000n8"
+fdt print /chosen bootargs
+booti 0x00400000 - 0x48000000/
+//进入starry以后修改参数
+cd /home/orangepi/starry/app
+export LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib
+unset TENNIS_PERCEPTION_PRIORITY
+unset TENNIS_SCHED_PRIORITY
+export TENNIS_PERF_MODE=aggressive
+export TENNIS_NPU_CORES=auto
+sed -i 's/^SEARCH_SPEED=.*/SEARCH_SPEED=28/; s/^SEARCH_PULSE_US=.*/SEARCH_PULSE_US=90000/' tennis.conf /
+//启动下面这个命令抓球
+./tennis tennis.rknn /dev/ttyS6 0 /dev/ttyS3
 ```
 
 这里写死的是 **2026-08-03** 这次 Linux 重烧后的实际值 `d5623266-ac45-fe4d-977a-2e84426ad40a`。后续如果再次重烧 Linux，不要继续沿用这个值，先在 Linux 中用 `blkid` 或 `lsblk -o ... PARTUUID` 查到新的 rootfs 分区 `PARTUUID`，再替换这条命令。
@@ -250,12 +283,12 @@ scp -r aka-rk3588 orangepi@192.168.137.250:/home/orangepi/starry/
 
 日志级别参数：
 
-| 参数 | 含义 |
-| --- | --- |
-| `DEBUG` | 输出详细帧处理和检测日志，适合定位问题 |
-| `INFO` | 输出常规启动和测试进度日志，适合普通验证 |
-| `WARN` | 只输出警告和错误，适合减少串口输出 |
-| `ERROR` | 只输出错误，适合性能测试或长期运行 |
+| 参数      | 含义                                     |
+| --------- | ---------------------------------------- |
+| `DEBUG` | 输出详细帧处理和检测日志，适合定位问题   |
+| `INFO`  | 输出常规启动和测试进度日志，适合普通验证 |
+| `WARN`  | 只输出警告和错误，适合减少串口输出       |
+| `ERROR` | 只输出错误，适合性能测试或长期运行       |
 
 不传参数时默认使用 `INFO`。
 
@@ -409,12 +442,12 @@ scp -r aka-rk3588 orangepi@192.168.137.250:/home/orangepi/starry/
 
 日志级别参数：
 
-| 参数 | 含义 |
-| --- | --- |
-| `DEBUG` | 输出详细帧处理和检测日志，适合定位问题 |
-| `INFO` | 输出常规启动和测试进度日志，适合普通验证 |
-| `WARN` | 只输出警告和错误，适合减少串口输出 |
-| `ERROR` | 只输出错误，适合性能测试或长期运行 |
+| 参数      | 含义                                     |
+| --------- | ---------------------------------------- |
+| `DEBUG` | 输出详细帧处理和检测日志，适合定位问题   |
+| `INFO`  | 输出常规启动和测试进度日志，适合普通验证 |
+| `WARN`  | 只输出警告和错误，适合减少串口输出       |
+| `ERROR` | 只输出错误，适合性能测试或长期运行       |
 
 不传参数时默认使用 `INFO`。
 
@@ -466,7 +499,6 @@ sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis test-arm
 # 机械臂抓取动作
 sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib ./tennis test-arm /dev/ttyS3 pick
 ```
-
 
 ## starry 与 linux 切换问题
 

@@ -43,6 +43,7 @@ public:
 
     bool enabled() const { return file_ != nullptr; }
     bool stop_requested() const { return stop_requested_; }
+    uint64_t motion_generation() const { return motion_generation_; }
     int64_t frame_start_us() const;
 
     void run_pulse(Motor& motor,
@@ -79,6 +80,7 @@ private:
     int rows_since_flush_ = 0;
     bool stop_after_max_ = false;
     bool stop_requested_ = false;
+    uint64_t motion_generation_ = 0;
     int motor_sched_priority_ = -1;
 };
 

@@ -87,8 +87,9 @@ best = bbox_area 最大的 detection
 3. 增加 `no_ball_count`。
 4. 如果 `no_ball_count <= LOST_HOLD_FRAMES`，先停车等待短暂重捕获。
 5. 超过 hold 帧后，低速左转一个短脉冲，然后停车。
+6. 清除动作期间已经写入单槽的缓存画面；下一轮接收停车后到达的第一张新画面做推理，不额外丢弃完整帧。
 
-这个设计避免刚丢球就马上大幅旋转。StarryOS 上如果搜索太慢，应优先看帧率和循环周期，再考虑调 `SEARCH_SPEED`、`SEARCH_PULSE_US`、`LOST_HOLD_FRAMES`。
+最终搜索基线使用 `SEARCH_SPEED=28`、`SEARCH_PULSE_US=90000`，新帧等待上限为 `CAPTURE_TIMEOUT_MS=500`。按速度与脉冲时间的乘积估算，单步旋转量约为此前 24/60 ms 基线的 1.75 倍，但每步结束后仍会完全停车，并通过清除运动期缓存避免复用模糊帧。500 ms 只是坏帧或低帧率时的等待上限，帧正常到达时不会额外固定休眠。检测到有效球后会立即清零搜索计数并进入 TRACK/PRE_GRAB 的短脉冲微调；抓取并回到 origin 后，下一张无球画面会直接启动分步搜索，不再重新等待三轮 hold。
 
 ## TRACK：远距离追球
 
@@ -190,14 +191,17 @@ grab_confirm_count >= GRAB_CONFIRM_THRESHOLD
 1. 底盘停车。
 2. 可选执行 `GRAB_LEFT_TURN_COUNT` 次固定补偿转向，默认关闭。
 3. 如果机械臂串口连接正常，调用 `arm.pick()`。
-4. 抓取结束后进入 `STATUS_RECOVER`。
-5. 停车等待 `POST_GRAB_PAUSE_US`。
+4. 抓取后调用 `arm.move_origin()`，让机械臂离开摄像头视野并保留夹爪闭合状态。
+5. 清理机械臂运动期间缓存的画面，进入 `STATUS_RECOVER`。
+6. 停车等待 `POST_GRAB_PAUSE_US`。
 
 机械臂具体角度、夹爪开合位置在 `arm/arm_controller.cpp` 中，不属于主状态机决策。
 
 ## RECOVER：抓取后恢复
 
-当前 RECOVER 没有复杂路径，主要是在抓取后停车一段时间，然后下一帧继续根据视觉结果决策。后续如果要加入“抓完放入球筐”或“失败后重新搜索”，应扩展这里，而不是混进 TRACK/PRE_GRAB。
+当前 RECOVER 会把机械臂移回待机原位、清理运动期间的缓存帧并停车一段时间，然后使用新的静止画面继续决策。因此人工取下上一颗球后，程序能够重新进入多球搜索。后续如果要加入“抓完放入球筐”，应扩展这里，而不是混进 TRACK/PRE_GRAB。
+
+底盘每次停止都检查两路 `STOP` ACK。单次失败会自动重试，连续三次失败则发送 `BRAKE+RESET`，把电机驱动标记为不可用并退出实时运动循环，防止控制板保留上一条速度命令而持续旋转。
 
 ## 为什么 StarryOS 上显得慢
 
@@ -210,4 +214,3 @@ grab_confirm_count >= GRAB_CONFIRM_THRESHOLD
 - 内核日志已降为 warn，但用户态日志和推理输出仍会消耗串口时间。
 
 因此后续方向应是保持用户态状态机稳定，以 Linux 表现为参照，优化 StarryOS 的底层实时性和吞吐。只有当 Linux 和 StarryOS 的底层性能接近后仍抓不到球，才应重新调整状态机。
-

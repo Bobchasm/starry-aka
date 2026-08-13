@@ -37,6 +37,15 @@ public:
     // 普通运行默认关闭，避免未开启分段记录时额外读取时钟。
     void enableFrameMetadata(bool enabled) { frame_metadata_enabled_ = enabled; }
 
+    // Apply the requested scheduler priority to libuvc's callback thread on
+    // its first frame. Negative values preserve libuvc's default scheduling.
+    void setCallbackSchedPriority(int priority) { callback_sched_priority_ = priority; }
+
+    // Drop the image currently cached during chassis/arm motion. An optional
+    // count can also discard following complete frames for diagnostics, but
+    // live control normally accepts the first new frame after STOP.
+    void discardMotionFrames(unsigned int complete_frames = 0);
+
     // Block until the next frame arrives (or timeout_ms elapses).
     // Copies MJPEG data into buf (capacity cap).
     // Returns number of bytes written, or -1 on error/timeout.
@@ -73,7 +82,10 @@ private:
     uint64_t callback_count_ = 0;
     uint64_t overwritten_total_ = 0;
     uint64_t dropped_invalid_total_ = 0;
+    unsigned int discard_complete_frames_ = 0;
     bool frame_metadata_enabled_ = false;
+    int callback_sched_priority_ = -1;
+    bool callback_scheduler_attempted_ = false;
 };
 
 #endif // UVC_CAPTURE_HPP

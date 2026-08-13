@@ -704,14 +704,14 @@ sudo env \
 
 ### Live 性能模式与 A/B 开关
 
-主抓球程序和 `bench-live` 支持 `TENNIS_PERF_MODE`，用于快速开关几个性能优化点。该变量不改变状态机逻辑和抓球参数，只改变 NPU core mask 与关键阶段调度窗口。
+主抓球程序和 `bench-live` 支持 `TENNIS_PERF_MODE`，用于快速开关几个性能优化点。该变量不改变状态机逻辑和抓球参数，只改变 NPU core mask 与关键阶段调度窗口。感知 RR 覆盖 RKNN 输入提交和 `rknn_run` 的 NPU 等待阶段；主循环的 UVC 取帧、JPEG 解码、输出获取和后处理均保持普通调度，避免实时线程在等待相机时阻塞 USB/UVC 组帧。libuvc 回调线程单独使用与感知窗口相同的优先级，使 USB 帧到达时能够及时完成组帧和单槽发布；该线程其余时间阻塞等待 USB 事件，不会持续占用 CPU。
 
 | 模式 | NPU core mask | 感知窗口调度 | 底盘动作窗口调度 | 用途 |
 | --- | --- | --- | --- | --- |
 | `baseline` / `off` | `auto` | 默认调度 | 默认调度 | 原始对照 |
 | `npu0` | `0` | 默认调度 | 默认调度 | 只测试单核 NPU mask |
-| `rr` / `sched` | `auto` | RR 30 | RR 50 | 只测试调度窗口 |
-| `aggressive` | `0` | RR 30 | RR 50 | 当前组合性能模式 |
+| `rr` / `sched` | `auto` | RKNN 输入与 `rknn_run` 窗口 RR 30 | RR 50 | 只测试调度窗口 |
+| `aggressive` | `auto` | RKNN 输入与 `rknn_run` 窗口 RR 30 | RR 50 | 当前组合性能模式 |
 
 `TENNIS_NPU_CORES`、`TENNIS_PERCEPTION_PRIORITY` 和 `TENNIS_SCHED_PRIORITY` 会在模式之后解析，可用于覆盖其中某一项。
 
@@ -729,16 +729,19 @@ env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib \
 
 ```text
 LIVE_MOTOR_SCHED requested_priority=50 ... scope=action-window verified=1
-LIVE_PERCEPTION_SCHED requested_priority=30 ... scope=capture-decode-inference-window verified=1
-LIVE_PERF_CONFIG mode=aggressive npu_cores=0 perception_priority=30 motor_priority=50 verified=1
-[detect] NPU cores=0
+LIVE_PERCEPTION_SCHED requested_priority=30 ... scope=rknn-input-run-window verified=1
+UVC_CALLBACK_SCHED requested_priority=30 policy=2 priority=30 scope=stream-thread verified=1
+LIVE_PERF_CONFIG mode=aggressive npu_cores=auto perception_priority=30 motor_priority=50 verified=1
+[detect] NPU cores=auto (runtime default)
 ```
 
 `bench-live` 还会额外打印实际 benchmark 使用的配置：
 
 ```text
-BENCH_LIVE_PERF mode=aggressive effective_npu_cores=0 perception_priority=30 motor_priority=50
+BENCH_LIVE_PERF mode=aggressive effective_npu_cores=auto perception_priority=30 motor_priority=50
 ```
+
+`UVC_CALLBACK_SCHED` 由实际 libuvc stream 回调线程在首帧到达时打印，只有出现 `verified=1` 才表示优先级确实应用到了 USB/UVC 工作线程。baseline 下不设置回调优先级，也不会打印该行。
 
 只测 NPU mask：
 
@@ -770,7 +773,7 @@ sudo env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib \
 | 环境变量 | 可选值 | 作用 |
 | --- | --- | --- |
 | `TENNIS_NPU_CORES` | `auto`、`0`、`1`、`2`、`0_1`、`0_1_2`、`all` | 覆盖 live 模型的 NPU core mask |
-| `TENNIS_PERCEPTION_PRIORITY` | `0..99` | 覆盖感知窗口优先级；`0` 表示 `SCHED_OTHER` |
+| `TENNIS_PERCEPTION_PRIORITY` | `0..99` | 覆盖 RKNN 输入与 `rknn_run` 窗口优先级；`0` 表示 `SCHED_OTHER` |
 | `TENNIS_SCHED_PRIORITY` | `0..99` | 覆盖底盘动作窗口优先级 |
 
 如果底盘和感知都使用 RR，感知优先级必须低于底盘优先级；不满足时程序会在启动车轮前直接报错退出。
@@ -788,7 +791,11 @@ rknpu.freq_mhz=600|800
 UART 底盘驱动会先连续发送两轮的 SET，再按请求顺序读取两个 ACK；停止时也先连续发送两轮的 STOP，再读取 ACK。这样 ACK 唤醒即使出现长尾，也不会继续扩大左右轮启动/停止时差。
 启动日志中的 `MOTOR_UART_IO mode=paired` 用于确认该路径已启用。若板上控制器固件不接受连续帧并出现 ACK/动作错误，可在同一二进制上临时设置 `TENNIS_MOTOR_PAIRED_IO=0` 回退为旧的逐轮发送、逐轮等待方式。
 
+每次 `STOP` 都必须收到两轮 ACK；失败时最多重试三次。仍然失败时程序会打印 `FATAL: STOP not acknowledged`，发送 `BRAKE+RESET`，禁止后续 drive 命令并退出实时运动循环。出现该日志后不得直接重启整车测试，应先悬空车轮检查底盘 UART、电源和 ESP32 控制板。
+
 脉冲截止时间从开始发送 SET 时计算。SET/ACK 已消耗的时间会从后续 sleep 中扣除；如果 ACK 等待已经超过请求脉冲，程序不再额外睡满一次，而是立即发送 STOP。这样串口唤醒长尾不会被无条件叠加到请求动作时长上。
+
+状态机不会直接复用底盘运动期间写入 UVC 单槽的画面。每个运动脉冲停止后，程序清空已有缓存，并接收 STOP 后到达的第一张新 MJPEG；不再额外丢弃下一张完整帧。抓取后机械臂会回到 origin、清理缓存，并在下一张无球画面直接开始搜索。默认参数为 `SEARCH_SPEED=28`、`SEARCH_PULSE_US=90000`，形成“较大步幅转动—完全停止—新帧识别”的多球搜索闭环；检测到有效球后立即退出搜索，由 TRACK/PRE_GRAB 的短脉冲继续微调。
 
 ### Live-drive 动作时序诊断
 
@@ -822,7 +829,7 @@ sudo env \
 | `control_period_us` | 相邻两次主循环开始取帧的周期 |
 | `capture_wait_us` | 主循环等待/复制下一帧的耗时 |
 | `decode_preprocess_us` | MJPEG 解码与 letterbox 的耗时 |
-| `perception_sched_enter_us` / `perception_sched_leave_us` | 进入感知 RR 窗口和恢复普通调度的切换开销 |
+| `perception_sched_enter_us` / `perception_sched_leave_us` | 进入 RKNN 输入/运行 RR 窗口和恢复普通调度的切换开销 |
 | `rknn_inputs_set_us` | 输入提交/拷贝耗时 |
 | `rknn_run_us` | NPU 提交与等待推理完成耗时 |
 | `rknn_outputs_get_us` | 输出获取/转换耗时 |
@@ -862,17 +869,17 @@ sha256sum tennis tennis.rknn tennis.conf
 
 同一 `frame_id` 可能因抓取复合动作产生多行，这些行会重复本帧的感知阶段数据；按帧统计性能时应先按 `frame_id` 去重，动作时序分析则保留全部行。UVC 采集继续采用单槽 latest-frame 策略：消费者尚未取走时，新回调覆盖旧帧；`uvc_sequence` 和 `uvc_overwritten_total` 会把这种丢帧明确记录下来。
 
-## 当前 SOTA 推荐运行流程
+## 当前推荐运行流程
 
-本节记录基于 `os/res/state-machine` 和 `os/res/消融` 实测后当前推荐的 StarryOS 配置。结论是：
+本节根据 2026-08-12 的板端复测更新。`full800` 已出现 RKNPU 提交超时，`full600` 在连续 20 次纯 NPU 测试中保持零错误；同时，感知 RR 已收窄到 `rknn_run` 窗口，部署新二进制后必须先通过 observe 验证，再进入 drive。
 
 ```text
-Starry 启动：rknpu.clock_profile=full rknpu.freq_mhz=800
+Starry 启动：rknpu.clock_profile=full rknpu.freq_mhz=600
 用户程序：TENNIS_PERF_MODE=aggressive
-NPU core：使用 aggressive 默认值，即 core0
+NPU core：auto（显式设置 TENNIS_NPU_CORES=auto）
 ```
 
-`aggressive` 在当前代码中会启用感知/底盘 RR 调度窗口，并默认固定 NPU core0。若额外设置 `TENNIS_NPU_CORES=auto`，会覆盖该默认值；本轮 `drive` 实测最好的流程使用的是 `aggressive` 默认 core0。
+`aggressive` 在当前代码中使用 NPU auto，并启用 `rknn_run` RR30 与底盘动作 RR50。命令仍显式设置 `TENNIS_NPU_CORES=auto`，避免板端误用旧二进制的 aggressive 默认值。
 
 ### U-Boot 启动 StarryOS
 
@@ -885,7 +892,7 @@ fatload mmc 1:1 0x48000000 /starry/orangepi-5-plus.dtb
 fdt addr 0x48000000
 fdt resize 0x10000
 fdt rm /chosen bootargs
-fdt set /chosen bootargs "root=PARTUUID=d5623266-ac45-fe4d-977a-2e84426ad40a rootwait rootfstype=ext4 earlycon=uart8250,mmio32,0xfeb50000 console=ttyS2,1500000 rknpu.clock_profile=full rknpu.freq_mhz=800"
+fdt set /chosen bootargs "root=PARTUUID=d5623266-ac45-fe4d-977a-2e84426ad40a rootwait rootfstype=ext4 earlycon=uart8250,mmio32,0xfeb50000 console=ttyS2,1500000 rknpu.clock_profile=full rknpu.freq_mhz=600"
 fdt set /chosen stdout-path "serial2:1500000n8"
 fdt print /chosen bootargs
 booti 0x00400000 - 0x48000000
@@ -905,15 +912,17 @@ lsblk -o NAME,FSTYPE,SIZE,MOUNTPOINT,PARTUUID
 cd /home/orangepi/starry/app
 env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib \
   TENNIS_PERF_MODE=aggressive \
+  TENNIS_NPU_CORES=auto \
   ./tennis tennis.rknn /dev/ttyS6 0 /dev/ttyS3
 ```
 
 启动后重点确认日志中出现：
 
 ```text
-LIVE_PERF_CONFIG mode=aggressive npu_cores=0 perception_priority=30 motor_priority=50 verified=1
+LIVE_PERCEPTION_SCHED requested_priority=30 ... scope=rknn-input-run-window verified=1
+LIVE_PERF_CONFIG mode=aggressive npu_cores=auto perception_priority=30 motor_priority=50 verified=1
 MOTOR_UART_IO mode=paired
-[detect] NPU cores=0
+[detect] NPU cores=auto (runtime default)
 ```
 
 ### SOTA 状态机 benchmark
@@ -925,12 +934,13 @@ cd /home/orangepi/starry/app
 TS=$(date +%Y%m%d_%H%M%S)
 env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib \
   TENNIS_PERF_MODE=aggressive \
+  TENNIS_NPU_CORES=auto \
   ./tennis bench-live tennis.rknn /dev/ttyS6 0 /dev/ttyS3 \
   --warmup 5 \
   --repeat 50 \
   --mode drive \
   --require-ball on \
-  --csv "result/bench-live-sota-full800-aggressive_${TS}.csv"
+  --csv "result/bench-live-full600-aggressive_${TS}.csv"
 ```
 
 只观察、不带动作的对照命令：
@@ -940,13 +950,16 @@ cd /home/orangepi/starry/app
 TS=$(date +%Y%m%d_%H%M%S)
 env LD_LIBRARY_PATH=/home/orangepi/starry/app/runtime_lib \
   TENNIS_PERF_MODE=aggressive \
+  TENNIS_NPU_CORES=auto \
   ./tennis bench-live tennis.rknn none 0 none \
   --warmup 5 \
   --repeat 50 \
   --mode observe \
   --require-ball on \
-  --csv "result/bench-live-sota-full800-aggressive-observe_${TS}.csv"
+  --csv "result/bench-live-full600-aggressive-observe_${TS}.csv"
 ```
+
+首次部署收窄调度窗口后的二进制时，先将 `--require-ball` 设为 `off` 运行 30 轮 observe。只有 `BENCH_LIVE_SUMMARY` 无取帧/解码失败且 `/proc/rknpu_stats` 中 `timeout=0`，才能悬空车轮继续 drive 测试。
 
 ### 结果拉取
 
