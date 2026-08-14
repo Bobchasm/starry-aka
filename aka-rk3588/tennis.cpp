@@ -773,8 +773,10 @@ static void handle_bucket_target(RobotState& robot,
         return;
     }
 
-    const bool origin_ok = arm.move_origin();
-    LOGI("[PUT] arm return-to-origin %s", origin_ok ? "completed" : "failed");
+    // `put()` already finishes at LIFT_*, the raised carrying pose.  Preserve
+    // it for the next search cycle: returning to origin here would lower the
+    // arm and make a tall bucket unreachable on the following delivery.
+    LOGI("[PUT] arm remains in raised carry pose");
     capture.discardMotionFrames();
 
     robot.status = STATUS_BACK_OFF;
@@ -1408,13 +1410,13 @@ static void usage(const char* prog) {
     LOGI("  %s bench-live <model.rknn> <motor_uart|none> <uvc_index> <arm_uart|none> [--warmup N] [--repeat N] [--timeout-ms N] [--mode observe|drive] [--require-ball on|off] [--csv PATH] [--infer-log on|off] [--output-mode fp32|fp16|auto] [--npu-cores auto|0|1|2|0_1|0_1_2|all]", prog);
     LOGI("  %s bench-uvc [uvc_device_index] [--warmup N] [--repeat N] [--timeout-ms N] [--csv PATH]", prog);
     LOGI("  %s bench-motor <uart_dev> [--left-rpm N] [--right-rpm N] [--dwell-ms N] [--sched-priority 0..99] [--warmup N] [--repeat N] [--csv PATH]", prog);
-    LOGI("  %s bench-arm <arm_uart_dev> [origin|pick|put|open_gripper|close_gripper] [--warmup N] [--repeat N] [--csv PATH]", prog);
+    LOGI("  %s bench-arm <arm_uart_dev> [origin|carry|pick|put|open_gripper|close_gripper] [--warmup N] [--repeat N] [--csv PATH]", prog);
     LOGI("  %s test-motor [uart_dev] [m1=<rpm>] [m2=<rpm>]", prog);
     LOGI("      -- no m1/m2: run auto sequence");
     LOGI("      -- with m1/m2: hold that speed for 5s then stop");
     LOGI("      -- example: %s test-motor /dev/ttyUSB0 m1=200 m2=200", prog);
     LOGI("      -- example: %s test-motor /dev/ttyUSB0 m1=-150 m2=150", prog);
-    LOGI("  %s test-arm [arm_uart_dev] [origin|pick|put|open_gripper|close_gripper]", prog);
+    LOGI("  %s test-arm [arm_uart_dev] [origin|carry|pick|put|open_gripper|close_gripper]", prog);
     LOGI("      -- aliases: o=origin, p=pick, open=open_gripper, close=close_gripper");
 }
 
@@ -1547,7 +1549,8 @@ int main(int argc, char** argv)
     g_arm = &arm;
     if (arm.connect()) {
         LOGI("Arm initialized (UART %s)", arm_dev);
-        arm.move_origin();
+        const bool carry_ok = arm.move_carry();
+        LOGI("Arm initial raised carry pose %s", carry_ok ? "completed" : "failed");
     } else {
         LOGW("Arm UART %s unavailable; robot will chase but cannot grab", arm_dev);
     }
@@ -1943,9 +1946,10 @@ int main(int argc, char** argv)
                         pick_ok = arm.pick();
                         LOGI("[GRAB] Arm pick %s (weak grasp confirmation)",
                              pick_ok ? "completed" : "failed");
-                        bool origin_ok = arm.move_origin();
-                        LOGI("[GRAB] Arm return-to-origin %s",
-                             origin_ok ? "completed" : "failed");
+                        // pick() already ends at LIFT_*, our raised carry pose.
+                        // Do not call move_origin() here: the bucket is high
+                        // enough that lowering the arm would prevent delivery.
+                        LOGI("[GRAB] Arm remains in raised carry pose");
                         // The arm and held ball can cover the camera during the
                         // sequence. Do not feed those cached frames into search.
                         capture.discardMotionFrames();

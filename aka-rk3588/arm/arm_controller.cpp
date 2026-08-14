@@ -240,6 +240,11 @@ bool ArmController::move_origin()
     return execute_action_sequence("origin");
 }
 
+bool ArmController::move_carry()
+{
+    return execute_action_sequence("carry");
+}
+
 bool ArmController::pick()
 {
     return execute_action_sequence("pick");
@@ -264,6 +269,13 @@ void ArmController::load_default_sequences()
 {
     sequences_["origin"] = {
         joint_step(ORIGIN_JOINT_0, ORIGIN_JOINT_1, ORIGIN_JOINT_2, ARM_MOVE_MS),
+    };
+
+    // Safe raised pose for searching and carrying a ball to a high delivery
+    // bucket.  `pick` and `put` both finish here, so the task loop must not
+    // follow them with `origin`, which can lower the carried ball again.
+    sequences_["carry"] = {
+        joint_step(LIFT_JOINT_0, LIFT_JOINT_1, LIFT_JOINT_2, ARM_MOVE_MS),
     };
 
     sequences_["pick"] = {

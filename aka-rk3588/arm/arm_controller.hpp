@@ -30,6 +30,7 @@ public:
 
     bool execute_action_sequence(const std::string& action_name);
     bool move_origin();
+    bool move_carry();
     bool pick();
     bool put();
     bool open_gripper();
