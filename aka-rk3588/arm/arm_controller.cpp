@@ -42,6 +42,12 @@ static float LIFT_JOINT_0 = 130.0f;
 static float LIFT_JOINT_1 = 30.0f;
 static float LIFT_JOINT_2 = 90.0f;
 
+// 高桶运输姿态：大臂抬高，前臂保持平直，避免夹爪仍向下折而
+// 低于桶沿。独立于 LIFT_*，因此不会影响已经调好的抓球下探/抬起。
+static float CARRY_JOINT_0 = 130.0f;
+static float CARRY_JOINT_1 = 90.0f;
+static float CARRY_JOINT_2 = 90.0f;
+
 // 放球姿态：put 动作使用。
 static float PUT_JOINT_0 = 160.0f;
 static float PUT_JOINT_1 = 110.0f;
@@ -131,6 +137,9 @@ static bool set_arm_config_value(const std::string& key, const std::string& valu
     SET_ARM_FLOAT(LIFT_JOINT_0)
     SET_ARM_FLOAT(LIFT_JOINT_1)
     SET_ARM_FLOAT(LIFT_JOINT_2)
+    SET_ARM_FLOAT(CARRY_JOINT_0)
+    SET_ARM_FLOAT(CARRY_JOINT_1)
+    SET_ARM_FLOAT(CARRY_JOINT_2)
     SET_ARM_FLOAT(PUT_JOINT_0)
     SET_ARM_FLOAT(PUT_JOINT_1)
     SET_ARM_FLOAT(PUT_JOINT_2)
@@ -271,11 +280,11 @@ void ArmController::load_default_sequences()
         joint_step(ORIGIN_JOINT_0, ORIGIN_JOINT_1, ORIGIN_JOINT_2, ARM_MOVE_MS),
     };
 
-    // Safe raised pose for searching and carrying a ball to a high delivery
-    // bucket.  `pick` and `put` both finish here, so the task loop must not
-    // follow them with `origin`, which can lower the carried ball again.
+    // Safe raised, straight-forearm pose for searching and carrying a ball to
+    // a high delivery bucket. `pick` and `put` both finish here, so the task
+    // loop must not follow them with `origin`, which can lower the ball again.
     sequences_["carry"] = {
-        joint_step(LIFT_JOINT_0, LIFT_JOINT_1, LIFT_JOINT_2, ARM_MOVE_MS),
+        joint_step(CARRY_JOINT_0, CARRY_JOINT_1, CARRY_JOINT_2, ARM_MOVE_MS),
     };
 
     sequences_["pick"] = {
@@ -289,7 +298,7 @@ void ArmController::load_default_sequences()
         delay_step(ARM_SETTLE_MS),
         gripper_step(GRIPPER_CLOSE_ANGLE, ARM_MOVE_MS),
         delay_step(ARM_SETTLE_MS),
-        joint_step(LIFT_JOINT_0, LIFT_JOINT_1, LIFT_JOINT_2, ARM_MOVE_MS),
+        joint_step(CARRY_JOINT_0, CARRY_JOINT_1, CARRY_JOINT_2, ARM_MOVE_MS),
     };
 
     sequences_["put"] = {
@@ -297,7 +306,7 @@ void ArmController::load_default_sequences()
         delay_step(ARM_SETTLE_MS),
         gripper_step(GRIPPER_OPEN_ANGLE, ARM_MOVE_MS),
         delay_step(ARM_SETTLE_MS),
-        joint_step(LIFT_JOINT_0, LIFT_JOINT_1, LIFT_JOINT_2, ARM_MOVE_MS),
+        joint_step(CARRY_JOINT_0, CARRY_JOINT_1, CARRY_JOINT_2, ARM_MOVE_MS),
     };
 
     sequences_["open_gripper"] = {
