@@ -173,6 +173,30 @@ static int   GRAB_CONFIRM_THRESHOLD = 2;
 static int   BACKWARD_SPEED       = 40;
 static int   BACKWARD_PULSE_US    = 120 * 1000;
 
+// ── Bucket delivery (HSV vision, no second YOLO model required) ─────────────
+// The competition reference program finds the delivery bucket by colour and
+// shape, while keeping its YOLO model dedicated to tennis balls.  Keep the
+// same separation here: all sizes below are in the original 640x480 camera
+// coordinate system, not the 640x640 letterbox coordinates.
+// Red is the default delivery marker: it is much less likely than black to be
+// confused with shadows, tyres, or a dark floor.  Black support remains a
+// deliberate opt-in fallback for venues that provide a black bucket instead.
+static int   BUCKET_ENABLE_BLACK       = 0;
+static int   BUCKET_ENABLE_RED         = 1;
+static int   BUCKET_MIN_AREA           = 1000;
+static int   BUCKET_TARGET_SIZE        = 330;
+static int   BUCKET_SIZE_TOLERANCE     = 45;
+static int   BUCKET_CENTER_MARGIN      = 85;
+static int   BUCKET_CONFIRM_THRESHOLD  = 4;
+static int   BUCKET_SEARCH_SPEED       = 24;
+static int   BUCKET_SEARCH_PULSE_US    = 80 * 1000;
+static int   BUCKET_ALIGN_SPEED        = 20;
+static int   BUCKET_ALIGN_PULSE_US     = 50 * 1000;
+static int   BUCKET_APPROACH_SPEED     = 30;
+static int   BUCKET_APPROACH_PULSE_US  = 80 * 1000;
+static int   BUCKET_BACK_OFF_SPEED     = 32;
+static int   BUCKET_BACK_OFF_PULSE_US  = 180 * 1000;
+
 // 抓取前固定补偿转向，默认关闭。
 //   只有当每次都稳定偏同一侧，而且 CAMERA_TO_GRIPPER_OFFSET_PX 调不回来时再打开。
 //   例如设置 GRAB_LEFT_TURN_COUNT=1，会在机械臂动作前左转一次。
@@ -284,6 +308,21 @@ static bool set_config_value(const std::string& key, const std::string& value, i
     SET_INT_PARAM(GRAB_CONFIRM_THRESHOLD)
     SET_INT_PARAM(BACKWARD_SPEED)
     SET_INT_PARAM(BACKWARD_PULSE_US)
+    SET_INT_PARAM(BUCKET_ENABLE_BLACK)
+    SET_INT_PARAM(BUCKET_ENABLE_RED)
+    SET_INT_PARAM(BUCKET_MIN_AREA)
+    SET_INT_PARAM(BUCKET_TARGET_SIZE)
+    SET_INT_PARAM(BUCKET_SIZE_TOLERANCE)
+    SET_INT_PARAM(BUCKET_CENTER_MARGIN)
+    SET_INT_PARAM(BUCKET_CONFIRM_THRESHOLD)
+    SET_INT_PARAM(BUCKET_SEARCH_SPEED)
+    SET_INT_PARAM(BUCKET_SEARCH_PULSE_US)
+    SET_INT_PARAM(BUCKET_ALIGN_SPEED)
+    SET_INT_PARAM(BUCKET_ALIGN_PULSE_US)
+    SET_INT_PARAM(BUCKET_APPROACH_SPEED)
+    SET_INT_PARAM(BUCKET_APPROACH_PULSE_US)
+    SET_INT_PARAM(BUCKET_BACK_OFF_SPEED)
+    SET_INT_PARAM(BUCKET_BACK_OFF_PULSE_US)
     SET_INT_PARAM(GRAB_LEFT_TURN_SPEED)
     SET_INT_PARAM(GRAB_LEFT_TURN_US)
     SET_INT_PARAM(GRAB_LEFT_TURN_COUNT)
@@ -367,6 +406,10 @@ enum RobotStatus {
     STATUS_PRE_GRAB,
     STATUS_GRAB,
     STATUS_RECOVER,
+    STATUS_FIND_BUCKET,
+    STATUS_APPROACH_BUCKET,
+    STATUS_PUT,
+    STATUS_BACK_OFF,
 };
 
 static const char* status_name(RobotStatus s) {
@@ -376,6 +419,10 @@ static const char* status_name(RobotStatus s) {
     case STATUS_PRE_GRAB: return "pre_grab";
     case STATUS_GRAB:     return "grab";
     case STATUS_RECOVER:  return "recover";
+    case STATUS_FIND_BUCKET:     return "find_bucket";
+    case STATUS_APPROACH_BUCKET: return "approach_bucket";
+    case STATUS_PUT:             return "put";
+    case STATUS_BACK_OFF:        return "back_off";
     }
     return "unknown";
 }
@@ -386,7 +433,207 @@ struct RobotState {
     int         ball_cx          = 0;
     int         grab_confirm_count = 0;
     int         no_ball_count    = 0;
+    // The ZP10S interface has no gripper force/position feedback.  This is a
+    // deliberately explicit *weak* carrying state: a successful pick command
+    // permits the delivery phase, while later hardware feedback can replace it
+    // with a real grasp confirmation without changing the task state machine.
+    bool        carrying_ball    = false;
+    int         bucket_confirm_count = 0;
+    int         no_bucket_count  = 0;
 };
+
+enum BucketColor {
+    BUCKET_COLOR_NONE,
+    BUCKET_COLOR_BLACK,
+    BUCKET_COLOR_RED,
+};
+
+struct BucketTarget {
+    bool found = false;
+    BucketColor color = BUCKET_COLOR_NONE;
+    int x = 0;
+    int y = 0;
+    int w = 0;
+    int h = 0;
+    int area = 0;
+
+    int cx() const { return x + w / 2; }
+    int size() const { return std::min(w, h); }
+};
+
+static const char* bucket_color_name(BucketColor color)
+{
+    switch (color) {
+    case BUCKET_COLOR_BLACK: return "black";
+    case BUCKET_COLOR_RED:   return "red";
+    default:                 return "none";
+    }
+}
+
+// Convert one RGB pixel to OpenCV-compatible HSV ranges: hue 0..180,
+// saturation/value 0..255.  The decoded camera image is already RGB.
+static void rgb_to_hsv(uint8_t r, uint8_t g, uint8_t b,
+                       int* hue, int* saturation, int* value)
+{
+    const int maxc = std::max(static_cast<int>(r),
+                              std::max(static_cast<int>(g), static_cast<int>(b)));
+    const int minc = std::min(static_cast<int>(r),
+                              std::min(static_cast<int>(g), static_cast<int>(b)));
+    const int delta = maxc - minc;
+    *value = maxc;
+    *saturation = maxc == 0 ? 0 : (255 * delta) / maxc;
+    if (delta == 0) {
+        *hue = 0;
+        return;
+    }
+
+    int h = 0;
+    if (maxc == r) {
+        h = 30 * (static_cast<int>(g) - static_cast<int>(b)) / delta;
+    } else if (maxc == g) {
+        h = 60 + 30 * (static_cast<int>(b) - static_cast<int>(r)) / delta;
+    } else {
+        h = 120 + 30 * (static_cast<int>(r) - static_cast<int>(g)) / delta;
+    }
+    if (h < 0) h += 180;
+    *hue = h;
+}
+
+static bool bucket_pixel_matches(const uint8_t* rgb, BucketColor color)
+{
+    int h = 0, s = 0, v = 0;
+    rgb_to_hsv(rgb[0], rgb[1], rgb[2], &h, &s, &v);
+    if (color == BUCKET_COLOR_RED) {
+        return s >= 160 && v >= 120 && (h <= 12 || h >= 170);
+    }
+    // Do not require low saturation here: a black painted bucket can pick up
+    // coloured reflections.  Shape, fill ratio, and component area below
+    // reject most dark floor/shadow fragments.
+    return v <= 75;
+}
+
+static BucketTarget find_bucket_component(const uint8_t* rgb,
+                                          int image_w, int image_h,
+                                          int pad_x, int pad_y,
+                                          float scale,
+                                          int source_w, int source_h,
+                                          BucketColor color)
+{
+    BucketTarget best;
+    if (!rgb || scale <= 0.0f) return best;
+
+    const int roi_left = std::max(0, pad_x);
+    const int roi_top = std::max(0, pad_y);
+    const int roi_right = std::min(image_w, pad_x + static_cast<int>(source_w * scale + 0.5f));
+    const int roi_bottom = std::min(image_h, pad_y + static_cast<int>(source_h * scale + 0.5f));
+    if (roi_right <= roi_left || roi_bottom <= roi_top) return best;
+
+    std::vector<uint8_t> visited(static_cast<size_t>(image_w) * image_h, 0);
+    std::vector<int> queue;
+    queue.reserve(4096);
+    const float inv_scale = 1.0f / scale;
+
+    for (int y = roi_top; y < roi_bottom; ++y) {
+        for (int x = roi_left; x < roi_right; ++x) {
+            const int start = y * image_w + x;
+            if (visited[start]) continue;
+            visited[start] = 1;
+            if (!bucket_pixel_matches(rgb + static_cast<size_t>(start) * 3, color)) continue;
+
+            queue.clear();
+            queue.push_back(start);
+            int min_x = x, max_x = x, min_y = y, max_y = y;
+            int pixels = 0;
+            for (size_t cursor = 0; cursor < queue.size(); ++cursor) {
+                const int current = queue[cursor];
+                const int cy = current / image_w;
+                const int cx = current - cy * image_w;
+                ++pixels;
+                min_x = std::min(min_x, cx);
+                max_x = std::max(max_x, cx);
+                min_y = std::min(min_y, cy);
+                max_y = std::max(max_y, cy);
+
+                for (int dy = -1; dy <= 1; ++dy) {
+                    const int ny = cy + dy;
+                    if (ny < roi_top || ny >= roi_bottom) continue;
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        if (dx == 0 && dy == 0) continue;
+                        const int nx = cx + dx;
+                        if (nx < roi_left || nx >= roi_right) continue;
+                        const int next = ny * image_w + nx;
+                        if (visited[next]) continue;
+                        visited[next] = 1;
+                        if (bucket_pixel_matches(rgb + static_cast<size_t>(next) * 3, color)) {
+                            queue.push_back(next);
+                        }
+                    }
+                }
+            }
+
+            const int source_x = static_cast<int>((min_x - pad_x) * inv_scale + 0.5f);
+            const int source_y = static_cast<int>((min_y - pad_y) * inv_scale + 0.5f);
+            const int source_w_box = static_cast<int>((max_x - min_x + 1) * inv_scale + 0.5f);
+            const int source_h_box = static_cast<int>((max_y - min_y + 1) * inv_scale + 0.5f);
+            const int source_area = static_cast<int>(pixels * inv_scale * inv_scale + 0.5f);
+            if (source_w_box <= 0 || source_h_box <= 0 || source_area < BUCKET_MIN_AREA) continue;
+
+            // A dark floor or a fully underexposed frame can otherwise become
+            // one enormous "black bucket" component.  A real delivery bucket
+            // should never cover most of the camera image before we have even
+            // reached the delivery pose.
+            if (color == BUCKET_COLOR_BLACK &&
+                source_area > source_w * source_h * 45 / 100) continue;
+
+            const float aspect = static_cast<float>(source_w_box) / source_h_box;
+            const float fill_ratio = static_cast<float>(source_area) /
+                                     static_cast<float>(source_w_box * source_h_box);
+            // The reference bucket detector prefers a reasonably solid,
+            // rectangular region.  Keep the aspect range broad because bucket
+            // orientation differs between the supplied platform and ours.
+            if (aspect < 0.45f || aspect > 4.0f || fill_ratio < 0.30f) continue;
+
+            const bool better = !best.found || fill_ratio >
+                    static_cast<float>(best.area) / std::max(1, best.w * best.h) ||
+                    (fill_ratio == static_cast<float>(best.area) /
+                                   std::max(1, best.w * best.h) && source_area > best.area);
+            if (better) {
+                best.found = true;
+                best.color = color;
+                best.x = std::max(0, std::min(source_w - 1, source_x));
+                best.y = std::max(0, std::min(source_h - 1, source_y));
+                best.w = std::min(source_w - best.x, source_w_box);
+                best.h = std::min(source_h - best.y, source_h_box);
+                best.area = source_area;
+            }
+        }
+    }
+    return best;
+}
+
+static BucketTarget detect_delivery_bucket(const uint8_t* rgb,
+                                           int image_w, int image_h,
+                                           int pad_x, int pad_y, float scale)
+{
+    // Preserve the supplied Linux program's preference order: black bucket,
+    // then red bucket.  The first reliable component wins deliberately; a
+    // later multi-target policy can be introduced without changing the state
+    // machine or the ball model.
+    if (BUCKET_ENABLE_BLACK) {
+        BucketTarget black = find_bucket_component(rgb, image_w, image_h,
+                                                    pad_x, pad_y, scale,
+                                                    FRAME_WIDTH, FRAME_HEIGHT,
+                                                    BUCKET_COLOR_BLACK);
+        if (black.found) return black;
+    }
+    if (BUCKET_ENABLE_RED) {
+        return find_bucket_component(rgb, image_w, image_h,
+                                     pad_x, pad_y, scale,
+                                     FRAME_WIDTH, FRAME_HEIGHT,
+                                     BUCKET_COLOR_RED);
+    }
+    return BucketTarget{};
+}
 
 static void handle_no_valid_target(RobotState& robot,
                                    Motor& motor,
@@ -422,6 +669,127 @@ static void handle_no_valid_target(RobotState& robot,
                     -SEARCH_SPEED, SEARCH_SPEED, SEARCH_PULSE_US);
     if (trace.stop_requested()) return;
     usleep(NO_BALL_SLEEP_US);
+}
+
+// Execute the carrying-ball half of the task loop.  This deliberately does
+// not call RKNN: tennis.rknn has one class (ball), while the delivery bucket is
+// detected directly from the decoded RGB frame using the supplied project's
+// HSV/shape strategy.
+static void handle_bucket_target(RobotState& robot,
+                                 const uint8_t* rgb,
+                                 int image_w, int image_h,
+                                 int pad_x, int pad_y, float scale,
+                                 Motor& motor,
+                                 ArmController& arm,
+                                 UvcCapture& capture,
+                                 LiveDriveTrace& trace,
+                                 LiveDriveObservation observation)
+{
+    const BucketTarget bucket = detect_delivery_bucket(rgb, image_w, image_h,
+                                                         pad_x, pad_y, scale);
+    if (!bucket.found) {
+        robot.status = STATUS_FIND_BUCKET;
+        robot.bucket_confirm_count = 0;
+        robot.no_bucket_count++;
+        observation.state_after = status_name(robot.status);
+        if (robot.no_bucket_count == 1 || robot.no_bucket_count % 5 == 0) {
+            LOGI("[BUCKET] not visible; searching step=%d speed=%d pulse=%dms",
+                 robot.no_bucket_count, BUCKET_SEARCH_SPEED,
+                 BUCKET_SEARCH_PULSE_US / 1000);
+        }
+        trace.run_pulse(motor, observation, "bucket_search_left",
+                        -BUCKET_SEARCH_SPEED, BUCKET_SEARCH_SPEED,
+                        BUCKET_SEARCH_PULSE_US);
+        if (!trace.stop_requested()) usleep(NO_BALL_SLEEP_US);
+        return;
+    }
+
+    robot.no_bucket_count = 0;
+    const int offset = bucket.cx() - FRAME_WIDTH / 2;
+    const int size = bucket.size();
+    LOGD("[BUCKET] color=%s box=%d,%d %dx%d area=%d cx=%d size=%d offset=%d",
+         bucket_color_name(bucket.color), bucket.x, bucket.y, bucket.w, bucket.h,
+         bucket.area, bucket.cx(), size, offset);
+
+    if (abs(offset) > BUCKET_CENTER_MARGIN) {
+        robot.status = STATUS_APPROACH_BUCKET;
+        robot.bucket_confirm_count = 0;
+        observation.state_after = status_name(robot.status);
+        if (offset < 0) {
+            trace.run_pulse(motor, observation, "bucket_align_left",
+                            -BUCKET_ALIGN_SPEED, BUCKET_ALIGN_SPEED,
+                            BUCKET_ALIGN_PULSE_US);
+        } else {
+            trace.run_pulse(motor, observation, "bucket_align_right",
+                            BUCKET_ALIGN_SPEED, -BUCKET_ALIGN_SPEED,
+                            BUCKET_ALIGN_PULSE_US);
+        }
+        return;
+    }
+
+    if (size < BUCKET_TARGET_SIZE - BUCKET_SIZE_TOLERANCE) {
+        robot.status = STATUS_APPROACH_BUCKET;
+        robot.bucket_confirm_count = 0;
+        observation.state_after = status_name(robot.status);
+        trace.run_pulse(motor, observation, "bucket_forward",
+                        BUCKET_APPROACH_SPEED, BUCKET_APPROACH_SPEED,
+                        BUCKET_APPROACH_PULSE_US);
+        return;
+    }
+
+    if (size > BUCKET_TARGET_SIZE + BUCKET_SIZE_TOLERANCE) {
+        robot.status = STATUS_APPROACH_BUCKET;
+        robot.bucket_confirm_count = 0;
+        observation.state_after = status_name(robot.status);
+        trace.run_pulse(motor, observation, "bucket_back_adjust",
+                        -BUCKET_ALIGN_SPEED, -BUCKET_ALIGN_SPEED,
+                        BUCKET_ALIGN_PULSE_US);
+        return;
+    }
+
+    robot.status = STATUS_APPROACH_BUCKET;
+    observation.state_after = status_name(robot.status);
+    ++robot.bucket_confirm_count;
+    LOGD("[BUCKET] delivery pose confirm %d/%d color=%s size=%d offset=%d",
+         robot.bucket_confirm_count, BUCKET_CONFIRM_THRESHOLD,
+         bucket_color_name(bucket.color), size, offset);
+    trace.run_stop(motor, observation, "bucket_delivery_hold");
+    if (trace.stop_requested() || robot.bucket_confirm_count < BUCKET_CONFIRM_THRESHOLD) return;
+
+    robot.status = STATUS_PUT;
+    observation.state_after = status_name(robot.status);
+    trace.run_stop(motor, observation, "put_hold");
+    if (trace.stop_requested()) return;
+
+    // This is a weak delivery confirmation for the same reason as the weak
+    // carrying state: the current arm driver reports command success, not a
+    // gripper load or joint feedback measurement.
+    const bool put_ok = arm.is_connected() && arm.put();
+    LOGI("[PUT] delivery command %s (weak confirmation)",
+         put_ok ? "completed" : "failed");
+    if (!put_ok) {
+        robot.status = STATUS_FIND_BUCKET;
+        robot.bucket_confirm_count = 0;
+        return;
+    }
+
+    const bool origin_ok = arm.move_origin();
+    LOGI("[PUT] arm return-to-origin %s", origin_ok ? "completed" : "failed");
+    capture.discardMotionFrames();
+
+    robot.status = STATUS_BACK_OFF;
+    robot.bucket_confirm_count = 0;
+    observation.state_after = status_name(robot.status);
+    trace.run_pulse(motor, observation, "bucket_back_off",
+                    -BUCKET_BACK_OFF_SPEED, -BUCKET_BACK_OFF_SPEED,
+                    BUCKET_BACK_OFF_PULSE_US);
+    if (trace.stop_requested()) return;
+
+    capture.discardMotionFrames();
+    robot.carrying_ball = false;
+    robot.status = STATUS_SEARCH;
+    robot.no_ball_count = LOST_HOLD_FRAMES;
+    LOGI("[TASK] delivery complete; returning to ball search");
 }
 
 static LiveLoopControlConfig make_live_loop_control_config()
@@ -1293,10 +1661,13 @@ int main(int argc, char** argv)
                 perf::monotonic_us() - decode_start_us;
         }
 
-        // 3. Inference (suppress library stdout chatter)
+        // 3. Inference (suppress library stdout chatter).  Once a pick command
+        // has succeeded, the task switches to the HSV bucket detector below;
+        // tennis.rknn only knows balls, so running it during delivery would be
+        // both misleading and needless NPU work.
         std::vector<detection> dets;
-        int detect_result = -1;
-        {
+        int detect_result = 0;
+        if (!robot.carrying_ball) {
             int saved_stdout = dup(STDOUT_FILENO);
             int devnull = open("/dev/null", O_WRONLY);
             dup2(devnull, STDOUT_FILENO);
@@ -1313,6 +1684,8 @@ int main(int argc, char** argv)
             fflush(stdout);
             dup2(saved_stdout, STDOUT_FILENO);
             close(saved_stdout);
+        } else {
+            LOGD("[BUCKET] carrying ball: skip tennis RKNN inference");
         }
         observation.detect_result = detect_result;
         observation.detection_count = static_cast<int>(dets.size());
@@ -1335,7 +1708,7 @@ int main(int argc, char** argv)
             continue;
         }
 
-        // 4. 抓球状态机
+        // 4. 任务状态机
         //
         // 这一段是整车行为的核心：每一帧都会重新根据 YOLO 检测结果做一次决策。
         // 可以把它理解成“视觉闭环控制”：
@@ -1351,7 +1724,7 @@ int main(int argc, char** argv)
         // 这里没有让底盘持续执行一个很长的动作，而是每帧发一个短决策。
         // 好处是：下一帧如果球的位置变了，动作可以马上修正。
         //
-        // 当前状态含义：
+        // 当前找球状态含义：
         //
         // SEARCH:
         //   当前帧没有检测到球。底盘低速左/右交替扫视，希望重新看到球。
@@ -1381,7 +1754,11 @@ int main(int argc, char** argv)
         const int track_aim_center = FRAME_WIDTH / 2;
         const int grab_aim_center = FRAME_WIDTH / 2 + CAMERA_TO_GRIPPER_OFFSET_PX;
 
-        if (!dets.empty()) {
+        if (robot.carrying_ball) {
+            handle_bucket_target(robot, rgb_buf, model_w, model_h,
+                                 lb_pad_x, lb_pad_y, lb_scale,
+                                 motor, arm, capture, live_trace, observation);
+        } else if (!dets.empty()) {
             // 当前帧至少检测到了一个网球候选框。
             //
             // 如果模型输出多个框，这里选面积最大的框作为目标。
@@ -1561,9 +1938,11 @@ int main(int argc, char** argv)
                     // 如果动作执行了但抓不到，多半是 arm_controller.cpp 的 PICK_JOINT_*
                     // 或 GRIPPER_* 需要调。
                     LOGI("[GRAB] Grab confirmed - executing arm pick");
+                    bool pick_ok = false;
                     if (arm.is_connected()) {
-                        bool arm_ok = arm.pick();
-                        LOGI("[GRAB] Arm pick %s", arm_ok ? "completed" : "failed");
+                        pick_ok = arm.pick();
+                        LOGI("[GRAB] Arm pick %s (weak grasp confirmation)",
+                             pick_ok ? "completed" : "failed");
                         bool origin_ok = arm.move_origin();
                         LOGI("[GRAB] Arm return-to-origin %s",
                              origin_ok ? "completed" : "failed");
@@ -1574,19 +1953,26 @@ int main(int argc, char** argv)
                         LOGW("[GRAB] Arm is not connected; skip pick action");
                     }
 
-                    // 抓取结束后进入恢复。
-                    // 机械臂先回到不遮挡相机的待机位，停一小会儿，然后下一帧
-                    // 继续根据新的静止画面决策。
-                    // 后续如果要“抓到后放入框里”，可以在这里接 put 或运输状态。
-                    robot.status = STATUS_RECOVER;
+                    // A successful command begins the delivery half of the
+                    // task loop.  There is no force/position feedback from the
+                    // current gripper, so this is intentionally logged as a
+                    // weak confirmation; a failed arm command must *not* make
+                    // the robot drive to the bucket and perform an empty put.
+                    robot.status = pick_ok ? STATUS_FIND_BUCKET : STATUS_RECOVER;
+                    robot.carrying_ball = pick_ok;
                     robot.grab_confirm_count = 0;
-                    // The arm-return and recovery pause already provide a safe
-                    // reacquisition window. On the first subsequent no-ball
-                    // frame, start stepped search immediately instead of
-                    // waiting LOST_HOLD_FRAMES inference cycles again.
+                    robot.bucket_confirm_count = 0;
+                    robot.no_bucket_count = 0;
+                    // For a failed pick, the arm-return and recovery pause
+                    // provide a safe reacquisition window.  For a successful
+                    // pick, the same pause clears the arm/ball occlusion before
+                    // the HSV bucket search begins.
                     robot.no_ball_count = LOST_HOLD_FRAMES;
                     observation.state_after = status_name(robot.status);
-                    live_trace.run_stop(motor, observation, "recover_hold");
+                    live_trace.run_stop(motor, observation,
+                                        pick_ok ? "pick_to_bucket_hold" : "recover_hold");
+                    LOGI("[TASK] pick %s; next state=%s",
+                         pick_ok ? "accepted" : "failed", status_name(robot.status));
                     usleep(POST_GRAB_PAUSE_US);
                 }
 
