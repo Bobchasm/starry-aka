@@ -9,7 +9,6 @@ fdt set /chosen stdout-path "serial2:1500000n8"
 fdt print /chosen bootargs
 booti 0x00400000 - 0x48000000
 
-
 # 开发工作流
 
 ---
