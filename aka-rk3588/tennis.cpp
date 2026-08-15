@@ -194,6 +194,13 @@ static int   BUCKET_ALIGN_SPEED        = 20;
 static int   BUCKET_ALIGN_PULSE_US     = 50 * 1000;
 static int   BUCKET_APPROACH_SPEED     = 30;
 static int   BUCKET_APPROACH_PULSE_US  = 80 * 1000;
+// Once a red bucket has passed the normal centred, size-stable delivery
+// confirmation, its bounding-box size no longer provides a reliable final
+// distance estimate. Use one bounded, calibrated nudge before opening the
+// gripper. This is deliberately red-only: a dark frame is not a valid reason
+// to drive blind.
+static int   BUCKET_FINAL_SPEED        = 18;
+static int   BUCKET_FINAL_PULSE_US     = 120 * 1000;
 static int   BUCKET_BACK_OFF_SPEED     = 32;
 static int   BUCKET_BACK_OFF_PULSE_US  = 180 * 1000;
 
@@ -321,6 +328,8 @@ static bool set_config_value(const std::string& key, const std::string& value, i
     SET_INT_PARAM(BUCKET_ALIGN_PULSE_US)
     SET_INT_PARAM(BUCKET_APPROACH_SPEED)
     SET_INT_PARAM(BUCKET_APPROACH_PULSE_US)
+    SET_INT_PARAM(BUCKET_FINAL_SPEED)
+    SET_INT_PARAM(BUCKET_FINAL_PULSE_US)
     SET_INT_PARAM(BUCKET_BACK_OFF_SPEED)
     SET_INT_PARAM(BUCKET_BACK_OFF_PULSE_US)
     SET_INT_PARAM(GRAB_LEFT_TURN_SPEED)
@@ -411,6 +420,7 @@ enum RobotStatus {
     STATUS_RECOVER,
     STATUS_FIND_BUCKET,
     STATUS_APPROACH_BUCKET,
+    STATUS_FINAL_APPROACH_BUCKET,
     STATUS_PUT,
     STATUS_BACK_OFF,
 };
@@ -424,6 +434,7 @@ static const char* status_name(RobotStatus s) {
     case STATUS_RECOVER:  return "recover";
     case STATUS_FIND_BUCKET:     return "find_bucket";
     case STATUS_APPROACH_BUCKET: return "approach_bucket";
+    case STATUS_FINAL_APPROACH_BUCKET: return "final_approach_bucket";
     case STATUS_PUT:             return "put";
     case STATUS_BACK_OFF:        return "back_off";
     }
@@ -758,6 +769,22 @@ static void handle_bucket_target(RobotState& robot,
          bucket_color_name(bucket.color), size, offset);
     trace.run_stop(motor, observation, "bucket_delivery_hold");
     if (trace.stop_requested() || robot.bucket_confirm_count < BUCKET_CONFIRM_THRESHOLD) return;
+
+    // Four centred, size-stable frames are already the robust visual gate for
+    // delivery. Do not add a red-area coverage threshold here: UVC exposure,
+    // compression and frame cadence differ between Linux and Starry and would
+    // otherwise make this final action intermittent. After this point, run a
+    // single calibrated nudge and put without requiring another camera frame.
+    if (bucket.color == BUCKET_COLOR_RED) {
+        robot.status = STATUS_FINAL_APPROACH_BUCKET;
+        observation.state_after = status_name(robot.status);
+        LOGI("[BUCKET] stable red delivery pose; final forward nudge speed=%d pulse=%dms",
+             BUCKET_FINAL_SPEED, BUCKET_FINAL_PULSE_US / 1000);
+        trace.run_pulse(motor, observation, "bucket_final_forward",
+                        BUCKET_FINAL_SPEED, BUCKET_FINAL_SPEED,
+                        BUCKET_FINAL_PULSE_US);
+        if (trace.stop_requested()) return;
+    }
 
     robot.status = STATUS_PUT;
     observation.state_after = status_name(robot.status);
