@@ -698,9 +698,42 @@ sudo env \
 ```
 
 启动时必须出现 `LIVE_MOTOR_SCHED requested_priority=50 action_policy=2 action_priority=50 idle_policy=0 idle_priority=0 scope=action-window verified=1`。
-程序在创建 UVC/RKNN 工作线程前恢复为 `SCHED_OTHER 0`，只在每次底盘的
-`SET → pulse sleep → STOP` 窗口把当前控制线程提升到 RR 50，动作结束后立即恢复普通优先级。
+程序在创建 UVC/RKNN 工作线程前恢复为 `SCHED_OTHER 0`，只在底盘命令窗口把当前控制线程提升到 RR 50，动作结束后立即恢复普通优先级。远、中距离连续追踪的每次 `SET + ACK` 是一个短动作窗口，独立看门狗线程只在租约到期执行 STOP；近距离仍使用 `SET → pulse sleep → STOP` 窗口。
 不设置 `TENNIS_SCHED_PRIORITY` 时完全保持原调度行为。首次测试应将轮子悬空，并准备随时按 `Ctrl-C`。
+
+主流程默认开启混合追球：远、中距离连续前进/走弧线，近距离停车后切回短脉冲。启动日志必须出现：
+
+```text
+[motor-lease] watchdog started; clock=monotonic fail_closed=1
+LIVE_CLOSED_LOOP_SAFETY ... hybrid=1 ... lease_us=500000 ... verified=1
+```
+
+`tennis.conf` 中与这条路线直接相关的开关是：
+
+```conf
+HYBRID_TRACK_ENABLE=1
+TRACK_CONTINUOUS_LEASE_US=500000
+TRACK_CONTINUOUS_MAX_SPEED=26
+TRACK_CONTINUOUS_MIN_SPEED=14
+TRACK_CONTINUOUS_MAX_OFFSET=120
+TRACK_CONTINUOUS_STOP_AREA=0.16
+TRACK_CONTINUOUS_STOP_BOTTOM_Y=350
+TRACK_BRAKE_SETTLE_US=120000
+TRACK_BRAKE_DISCARD_FRAMES=3
+PULSE_APPROACH_SPEED=18
+PULSE_APPROACH_US=45000
+TARGET_ACQUIRE_FRAMES=2
+TARGET_LOCK_LOST_FRAMES=4
+TARGET_LOCK_RADIUS_PX=120
+TARGET_NEAR_LOCK_RADIUS_PX=65
+TARGET_AMBIGUITY_COST_MARGIN=2500
+TARGET_FILTER_ALPHA=0.75
+ACTION_CONF_THRESH=0.80
+GRAB_CENTER_MARGIN=80
+GRAB_CONFIRM_THRESHOLD=3
+```
+
+首次落地测试应把车轮悬空，确认看到连续的 `continuous_forward` / `continuous_arc_*` 日志；遮住摄像头或让目标消失后，底盘必须立即停车。随后在地面上先放单球，再测多球目标锁定。出现 `[motor-lease] expired` 表示主循环在 500 ms 内没有刷新速度，看门狗已经主动停车，应结合 CSV 查看是 UVC、JPEG 还是 RKNN 长尾。
 
 ### Live 性能模式与 A/B 开关
 
@@ -795,7 +828,7 @@ UART 底盘驱动会先连续发送两轮的 SET，再按请求顺序读取两�
 
 脉冲截止时间从开始发送 SET 时计算。SET/ACK 已消耗的时间会从后续 sleep 中扣除；如果 ACK 等待已经超过请求脉冲，程序不再额外睡满一次，而是立即发送 STOP。这样串口唤醒长尾不会被无条件叠加到请求动作时长上。
 
-状态机不会直接复用底盘运动期间写入 UVC 单槽的画面。每个运动脉冲停止后，程序清空已有缓存，并接收 STOP 后到达的第一张新 MJPEG；不再额外丢弃下一张完整帧。抓取后机械臂会回到 origin、清理缓存，并在下一张无球画面直接开始搜索。默认参数为 `SEARCH_SPEED=28`、`SEARCH_PULSE_US=90000`，形成“较大步幅转动—完全停止—新帧识别”的多球搜索闭环；检测到有效球后立即退出搜索，由 TRACK/PRE_GRAB 的短脉冲继续微调。
+状态机不会直接复用底盘运动期间写入 UVC 单槽的画面。每个运动脉冲停止后，程序清空已有缓存，并接收 STOP 后到达的第一张新 MJPEG；不再额外丢弃下一张完整帧。抓取后机械臂保持抬高携球姿态并清理缓存。默认参数为 `SEARCH_SPEED=22`、`SEARCH_PULSE_US=90000`，形成“低速分步转动—完全停止—新帧识别”的多球搜索闭环；检测到有效球后立即退出搜索，由 TRACK/PRE_GRAB 的闭环微调继续接近。
 
 ### Live-drive 动作时序诊断
 
@@ -811,7 +844,7 @@ sudo env \
   ./tennis tennis.rknn /dev/ttyS6 0 /dev/ttyS3
 ```
 
-`TENNIS_TRACE_CSV` 未设置时不会打开文件或读取单调时钟，主流程继续使用原有控制参数和动作顺序。`TENNIS_TRACE_MAX_ACTIONS` 设置记录上限；同时设置 `TENNIS_TRACE_STOP_AFTER_MAX=1` 时，达到上限后底盘会再次执行 STOP，程序自动退出并刷新 CSV。不设置该变量时仍保持原行为：只停止记录，机器人继续运行。
+`TENNIS_TRACE_CSV` 未设置时不会打开 CSV 文件；连续驱动租约仍会读取单调时钟并保持安全看门狗有效。`TENNIS_TRACE_MAX_ACTIONS` 设置记录上限；同时设置 `TENNIS_TRACE_STOP_AFTER_MAX=1` 时，达到上限后底盘会再次执行 STOP，程序自动退出并刷新 CSV。不设置该变量时仍保持原行为：只停止记录，机器人继续运行。
 
 诊断必须在正常的单进程主流程中进行，不要同时启动 `bench-uvc`、`bench-image`、`bench-motor` 或第二个 `tennis`。首次测试应将轮子悬空。
 

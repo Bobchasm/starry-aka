@@ -54,10 +54,10 @@ private:
     // High-level protocol commands
     void cmd_init();
     void cmd_config(uint16_t ppr, uint16_t pwm_freq);
-    void cmd_set_speeds(int16_t m1_rpm, int16_t m2_rpm);
+    bool cmd_set_speeds(int16_t m1_rpm, int16_t m2_rpm);
     bool cmd_stop(uint8_t motor_id);
     bool cmd_stop_both();
-    void cmd_brake(uint8_t motor_id);
+    bool cmd_brake(uint8_t motor_id);
     void emergency_stop();
 
     int fd_;

@@ -226,7 +226,7 @@ fatload mmc 0:1 0x48000000 /starry/orangepi-5-plus.dtb
 fdt addr 0x48000000
 fdt resize 0x10000
 fdt rm /chosen bootargs
-fdt set /chosen bootargs "root=PARTUUID=eab54e74-b0b3-a841-aac6-eb529552d870 rootwait rootfstype=ext4 earlycon=uart8250,mmio32,0xfeb50000 console=ttyS2,1500000 rknpu.clock_profile=full rknpu.freq_mhz=600"
+fdt set /chosen bootargs "root=PARTUUID=cc769692-f9ac-9b48-99d0-ace08c1838de rootwait rootfstype=ext4 earlycon=uart8250,mmio32,0xfeb50000 console=ttyS2,1500000 rknpu.clock_profile=full rknpu.freq_mhz=600"
 fdt set /chosen stdout-path "serial2:1500000n8"
 fdt print /chosen bootargs
 booti 0x00400000 - 0x48000000

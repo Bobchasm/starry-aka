@@ -174,11 +174,25 @@ fn collect_overlay_debugfs_commands(
             "unsupported overlay entry `{}`; only regular files and directories are supported",
             entry.path().display()
         );
-        commands.push(format!("rm /{}", relative_path.display()));
+        // Older debugfs releases (including 1.45.x) treat the destination of
+        // `write host_file /path/to/guest_file` as one literal directory-entry
+        // name instead of resolving the path.  Change to the parent directory
+        // first and use a basename so overlay injection works across both old
+        // and new e2fsprogs versions.
+        let guest_parent = relative_path.parent().unwrap_or_else(|| Path::new(""));
+        let guest_name = relative_path
+            .file_name()
+            .context("overlay file has no basename")?;
+        if guest_parent.as_os_str().is_empty() {
+            commands.push("cd /".to_string());
+        } else {
+            commands.push(format!("cd /{}", guest_parent.display()));
+        }
+        commands.push(format!("rm {}", guest_name.to_string_lossy()));
         commands.push(format!(
-            "write {} /{}",
+            "write {} {}",
             entry.path().display(),
-            relative_path.display()
+            guest_name.to_string_lossy()
         ));
         #[cfg(unix)]
         {
@@ -186,11 +200,12 @@ fn collect_overlay_debugfs_commands(
             let metadata = fs::metadata(entry.path())
                 .with_context(|| format!("failed to stat {}", entry.path().display()))?;
             commands.push(format!(
-                "sif /{} mode 0{:o}",
-                relative_path.display(),
+                "sif {} mode 0{:o}",
+                guest_name.to_string_lossy(),
                 metadata.permissions().mode()
             ));
         }
+        commands.push("cd /".to_string());
     }
 
     Ok(())
@@ -284,7 +299,8 @@ mod tests {
 
         assert_eq!(commands[0], "mkdir /usr");
         assert!(commands.contains(&"mkdir /usr/bin".to_string()));
-        assert!(commands.contains(&format!("write {} /usr/bin/test-bin", binary.display())));
-        assert!(commands.contains(&"sif /usr/bin/test-bin mode 0100755".to_string()));
+        assert!(commands.contains(&"cd /usr/bin".to_string()));
+        assert!(commands.contains(&format!("write {} test-bin", binary.display())));
+        assert!(commands.contains(&"sif test-bin mode 0100755".to_string()));
     }
 }

@@ -29,6 +29,12 @@ static const uint8_t CMD_RESET      = 0xFF;
 static const uint8_t RSP_ACK  = 0x80;
 static const uint8_t RSP_NACK = 0x81;
 
+// A SET frame is only a few bytes at 115200 baud. A controller that cannot
+// acknowledge it within this bounded window is not safe to leave driving
+// continuously. STOP keeps its retry-oriented path because both STOP frames
+// are transmitted before the host waits for their ACKs.
+static const int SET_ACK_TIMEOUT_MS = 100;
+
 // ── Helpers ───────────────────────────────────────────────────────────────────
 static uint8_t calc_checksum(uint8_t cmd, uint8_t len, const uint8_t* payload)
 {
@@ -259,7 +265,7 @@ void UartMotorDriver::cmd_config(uint16_t ppr, uint16_t pwm_freq)
     recv_frame(&cmd, rsp, &len, 500);
 }
 
-void UartMotorDriver::cmd_set_speeds(int16_t m1_rpm, int16_t m2_rpm)
+bool UartMotorDriver::cmd_set_speeds(int16_t m1_rpm, int16_t m2_rpm)
 {
     // Firmware only supports CMD_SET_SPEED (0x10) per-motor:
     //   payload: [motor_id(1B)] [speed(int16 BE)]
@@ -272,6 +278,8 @@ void UartMotorDriver::cmd_set_speeds(int16_t m1_rpm, int16_t m2_rpm)
     UartCommandTiming* set_m1 = io_trace_enabled_ ? &io_trace_.set_m1 : nullptr;
     UartCommandTiming* set_m2 = io_trace_enabled_ ? &io_trace_.set_m2 : nullptr;
     uint8_t cmd, rsp[8], len;
+    bool m1_ok = false;
+    bool m2_ok = false;
     if (paired_io_) {
         // Transmit both wheel commands before waiting for either ACK. This
         // bounds start skew by two short UART frames instead of by a delayed
@@ -279,16 +287,21 @@ void UartMotorDriver::cmd_set_speeds(int16_t m1_rpm, int16_t m2_rpm)
         // order, so attribute the two ACKs likewise.
         send_frame(CMD_SET_SPEED, p1, 3, set_m1);
         send_frame(CMD_SET_SPEED, p2, 3, set_m2);
-        recv_frame(&cmd, rsp, &len, 500, set_m1);
-        recv_frame(&cmd, rsp, &len, 500, set_m2);
+        m1_ok = recv_frame(&cmd, rsp, &len, SET_ACK_TIMEOUT_MS, set_m1) &&
+                cmd == RSP_ACK;
+        m2_ok = recv_frame(&cmd, rsp, &len, SET_ACK_TIMEOUT_MS, set_m2) &&
+                cmd == RSP_ACK;
     } else {
         // Runtime fallback for controller firmware that cannot accept two
         // framed commands before the first ACK is consumed.
         send_frame(CMD_SET_SPEED, p1, 3, set_m1);
-        recv_frame(&cmd, rsp, &len, 500, set_m1);
+        m1_ok = recv_frame(&cmd, rsp, &len, SET_ACK_TIMEOUT_MS, set_m1) &&
+                cmd == RSP_ACK;
         send_frame(CMD_SET_SPEED, p2, 3, set_m2);
-        recv_frame(&cmd, rsp, &len, 500, set_m2);
+        m2_ok = recv_frame(&cmd, rsp, &len, SET_ACK_TIMEOUT_MS, set_m2) &&
+                cmd == RSP_ACK;
     }
+    return m1_ok && m2_ok;
 }
 
 bool UartMotorDriver::cmd_stop(uint8_t motor_id)
@@ -348,11 +361,11 @@ bool UartMotorDriver::cmd_stop_both()
     return false;
 }
 
-void UartMotorDriver::cmd_brake(uint8_t motor_id)
+bool UartMotorDriver::cmd_brake(uint8_t motor_id)
 {
     send_frame(CMD_BRAKE, &motor_id, 1);
-    uint8_t cmd, rsp[8], len;
-    recv_frame(&cmd, rsp, &len, 500);
+    uint8_t cmd = 0, rsp[8] = {}, len = 0;
+    return recv_frame(&cmd, rsp, &len, 500) && cmd == RSP_ACK;
 }
 
 void UartMotorDriver::emergency_stop()
@@ -391,14 +404,27 @@ void UartMotorDriver::drive(int left_speed, int right_speed)
         }
         return;
     }
-    cmd_set_speeds(to_rpm(left_speed, speed_scale_),
-                   to_rpm(right_speed, speed_scale_));
+    if (!cmd_set_speeds(to_rpm(left_speed, speed_scale_),
+                        to_rpm(right_speed, speed_scale_))) {
+        fprintf(stderr,
+                "[UartMotorDriver] FATAL: SET speed ACK failed; applying BRAKE+RESET and disabling drive\n");
+        emergency_stop();
+        command_healthy_ = false;
+    }
 }
 
 void UartMotorDriver::brake()
 {
-    cmd_brake(0);
-    cmd_brake(1);
+    if (!healthy()) return;
+    const bool m1_ok = cmd_brake(0);
+    const bool m2_ok = cmd_brake(1);
+    if (!m1_ok || !m2_ok) {
+        fprintf(stderr,
+                "[UartMotorDriver] FATAL: BRAKE not acknowledged m1=%d m2=%d; applying BRAKE+RESET and disabling drive\n",
+                m1_ok ? 1 : 0, m2_ok ? 1 : 0);
+        emergency_stop();
+        command_healthy_ = false;
+    }
 }
 
 void UartMotorDriver::standby()

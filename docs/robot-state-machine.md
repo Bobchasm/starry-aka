@@ -11,9 +11,9 @@
 3. 调用 YOLOv8/RKNN 推理，得到网球候选框。
 4. 根据检测框选择目标、过滤误检。
 5. 根据目标的横向位置、框面积、框底边位置和置信度决定底盘或机械臂动作。
-6. 每一帧动作都尽量短促，执行后停车，下一帧重新看视觉结果。
+6. 远、中距离采用按帧续租的连续差速控制；进入近区后先停车，再恢复短脉冲微调与抓取。
 
-这种设计不是让车一次执行很长动作，而是按帧重新闭环。这样 Linux 上可以及时修正球的位置变化；StarryOS 上如果表现迟钝，优先怀疑采集、推理、调度、NPU ioctl、线程唤醒等底层延迟，而不是先改状态机。
+这仍然是逐帧视觉闭环，但不再让电机在约 200 ms 的 RKNN 推理期间无意义地停车。每次连续速度命令只获得一个 500 ms 的“租约”，下一帧正常到达就刷新；应用卡住、NPU 超时或没有及时刷新时，独立看门狗线程自动发送 STOP。因此性能路线是“远处连续跑、近处停稳看”，而不是无期限开环前进。
 
 ## 状态定义
 
@@ -32,6 +32,7 @@
 - `ball_cx`：当前目标中心横坐标。
 - `grab_confirm_count`：连续满足抓取条件的帧数。
 - `no_ball_count`：连续没有可靠目标的帧数。
+- `ball_target_locked` 及其滤波框：跨帧保持同一个球，避免多球场景下目标跳变。
 
 ## 启动 Warmup
 
@@ -45,13 +46,8 @@ STARTUP_WARMUP_FRAMES=5
 
 ## 目标选择
 
-如果当前帧有多个检测框，程序选择面积最大的框作为目标：
-
-```text
-best = bbox_area 最大的 detection
-```
-
-原因是面积最大的球通常离车最近，也最应该优先抓。如果后续场景需要从多个球里选择指定目标，才需要改这里。
+没有锁定目标时，程序先选择面积最大的有效球，并要求连续
+`TARGET_ACQUIRE_FRAMES` 帧位置一致才允许底盘开始运动。锁定后，后续框必须同时满足位置半径和尺寸变化门限才会被认为是同一个球；近距离使用更窄的 `TARGET_NEAR_LOCK_RADIUS_PX`。如果两个候选的匹配代价过于接近，程序把该帧标记为歧义并停车，不允许其中任意一颗静默接管锁。短暂丢失时同样立即停车并保留身份，超过 `TARGET_LOCK_LOST_FRAMES` 后先释放锁，且不会在同一帧选择替代球；必须从后续静止画面重新完成 acquisition。
 
 程序会计算：
 
@@ -89,7 +85,7 @@ best = bbox_area 最大的 detection
 5. 超过 hold 帧后，低速左转一个短脉冲，然后停车。
 6. 清除动作期间已经写入单槽的缓存画面；下一轮接收停车后到达的第一张新画面做推理，不额外丢弃完整帧。
 
-最终搜索基线使用 `SEARCH_SPEED=28`、`SEARCH_PULSE_US=90000`，新帧等待上限为 `CAPTURE_TIMEOUT_MS=500`。按速度与脉冲时间的乘积估算，单步旋转量约为此前 24/60 ms 基线的 1.75 倍，但每步结束后仍会完全停车，并通过清除运动期缓存避免复用模糊帧。500 ms 只是坏帧或低帧率时的等待上限，帧正常到达时不会额外固定休眠。检测到有效球后会立即清零搜索计数并进入 TRACK/PRE_GRAB 的短脉冲微调；抓取并回到 origin 后，下一张无球画面会直接启动分步搜索，不再重新等待三轮 hold。
+当前搜索基线使用 `SEARCH_SPEED=22`、`SEARCH_PULSE_US=90000`，新帧等待上限为 `CAPTURE_TIMEOUT_MS=500`。每步结束后都会完全停车，并通过清除运动期缓存避免复用模糊帧。500 ms 只是坏帧或低帧率时的等待上限，帧正常到达时不会额外固定休眠。检测到有效球后会立即清零搜索计数并进入 TRACK/PRE_GRAB 的闭环微调。
 
 ## TRACK：远距离追球
 
@@ -103,12 +99,38 @@ best = bbox_area 最大的 detection
 ```text
 area_ready   = area_ratio >= GRAB_AREA
 bottom_ready = ball_bottom_y >= GRAB_BOTTOM_Y
-distance_ready = area_ready && bottom_ready
+distance_ready = filtered_area >= GRAB_AREA &&
+                 filtered_bottom >= GRAB_BOTTOM_Y &&
+                 raw_area >= GRAB_AREA * 0.85 &&
+                 raw_bottom >= GRAB_BOTTOM_Y - 20
 ```
+
+滤波框决定稳定距离，原始框只作为带容差的新鲜度保护；这样既不会用滞后的滤波框提前抓，也不会因为单帧框抖动长期卡在球前。
+
+一旦滤波框或原始框跨过连续模式的距离边界，状态机会锁存为近距脉冲模式。同一目标在完成抓取或锁定彻底释放前不能重新进入连续驱动，避免检测框在边界附近抖动时出现“刹车后第二次冲刺”。锁存后的直行仅使用 `PULSE_APPROACH_SPEED=18`、`PULSE_APPROACH_US=45000`，每一步都停车后重新识别。
 
 这样可以避免单独依赖面积导致误抓，也能利用球靠近画面底部这一几何信号。
 
-TRACK 里又分三类动作。
+TRACK 先按距离分成连续区和近距离脉冲区。
+
+### 远、中距离连续区
+
+同时满足下面条件时才使用连续差速控制：
+
+```text
+area_ratio < TRACK_CONTINUOUS_STOP_AREA
+ball_bottom_y < TRACK_CONTINUOUS_STOP_BOTTOM_Y
+raw_area_ratio < TRACK_CONTINUOUS_STOP_AREA
+raw_ball_bottom_y < TRACK_CONTINUOUS_STOP_BOTTOM_Y
+abs(track_offset) <= TRACK_CONTINUOUS_MAX_OFFSET
+```
+
+- 横向已居中：两轮同速前进，并随目标接近从 `TRACK_CONTINUOUS_MAX_SPEED` 逐步降到 `TRACK_CONTINUOUS_MIN_SPEED`。
+- 中等偏差：两轮仍向前，但内侧轮减速、外侧轮加速，走弧线接近目标。
+- 偏差超过 `TRACK_CONTINUOUS_MAX_OFFSET`：禁止连续命令，先主动刹车，再通过一次一停的短脉冲对正。
+- 每帧用 `TRACK_CONTINUOUS_LEASE_US` 刷新一次租约；刷新失败则看门狗自动停车。
+
+原始框或滤波框只要有一个越过近距离阈值，程序就取消租约，主动 BRAKE `TRACK_BRAKE_SETTLE_US`，再回到 standby，并丢弃 `TRACK_BRAKE_DISCARD_FRAMES` 个运动/稳定期画面。下一次决策必须来自车体停稳后的新画面。
 
 ### 近区微动
 
@@ -125,7 +147,7 @@ near_zone = bottom_ready || area_ratio >= GRAB_AREA * 0.88
 
 目的：避免球快到夹爪前时继续大步前冲，把球撞走或冲出视野。
 
-### 居中前进
+### 近区居中前进
 
 如果球横向接近图像中心：
 
@@ -140,14 +162,14 @@ abs(track_offset) <= TRACK_CENTER_MARGIN
 
 这个逻辑是为了做到“远处快一点，近处收一点”。
 
-### 未居中转向
+### 近区未居中转向
 
 如果球没正对：
 
 - 偏差在 `TRACK_SOFT_MARGIN` 内：原地短促瞄准，等下一帧居中后再前进。
 - 偏差更大：用更明显的短脉冲原地转向。
 
-当前版本刻意避免“边转边走”，因为之前出现过转一下又走一下，导致还没正对就向前冲，越走越偏。
+近区刻意避免“边转边走”；远、中距离才使用有速度上限的弧线控制。
 
 ## PRE_GRAB：近距离对准和确认
 
@@ -169,7 +191,7 @@ grab_ready        = distance_ready && grab_centered && action_confident
 
 如果距离够但横向没对准，底盘低速短促原地微调。
 
-如果 `grab_ready`，停车并累加 `grab_confirm_count`。只有连续满足：
+如果 `grab_ready`，停车并累加 `grab_confirm_count`。确认期间原始框的位置和面积还必须保持稳定；明显跳变会将计数重新置零。只有连续满足：
 
 ```text
 grab_confirm_count >= GRAB_CONFIRM_THRESHOLD
@@ -191,17 +213,17 @@ grab_confirm_count >= GRAB_CONFIRM_THRESHOLD
 1. 底盘停车。
 2. 可选执行 `GRAB_LEFT_TURN_COUNT` 次固定补偿转向，默认关闭。
 3. 如果机械臂串口连接正常，调用 `arm.pick()`。
-4. 抓取后调用 `arm.move_origin()`，让机械臂离开摄像头视野并保留夹爪闭合状态。
-5. 清理机械臂运动期间缓存的画面，进入 `STATUS_RECOVER`。
+4. 抓取动作结束在抬高的 carry 姿态，不再降回 origin，保证能越过高桶桶沿。
+5. 清理机械臂运动期间缓存的画面；成功则进入找桶流程，失败进入恢复流程。
 6. 停车等待 `POST_GRAB_PAUSE_US`。
 
 机械臂具体角度、夹爪开合位置在 `arm/arm_controller.cpp` 中，不属于主状态机决策。
 
 ## RECOVER：抓取后恢复
 
-当前 RECOVER 会把机械臂移回待机原位、清理运动期间的缓存帧并停车一段时间，然后使用新的静止画面继续决策。因此人工取下上一颗球后，程序能够重新进入多球搜索。后续如果要加入“抓完放入球筐”，应扩展这里，而不是混进 TRACK/PRE_GRAB。
+当前 RECOVER 用于抓取命令失败后的安全恢复。抓取命令成功后会进入已有的找桶、靠近、放球、后退流程；本轮连续控制改造没有改变放球侧的动作策略。
 
-底盘每次停止都检查两路 `STOP` ACK。单次失败会自动重试，连续三次失败则发送 `BRAKE+RESET`，把电机驱动标记为不可用并退出实时运动循环，防止控制板保留上一条速度命令而持续旋转。
+底盘每次 SET 都检查两路 ACK，每次停止也检查两路 `STOP` ACK。SET 未确认会立即 `BRAKE+RESET`；STOP 单次失败会自动重试，连续三次失败同样 `BRAKE+RESET`，把电机驱动标记为不可用并退出实时运动循环，防止控制板保留上一条速度命令而持续旋转。
 
 ## 为什么 StarryOS 上显得慢
 
