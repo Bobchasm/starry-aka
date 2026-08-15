@@ -65,8 +65,8 @@ static float GRIPPER_CLOSE_ANGLE = 90.0f;
 //   ARM_SETTLE_MS：每一步完成后的等待时间。
 //   动作太急、球被推走：两个都调大。
 //   动作太慢影响流程：确认稳定后再逐步调小。
-static int ARM_MOVE_MS = 1000;
-static int ARM_SETTLE_MS = 1000;
+static int ARM_MOVE_MS = 350;
+static int ARM_SETTLE_MS = 150;
 
 static const char* DEFAULT_ARM_CONFIG_PATH = "/home/orangepi/starry/app/tennis.conf";
 
