@@ -681,8 +681,10 @@ static void handle_no_valid_target(RobotState& robot,
     }
     trace.run_pulse(motor, observation, "search_left",
                     -SEARCH_SPEED, SEARCH_SPEED, SEARCH_PULSE_US);
-    if (trace.stop_requested()) return;
-    usleep(NO_BALL_SLEEP_US);
+    // run_pulse() already ends with a confirmed STOP.  The next control-loop
+    // iteration drops the frame cached during motion and blocks for the first
+    // complete post-STOP frame, so sleeping here only postpones that freshness
+    // barrier and can cost another camera period.
 }
 
 // Execute the carrying-ball half of the task loop.  This deliberately does
@@ -714,7 +716,6 @@ static void handle_bucket_target(RobotState& robot,
         trace.run_pulse(motor, observation, "bucket_search_left",
                         -BUCKET_SEARCH_SPEED, BUCKET_SEARCH_SPEED,
                         BUCKET_SEARCH_PULSE_US);
-        if (!trace.stop_requested()) usleep(NO_BALL_SLEEP_US);
         return;
     }
 
@@ -1694,29 +1695,22 @@ int main(int argc, char** argv)
                 perf::monotonic_us() - decode_start_us;
         }
 
-        // 3. Inference (suppress library stdout chatter).  Once a pick command
-        // has succeeded, the task switches to the HSV bucket detector below;
-        // tennis.rknn only knows balls, so running it during delivery would be
-        // both misleading and needless NPU work.
+        // 3. Inference. Once a pick command has succeeded, the task switches
+        // to the HSV bucket detector below; tennis.rknn only knows balls, so
+        // running it during delivery would be both misleading and needless
+        // NPU work.
         std::vector<detection> dets;
         int detect_result = 0;
         if (!robot.carrying_ball) {
-            int saved_stdout = dup(STDOUT_FILENO);
-            int devnull = open("/dev/null", O_WRONLY);
-            dup2(devnull, STDOUT_FILENO);
-            close(devnull);
             detect_result = detect_run(
                 &rknn_ctx, rgb_buf, model_w, model_h,
                 FRAME_WIDTH, FRAME_HEIGHT, lb_pad_x, lb_pad_y, lb_scale,
                 DETECT_CONF_THRESH, DETECT_IOU_THRESH, dets,
                 live_trace.enabled() ? &observation.detect : nullptr,
-                false, DETECT_OUTPUT_FP32,
+                false, DETECT_OUTPUT_AUTO,
                 perf_config.perception_sched_priority,
                 live_trace.enabled() ? &observation.perception_sched_enter_us : nullptr,
                 live_trace.enabled() ? &observation.perception_sched_leave_us : nullptr);
-            fflush(stdout);
-            dup2(saved_stdout, STDOUT_FILENO);
-            close(saved_stdout);
         } else {
             LOGD("[BUCKET] carrying ball: skip tennis RKNN inference");
         }
