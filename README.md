@@ -311,8 +311,13 @@ export TENNIS_NPU_CORES=auto
 
 本仓库采用 `Apache License 2.0` 开源，详见 [LICENSE](LICENSE)。
 
-需要注意：
+本项目在开发过程中参考、复用或对照了如下公开代码与文档资源：
 
-- 顶层仓库为本项目的比赛代码、文档和实验材料归档
-- `tgoskits/` 子目录包含上游 StarryOS / ArceOS 工作区以及其第三方依赖
-- 对第三方组件的使用需同时遵循各自原始许可证
+| 来源 | 链接 | 使用目的 | 授权或协议 | 说明 |
+| --- | --- | --- | --- | --- |
+| Starry 基线仓库 | `https://github.com/pengzechen/tgoskits.git` | 作为 StarryOS / ArceOS 工作区基础，参考系统结构、构建方式、驱动与板级适配实现 | 以原仓库实际许可证为准 | 本仓库中的 `tgoskits/` 目录基于其上游工作区继续开发 |
+| 网球拾取基线程序 | `https://github.com/pengzechen/aka-rk3588.git` | 作为 RK3588 用户程序基线，参考摄像头采集、RKNN 推理、底盘控制与基础状态机实现 | 以原仓库实际许可证为准 | 本仓库中的 `aka-rk3588/` 在其基础上进行了功能扩展和优化 |
+| 机器人控制示例程序 | `https://github.com/chenlongos/robot-controller.git` | 参考底层机器人控制接口、串口交互与执行机构控制思路 | 以原仓库实际许可证为准 | 用于对照实现与排查控制链路问题 |
+| 开源网球拾取机器人项目 Desktop-Wanderer | `https://github.com/my-robot-army/Desktop-Wanderer` | 参考抓球到找桶的任务流程、机械臂控制逻辑与部分状态机设计思路 | 以原仓库实际许可证为准 | 主要用于对照行为逻辑与实验流程设计 |
+| LeRobot 机器人框架 | `https://github.com/huggingface/lerobot` | 参考机器人观测、执行器抽象与上层控制框架设计 | Apache License 2.0 等以上游仓库说明为准 | 主要作为控制框架与接口设计参考 |
+

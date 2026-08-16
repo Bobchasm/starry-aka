@@ -311,8 +311,12 @@ export TENNIS_NPU_CORES=auto
 
 This repository is licensed under the Apache License 2.0. See [LICENSE](LICENSE).
 
-Please note:
+The project references, reuses, or compares against the following public code and documentation resources during development:
 
-- the top-level repository archives this project's competition code, documents, and experiment materials
-- the `tgoskits/` subtree includes upstream StarryOS / ArceOS workspace content and third-party dependencies
-- third-party components remain subject to their original licenses
+| Source | Link | Purpose of Use | License / Authorization | Notes |
+| --- | --- | --- | --- | --- |
+| Starry baseline repository | `https://github.com/pengzechen/tgoskits.git` | Base workspace for StarryOS / ArceOS, including system structure, build flow, drivers, and board support references | Subject to the upstream repository license | The `tgoskits/` directory in this repository is developed on top of that upstream workspace |
+| Tennis pickup baseline program | `https://github.com/pengzechen/aka-rk3588.git` | Baseline RK3588 user-space application for camera capture, RKNN inference, chassis control, and basic state-machine logic | Subject to the upstream repository license | The `aka-rk3588/` directory extends and optimizes that baseline |
+| Robot controller example program | `https://github.com/chenlongos/robot-controller.git` | Reference for low-level robot control interfaces, serial interaction, and actuator control ideas | Subject to the upstream repository license | Used mainly for implementation comparison and control-path debugging |
+| Desktop-Wanderer open-source tennis pickup robot project | `https://github.com/my-robot-army/Desktop-Wanderer` | Reference for task flow from pickup to bucket delivery, arm-control logic, and parts of the state-machine design | Subject to the upstream repository license | Used mainly for behavior comparison and experiment design |
+| LeRobot robotics framework | `https://github.com/huggingface/lerobot` | Reference for robot observation abstractions, actuator interfaces, and high-level control framework design | Apache License 2.0 or as specified by the upstream repository | Used mainly as a framework and interface-design reference |
