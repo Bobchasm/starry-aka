@@ -36,6 +36,7 @@
 #include "arm/zp10s_arm_driver.hpp"
 #include "capture/image_decode.hpp"
 #include "capture/uvc_capture.hpp"
+#include "control/pulse_policy.hpp"
 #include "detect/detect.hpp"
 #include "perf/bench_image.hpp"
 #include "perf/hardware_bench.hpp"
@@ -123,6 +124,7 @@ static int   GRAB_CENTER_MARGIN   = 80;
 //   车追不上球或地面摩擦大不动：提高 CHASE_SPEED。
 static int   CHASE_SPEED          = 44;
 static int   FORWARD_PULSE_US     = 95 * 1000;
+static int   FAR_FORWARD_PULSE_US = 150 * 1000;
 
 // 中距离弧线追踪。
 //   当球没有正好在中心、但也没偏得离谱时，不原地转，而是走一小段弧线。
@@ -151,7 +153,7 @@ static int   TURN_PULSE_MAX       = 85 * 1000;
 //   找球太慢：确认静止画面识别稳定后，再小幅提高 SEARCH_SPEED 或 SEARCH_PULSE_US。
 //   每个搜索脉冲结束后都会停车并取新帧；检测到球后立即回到闭环微调。
 static int   SEARCH_SPEED         = 28;
-static int   SEARCH_PULSE_US      = 90 * 1000;
+static int   SEARCH_PULSE_US      = 130 * 1000;
 
 // 近距离抓取前的微调。
 //   球已经接近抓取距离，但 cx 还没落入 GRAB_CENTER_MARGIN 时，会短促原地微调。
@@ -193,7 +195,9 @@ static int   BUCKET_SEARCH_PULSE_US    = 80 * 1000;
 static int   BUCKET_ALIGN_SPEED        = 20;
 static int   BUCKET_ALIGN_PULSE_US     = 50 * 1000;
 static int   BUCKET_APPROACH_SPEED     = 30;
-static int   BUCKET_APPROACH_PULSE_US  = 80 * 1000;
+static int   BUCKET_APPROACH_PULSE_US  = 90 * 1000;
+static int   BUCKET_NEAR_APPROACH_SPEED    = 20;
+static int   BUCKET_NEAR_APPROACH_PULSE_US = 50 * 1000;
 // Once a red bucket has passed the normal centred, size-stable delivery
 // confirmation, its bounding-box size no longer provides a reliable final
 // distance estimate. Use one bounded, calibrated nudge before opening the
@@ -301,6 +305,7 @@ static bool set_config_value(const std::string& key, const std::string& value, i
     SET_INT_PARAM(GRAB_CENTER_MARGIN)
     SET_INT_PARAM(CHASE_SPEED)
     SET_INT_PARAM(FORWARD_PULSE_US)
+    SET_INT_PARAM(FAR_FORWARD_PULSE_US)
     SET_FLOAT_PARAM(TRACK_STEER_KP)
     SET_INT_PARAM(TRACK_STEER_MIN)
     SET_INT_PARAM(TRACK_STEER_MAX)
@@ -328,6 +333,8 @@ static bool set_config_value(const std::string& key, const std::string& value, i
     SET_INT_PARAM(BUCKET_ALIGN_PULSE_US)
     SET_INT_PARAM(BUCKET_APPROACH_SPEED)
     SET_INT_PARAM(BUCKET_APPROACH_PULSE_US)
+    SET_INT_PARAM(BUCKET_NEAR_APPROACH_SPEED)
+    SET_INT_PARAM(BUCKET_NEAR_APPROACH_PULSE_US)
     SET_INT_PARAM(BUCKET_FINAL_SPEED)
     SET_INT_PARAM(BUCKET_FINAL_PULSE_US)
     SET_INT_PARAM(BUCKET_BACK_OFF_SPEED)
@@ -746,9 +753,16 @@ static void handle_bucket_target(RobotState& robot,
         robot.status = STATUS_APPROACH_BUCKET;
         robot.bucket_confirm_count = 0;
         observation.state_after = status_name(robot.status);
+        const MotionPulsePlan approach = plan_bucket_approach(
+            size, BUCKET_TARGET_SIZE, BUCKET_SIZE_TOLERANCE,
+            BUCKET_APPROACH_SPEED, BUCKET_APPROACH_PULSE_US,
+            BUCKET_NEAR_APPROACH_SPEED, BUCKET_NEAR_APPROACH_PULSE_US);
+        LOGD("[BUCKET] forward size=%d boundary=%d speed=%d pulse=%dms",
+             size, BUCKET_TARGET_SIZE - BUCKET_SIZE_TOLERANCE,
+             approach.left_speed, approach.pulse_us / 1000);
         trace.run_pulse(motor, observation, "bucket_forward",
-                        BUCKET_APPROACH_SPEED, BUCKET_APPROACH_SPEED,
-                        BUCKET_APPROACH_PULSE_US);
+                        approach.left_speed, approach.right_speed,
+                        approach.pulse_us);
         return;
     }
 
@@ -841,6 +855,10 @@ static LiveLoopControlConfig make_live_loop_control_config()
     cfg.grab_center_margin = GRAB_CENTER_MARGIN;
     cfg.chase_speed = CHASE_SPEED;
     cfg.forward_pulse_us = FORWARD_PULSE_US;
+    cfg.far_forward_pulse_us = FAR_FORWARD_PULSE_US;
+    cfg.track_steer_kp = TRACK_STEER_KP;
+    cfg.track_steer_min = TRACK_STEER_MIN;
+    cfg.track_steer_max = TRACK_STEER_MAX;
     cfg.turn_speed = TURN_SPEED;
     cfg.turn_pulse_min_us = TURN_PULSE_MIN;
     cfg.turn_pulse_max_us = TURN_PULSE_MAX;
@@ -1569,6 +1587,11 @@ int main(int argc, char** argv)
          CHASE_SPEED, TURN_SPEED, TURN_PULSE_MIN / 1000, TURN_PULSE_MAX / 1000, K_TURN_PULSE, SEARCH_SPEED,
          TRACK_CENTER_MARGIN, TRACK_SOFT_MARGIN, GRAB_CENTER_MARGIN,
          GRAB_AREA, GRAB_BOTTOM_Y, TRACK_CONF_THRESH, TRACK_MIN_AREA, ACTION_CONF_THRESH, CAMERA_TO_GRIPPER_OFFSET_PX);
+    LOGI("Pulse policy: ball base/far=%d/%dms search=%dms bucket far=%d@%dms near=%d@%dms",
+         FORWARD_PULSE_US / 1000, FAR_FORWARD_PULSE_US / 1000,
+         SEARCH_PULSE_US / 1000,
+         BUCKET_APPROACH_SPEED, BUCKET_APPROACH_PULSE_US / 1000,
+         BUCKET_NEAR_APPROACH_SPEED, BUCKET_NEAR_APPROACH_PULSE_US / 1000);
     printf("LIVE_CLOSED_LOOP_SAFETY search_speed=%d search_pulse_us=%d capture_timeout_ms=%d "
            "drop_cached_motion_frame=1 discard_following_frame=0 "
            "arm_return_origin=1 stop_ack_retries=3 verified=1\n",
@@ -2061,6 +2084,11 @@ int main(int argc, char** argv)
                 int turn_pulse_us = std::max(TURN_PULSE_MIN,
                                      std::min(TURN_PULSE_MAX,
                                               static_cast<int>(K_TURN_PULSE * area_ratio * 1000)));
+                const float approach = ball_approach_ratio(area_ratio, GRAB_AREA);
+                const MotionPulsePlan forward_plan = plan_centered_ball_approach(
+                    approach, CHASE_SPEED, FORWARD_PULSE_US,
+                    FAR_FORWARD_PULSE_US, CLOSE_ALIGN_SPEED,
+                    CLOSE_ALIGN_PULSE_US);
 
                 if (near_zone) {
                     // 球已经接近，但还没满足抓取条件。
@@ -2091,50 +2119,62 @@ int main(int argc, char** argv)
                     }
                 } else if (centered) {
                     // 横向对准后，根据球的远近决定前进速度和脉冲时间：
-                    //   - 远：速度更接近 CHASE_SPEED，脉冲更接近 FORWARD_PULSE_US；
+                    //   - 很远：速度接近 CHASE_SPEED，并平滑增加到 FAR_FORWARD_PULSE_US；
+                    //   - 中近距离：完全沿用原先 FORWARD_PULSE_US 到 CLOSE_ALIGN_PULSE_US 的曲线；
                     //   - 近：速度/脉冲逐步收短，避免一口气冲到球上。
-                    float approach = area_ratio / std::max(0.001f, GRAB_AREA * 0.88f);
-                    approach = std::max(0.0f, std::min(1.0f, approach));
-                    int forward_speed = static_cast<int>(
-                        CLOSE_ALIGN_SPEED + (CHASE_SPEED - CLOSE_ALIGN_SPEED) * (1.0f - approach));
-                    int forward_pulse_us = static_cast<int>(
-                        CLOSE_ALIGN_PULSE_US + (FORWARD_PULSE_US - CLOSE_ALIGN_PULSE_US) * (1.0f - approach));
-                    forward_speed = std::max(CLOSE_ALIGN_SPEED, std::min(CHASE_SPEED, forward_speed));
-                    forward_pulse_us = std::max(CLOSE_ALIGN_PULSE_US,
-                                                std::min(FORWARD_PULSE_US, forward_pulse_us));
-
                     LOGD("[TRACK] forward distance-pulse area=%.3f bottom_y=%d cx=%d approach=%.2f pulse=%dms speed=%d conf=%.3f",
                          area_ratio, ball_bottom_y, ball_cx, approach,
-                         forward_pulse_us / 1000, forward_speed, dets[best].score);
+                         forward_plan.pulse_us / 1000,
+                         forward_plan.left_speed, dets[best].score);
                     live_trace.run_pulse(motor, observation, "forward",
-                                         forward_speed, forward_speed,
-                                         forward_pulse_us);
+                                         forward_plan.left_speed,
+                                         forward_plan.right_speed,
+                                         forward_plan.pulse_us);
                 } else if (abs_track_offset <= TRACK_SOFT_MARGIN) {
                     // 中距离方向修正：
-                    // 球还没正对时只原地转向，不向前走。等下一帧进入
-                    // centered 后再前进，避免“转一下走一下”导致越走越偏。
-                    float approach = area_ratio / std::max(0.001f, GRAB_AREA * 0.88f);
-                    approach = std::max(0.0f, std::min(1.0f, approach));
-                    int aim_turn_speed = static_cast<int>(TURN_SPEED * (0.75f + 0.25f * (1.0f - approach)));
-                    int aim_turn_pulse_us = static_cast<int>(
-                        TURN_PULSE_MIN + (TURN_PULSE_MAX - TURN_PULSE_MIN) * (1.0f - approach));
-                    aim_turn_speed = std::max(CLOSE_ALIGN_SPEED, std::min(TURN_SPEED, aim_turn_speed));
-                    aim_turn_pulse_us = std::max(TURN_PULSE_MIN,
-                                                 std::min(TURN_PULSE_MAX, aim_turn_pulse_us));
-                    if (track_offset < 0) {
-                        LOGD("[TRACK] aim left area=%.3f bottom_y=%d cx=%d track_offset=%d approach=%.2f pulse=%dms speed=%d conf=%.3f",
+                    // 球很远时用双轮同向差速弧线，一边修正一边接近；达到 40%
+                    // approach 后恢复原地短转，防止靠近球时弧线前冲造成横向撞球。
+                    if (approach < 0.40f) {
+                        const MotionPulsePlan arc = plan_far_ball_arc(
+                            track_offset, TRACK_STEER_KP,
+                            TRACK_STEER_MIN, TRACK_STEER_MAX,
+                            CLOSE_ALIGN_SPEED, forward_plan);
+                        LOGD("[TRACK] far arc %s area=%.3f bottom_y=%d cx=%d track_offset=%d approach=%.2f pulse=%dms speed=%d/%d conf=%.3f",
+                             track_offset < 0 ? "left" : "right",
                              area_ratio, ball_bottom_y, ball_cx, track_offset,
-                             approach, aim_turn_pulse_us / 1000, aim_turn_speed, dets[best].score);
-                        live_trace.run_pulse(motor, observation, "aim_left",
-                                             -aim_turn_speed, aim_turn_speed,
-                                             aim_turn_pulse_us);
+                             approach, arc.pulse_us / 1000,
+                             arc.left_speed, arc.right_speed, dets[best].score);
+                        live_trace.run_pulse(
+                            motor, observation,
+                            track_offset < 0 ? "far_arc_left" : "far_arc_right",
+                            arc.left_speed, arc.right_speed, arc.pulse_us);
                     } else {
-                        LOGD("[TRACK] aim right area=%.3f bottom_y=%d cx=%d track_offset=%d approach=%.2f pulse=%dms speed=%d conf=%.3f",
-                             area_ratio, ball_bottom_y, ball_cx, track_offset,
-                             approach, aim_turn_pulse_us / 1000, aim_turn_speed, dets[best].score);
-                        live_trace.run_pulse(motor, observation, "aim_right",
-                                             aim_turn_speed, -aim_turn_speed,
-                                             aim_turn_pulse_us);
+                        int aim_turn_speed = static_cast<int>(
+                            TURN_SPEED * (0.75f + 0.25f * (1.0f - approach)));
+                        int aim_turn_pulse_us = static_cast<int>(
+                            TURN_PULSE_MIN +
+                            (TURN_PULSE_MAX - TURN_PULSE_MIN) * (1.0f - approach));
+                        aim_turn_speed = std::max(
+                            CLOSE_ALIGN_SPEED, std::min(TURN_SPEED, aim_turn_speed));
+                        aim_turn_pulse_us = std::max(
+                            TURN_PULSE_MIN, std::min(TURN_PULSE_MAX, aim_turn_pulse_us));
+                        if (track_offset < 0) {
+                            LOGD("[TRACK] aim left area=%.3f bottom_y=%d cx=%d track_offset=%d approach=%.2f pulse=%dms speed=%d conf=%.3f",
+                                 area_ratio, ball_bottom_y, ball_cx, track_offset,
+                                 approach, aim_turn_pulse_us / 1000,
+                                 aim_turn_speed, dets[best].score);
+                            live_trace.run_pulse(motor, observation, "aim_left",
+                                                 -aim_turn_speed, aim_turn_speed,
+                                                 aim_turn_pulse_us);
+                        } else {
+                            LOGD("[TRACK] aim right area=%.3f bottom_y=%d cx=%d track_offset=%d approach=%.2f pulse=%dms speed=%d conf=%.3f",
+                                 area_ratio, ball_bottom_y, ball_cx, track_offset,
+                                 approach, aim_turn_pulse_us / 1000,
+                                 aim_turn_speed, dets[best].score);
+                            live_trace.run_pulse(motor, observation, "aim_right",
+                                                 aim_turn_speed, -aim_turn_speed,
+                                                 aim_turn_pulse_us);
+                        }
                     }
                 } else {
                     // 偏得比较厉害时，再用老式原地短脉冲转向。

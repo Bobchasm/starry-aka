@@ -14,6 +14,7 @@
 #include "arm/zp10s_arm_driver.hpp"
 #include "capture/image_decode.hpp"
 #include "capture/uvc_capture.hpp"
+#include "control/pulse_policy.hpp"
 #include "detect/detect.hpp"
 #include "logger.hpp"
 #include "motor/motor.hpp"
@@ -42,6 +43,8 @@ enum class ActionKind {
     NearAlignLeft,
     NearAlignRight,
     Forward,
+    FarArcLeft,
+    FarArcRight,
     AimLeft,
     AimRight,
     TurnLeft,
@@ -131,6 +134,8 @@ const char* action_name(ActionKind action)
     case ActionKind::NearAlignLeft: return "near_align_left";
     case ActionKind::NearAlignRight: return "near_align_right";
     case ActionKind::Forward: return "forward";
+    case ActionKind::FarArcLeft: return "far_arc_left";
+    case ActionKind::FarArcRight: return "far_arc_right";
     case ActionKind::AimLeft: return "aim_left";
     case ActionKind::AimRight: return "aim_right";
     case ActionKind::TurnLeft: return "turn_left";
@@ -150,6 +155,8 @@ bool action_moves_chassis(ActionKind action)
     case ActionKind::NearAlignLeft:
     case ActionKind::NearAlignRight:
     case ActionKind::Forward:
+    case ActionKind::FarArcLeft:
+    case ActionKind::FarArcRight:
     case ActionKind::AimLeft:
     case ActionKind::AimRight:
     case ActionKind::TurnLeft:
@@ -316,7 +323,6 @@ int64_t no_target_step(LoopRobotState& robot,
     do_drive(motor, -cfg.search_speed, cfg.search_speed);
     maybe_sleep_us(cfg.search_pulse_us, sleep_enabled);
     do_standby(motor);
-    maybe_sleep_us(cfg.no_ball_sleep_us, sleep_enabled);
     return perf::monotonic_us() - t0;
 }
 
@@ -457,6 +463,11 @@ int64_t run_control_step(LoopRobotState& robot,
     const int turn_pulse_us = std::max(cfg.turn_pulse_min_us,
                                        std::min(cfg.turn_pulse_max_us,
                                                 (int)(cfg.k_turn_pulse * area_ratio * 1000.0f)));
+    const float approach = ball_approach_ratio(area_ratio, cfg.grab_area);
+    const MotionPulsePlan forward_plan = plan_centered_ball_approach(
+        approach, cfg.chase_speed, cfg.forward_pulse_us,
+        cfg.far_forward_pulse_us, cfg.close_align_speed,
+        cfg.close_align_pulse_us);
 
     if (near_zone) {
         if (grab_centered) {
@@ -480,25 +491,27 @@ int64_t run_control_step(LoopRobotState& robot,
     }
 
     if (centered) {
-        float approach = area_ratio / std::max(0.001f, cfg.grab_area * 0.88f);
-        approach = std::max(0.0f, std::min(1.0f, approach));
-        int forward_speed = (int)(cfg.close_align_speed +
-                                  (cfg.chase_speed - cfg.close_align_speed) * (1.0f - approach));
-        int forward_pulse_us = (int)(cfg.close_align_pulse_us +
-                                     (cfg.forward_pulse_us - cfg.close_align_pulse_us) * (1.0f - approach));
-        forward_speed = std::max(cfg.close_align_speed, std::min(cfg.chase_speed, forward_speed));
-        forward_pulse_us = std::max(cfg.close_align_pulse_us,
-                                    std::min(cfg.forward_pulse_us, forward_pulse_us));
         *action = ActionKind::Forward;
-        do_forward(motor, forward_speed);
-        maybe_sleep_us(forward_pulse_us, sleep_enabled);
+        do_drive(motor, forward_plan.left_speed, forward_plan.right_speed);
+        maybe_sleep_us(forward_plan.pulse_us, sleep_enabled);
         do_standby(motor);
         return perf::monotonic_us() - t0;
     }
 
     if (abs_track_offset <= cfg.track_soft_margin) {
-        float approach = area_ratio / std::max(0.001f, cfg.grab_area * 0.88f);
-        approach = std::max(0.0f, std::min(1.0f, approach));
+        if (approach < 0.40f) {
+            const MotionPulsePlan arc = plan_far_ball_arc(
+                track_offset, cfg.track_steer_kp,
+                cfg.track_steer_min, cfg.track_steer_max,
+                cfg.close_align_speed, forward_plan);
+            *action = track_offset < 0
+                          ? ActionKind::FarArcLeft
+                          : ActionKind::FarArcRight;
+            do_drive(motor, arc.left_speed, arc.right_speed);
+            maybe_sleep_us(arc.pulse_us, sleep_enabled);
+            do_standby(motor);
+            return perf::monotonic_us() - t0;
+        }
         int aim_turn_speed = (int)(cfg.turn_speed * (0.75f + 0.25f * (1.0f - approach)));
         int aim_turn_pulse_us = (int)(cfg.turn_pulse_min_us +
                                       (cfg.turn_pulse_max_us - cfg.turn_pulse_min_us) * (1.0f - approach));
