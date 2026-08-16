@@ -47,7 +47,9 @@ STARTUP_WARMUP_FRAMES=5
 ## 目标选择
 
 没有锁定目标时，程序先选择面积最大的有效球，并要求连续
-`TARGET_ACQUIRE_FRAMES` 帧位置一致才允许底盘开始运动。锁定后，后续框必须同时满足位置半径和尺寸变化门限才会被认为是同一个球；近距离使用更窄的 `TARGET_NEAR_LOCK_RADIUS_PX`。如果两个候选的匹配代价过于接近，程序把该帧标记为歧义并停车，不允许其中任意一颗静默接管锁。短暂丢失时同样立即停车并保留身份，超过 `TARGET_LOCK_LOST_FRAMES` 后先释放锁，且不会在同一帧选择替代球；必须从后续静止画面重新完成 acquisition。
+`TARGET_ACQUIRE_FRAMES` 帧位置一致才允许底盘开始运动。锁定后，后续框必须同时满足位置半径和尺寸变化门限才会被认为是同一个球；近距离使用 `TARGET_NEAR_LOCK_RADIUS_PX=100`，并允许同一个框在一次脉冲后有更大的尺寸变化。如果两个候选的匹配代价过于接近，程序把该帧标记为歧义并停车，不允许其中任意一颗静默接管锁。
+
+远距离短暂丢失时立即停车并保留身份，超过 `TARGET_LOCK_LOST_FRAMES` 后释放锁，再从后续静止画面重新 acquisition。近距离丢失不进入全局单向转动搜索：程序在 `CLOSE_TARGET_LOST_FRAMES` 的有界窗口内先停车复看两帧，仍看不到才以 `CLOSE_RECOVERY_BACKOFF_SPEED` 做一次很短的直线后退，让落到摄像头下沿之外的原球重新回到画面。歧义帧始终只停车；窗口耗尽后也先停车，下一帧才允许回到普通搜索。
 
 程序会计算：
 
@@ -81,11 +83,11 @@ STARTUP_WARMUP_FRAMES=5
 1. 设置状态为 `STATUS_SEARCH`。
 2. 清零 `grab_confirm_count`。
 3. 增加 `no_ball_count`。
-4. 如果 `no_ball_count <= LOST_HOLD_FRAMES`，先停车等待短暂重捕获。
-5. 超过 hold 帧后，低速左转一个短脉冲，然后停车。
+4. 如果刚刚还在追踪目标，先停车等待一张完整的新画面复核。
+5. 随后向左原地转一个短脉冲并停车；连续未发现时，脉冲按 100%、120%、140% 逐步扩大。
 6. 清除动作期间已经写入单槽的缓存画面；下一轮接收停车后到达的第一张新画面做推理，不额外丢弃完整帧。
 
-当前搜索基线使用 `SEARCH_SPEED=22`、`SEARCH_PULSE_US=90000`，新帧等待上限为 `CAPTURE_TIMEOUT_MS=500`。每步结束后都会完全停车，并通过清除运动期缓存避免复用模糊帧。500 ms 只是坏帧或低帧率时的等待上限，帧正常到达时不会额外固定休眠。检测到有效球后会立即清零搜索计数并进入 TRACK/PRE_GRAB 的闭环微调。
+当前搜索基线使用 `SEARCH_SPEED=28`、`SEARCH_PULSE_US=130000`，连续未发现时脉冲扩大为 156ms、最高 182ms；脉冲后不再附加固定 sleep。新帧等待上限为 `CAPTURE_TIMEOUT_MS=500`。每步结束后都会完全停车，并通过清除运动期缓存避免复用模糊帧。检测到有效球后立即清零搜索计数并进入 TRACK/PRE_GRAB 的闭环微调。
 
 ## TRACK：远距离追球
 
@@ -99,15 +101,13 @@ STARTUP_WARMUP_FRAMES=5
 ```text
 area_ready   = area_ratio >= GRAB_AREA
 bottom_ready = ball_bottom_y >= GRAB_BOTTOM_Y
-distance_ready = filtered_area >= GRAB_AREA &&
-                 filtered_bottom >= GRAB_BOTTOM_Y &&
-                 raw_area >= GRAB_AREA * 0.85 &&
-                 raw_bottom >= GRAB_BOTTOM_Y - 20
+distance_ready = raw_area >= GRAB_AREA &&
+                 raw_bottom >= GRAB_BOTTOM_Y
 ```
 
-滤波框决定稳定距离，原始框只作为带容差的新鲜度保护；这样既不会用滞后的滤波框提前抓，也不会因为单帧框抖动长期卡在球前。
+滤波框只负责远距离连续转向和减速。连续控制刹停后，近距离脉冲、横向微调和抓取门槛全部使用当前目标对应的原始检测框，与已验证的 `aggresiveplus` 脉冲版本一致；目标身份仍由本版本的多球锁定机制约束。
 
-一旦滤波框或原始框跨过连续模式的距离边界，状态机会锁存为近距脉冲模式。同一目标在完成抓取或锁定彻底释放前不能重新进入连续驱动，避免检测框在边界附近抖动时出现“刹车后第二次冲刺”。锁存后的直行仅使用 `PULSE_APPROACH_SPEED=14`、`PULSE_APPROACH_US=35000`，每一步都停车后重新识别。
+一旦滤波框或原始框跨过连续模式的距离边界，状态机会锁存为脉冲模式。同一目标在完成抓取或锁定彻底释放前不能重新进入连续驱动，避免检测框在边界附近抖动时出现“刹车后第二次冲刺”。锁存后先使用 `aggresiveplus` 的距离自适应脉冲曲线；进入最终近区后使用 `PULSE_APPROACH_SPEED=22`、`PULSE_APPROACH_US=56000`，横向微调保持 `14/38ms`，每一步都停车后重新识别。
 
 这样可以避免单独依赖面积导致误抓，也能利用球靠近画面底部这一几何信号。
 

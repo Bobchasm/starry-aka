@@ -66,11 +66,20 @@ void log_decode_failure_once(const char* stage, tjhandle tj,
 
 } // namespace
 
-int decode_mjpeg_letterbox(const uint8_t* jpeg_data, size_t jpeg_len,
-                           uint8_t* rgb_out, int out_w, int out_h,
-                           int* pad_x, int* pad_y, float* scale_out)
+MjpegDecoder::~MjpegDecoder()
 {
-    tjhandle tj = tjInitDecompress();
+    if (decoder_) tjDestroy(static_cast<tjhandle>(decoder_));
+    free(scratch_);
+}
+
+int MjpegDecoder::decodeLetterbox(const uint8_t* jpeg_data, size_t jpeg_len,
+                                  uint8_t* rgb_out, int out_w, int out_h,
+                                  int* pad_x, int* pad_y, float* scale_out)
+{
+    if (!jpeg_data || !rgb_out || out_w <= 0 || out_h <= 0) return -1;
+
+    if (!decoder_) decoder_ = tjInitDecompress();
+    tjhandle tj = static_cast<tjhandle>(decoder_);
     if (!tj) {
         log_decode_failure_once("init", nullptr, jpeg_data, jpeg_len, nullptr, 0);
         return -1;
@@ -80,7 +89,6 @@ int decode_mjpeg_letterbox(const uint8_t* jpeg_data, size_t jpeg_len,
     size_t payload_len = 0;
     if (!find_jpeg_payload(jpeg_data, jpeg_len, &payload, &payload_len)) {
         log_decode_failure_once("jpeg-boundary", tj, jpeg_data, jpeg_len, nullptr, 0);
-        tjDestroy(tj);
         return -1;
     }
 
@@ -89,25 +97,9 @@ int decode_mjpeg_letterbox(const uint8_t* jpeg_data, size_t jpeg_len,
                             &w, &h, &subsamp, &colorspace) < 0) {
         log_decode_failure_once("header", tj, jpeg_data, jpeg_len,
                                 payload, payload_len);
-        tjDestroy(tj);
         return -1;
     }
-
-    uint8_t* tmp = static_cast<uint8_t*>(malloc(w * h * 3));
-    if (!tmp) {
-        tjDestroy(tj);
-        return -1;
-    }
-    int ret = tjDecompress2(tj, payload, payload_len,
-                            tmp, w, 0, h, TJPF_RGB, TJFLAG_FASTDCT);
-    if (ret < 0) {
-        log_decode_failure_once("decompress", tj, jpeg_data, jpeg_len,
-                                payload, payload_len);
-        tjDestroy(tj);
-        free(tmp);
-        return -1;
-    }
-    tjDestroy(tj);
+    if (w <= 0 || h <= 0) return -1;
 
     float scale = std::min((float)out_w / w, (float)out_h / h);
     int new_w = (int)(w * scale + 0.5f);
@@ -118,7 +110,64 @@ int decode_mjpeg_letterbox(const uint8_t* jpeg_data, size_t jpeg_len,
     if (pad_y) *pad_y = off_y;
     if (scale_out) *scale_out = scale;
 
-    memset(rgb_out, 114, out_w * out_h * 3);
+    // The live path is normally 640x480 -> 640x640. Decode directly into the
+    // final letterbox buffer and reuse the TurboJPEG handle across frames.
+    if (new_w == w && new_h == h) {
+        const size_t row_bytes = static_cast<size_t>(out_w) * 3;
+        if (off_y > 0) {
+            memset(rgb_out, 114, static_cast<size_t>(off_y) * row_bytes);
+        }
+        const int content_bottom = off_y + h;
+        if (content_bottom < out_h) {
+            memset(rgb_out + static_cast<size_t>(content_bottom) * row_bytes,
+                   114, static_cast<size_t>(out_h - content_bottom) * row_bytes);
+        }
+        if (off_x > 0 || off_x + w < out_w) {
+            const size_t left_bytes = static_cast<size_t>(off_x) * 3;
+            const size_t right_offset = static_cast<size_t>(off_x + w) * 3;
+            const size_t right_bytes = row_bytes - right_offset;
+            for (int y = 0; y < h; ++y) {
+                uint8_t* row = rgb_out +
+                    static_cast<size_t>(off_y + y) * row_bytes;
+                if (left_bytes > 0) memset(row, 114, left_bytes);
+                if (right_bytes > 0) {
+                    memset(row + right_offset, 114, right_bytes);
+                }
+            }
+        }
+        uint8_t* direct_out = rgb_out +
+            (static_cast<size_t>(off_y) * out_w + off_x) * 3;
+        const int ret = tjDecompress2(tj, payload, payload_len,
+                                      direct_out, w, out_w * 3, h,
+                                      TJPF_RGB, TJFLAG_FASTDCT);
+        if (ret < 0) {
+            log_decode_failure_once("decompress-direct", tj,
+                                    jpeg_data, jpeg_len,
+                                    payload, payload_len);
+            return -1;
+        }
+        return 0;
+    }
+
+    memset(rgb_out, 114, static_cast<size_t>(out_w) * out_h * 3);
+    if (static_cast<size_t>(w) > SIZE_MAX / 3 / static_cast<size_t>(h)) {
+        return -1;
+    }
+    const size_t scratch_size = static_cast<size_t>(w) * h * 3;
+    if (scratch_capacity_ < scratch_size) {
+        void* resized = realloc(scratch_, scratch_size);
+        if (!resized) return -1;
+        scratch_ = static_cast<uint8_t*>(resized);
+        scratch_capacity_ = scratch_size;
+    }
+    const int ret = tjDecompress2(tj, payload, payload_len,
+                                  scratch_, w, 0, h,
+                                  TJPF_RGB, TJFLAG_FASTDCT);
+    if (ret < 0) {
+        log_decode_failure_once("decompress", tj, jpeg_data, jpeg_len,
+                                payload, payload_len);
+        return -1;
+    }
 
     for (int y = 0; y < new_h; y++) {
         int src_y = (int)(y / scale);
@@ -126,7 +175,7 @@ int decode_mjpeg_letterbox(const uint8_t* jpeg_data, size_t jpeg_len,
         for (int x = 0; x < new_w; x++) {
             int src_x = (int)(x / scale);
             if (src_x >= w) src_x = w - 1;
-            const uint8_t* src = tmp + (src_y * w + src_x) * 3;
+            const uint8_t* src = scratch_ + (src_y * w + src_x) * 3;
             uint8_t* dst = rgb_out + ((y + off_y) * out_w + (x + off_x)) * 3;
             dst[0] = src[0];
             dst[1] = src[1];
@@ -134,6 +183,14 @@ int decode_mjpeg_letterbox(const uint8_t* jpeg_data, size_t jpeg_len,
         }
     }
 
-    free(tmp);
     return 0;
+}
+
+int decode_mjpeg_letterbox(const uint8_t* jpeg_data, size_t jpeg_len,
+                           uint8_t* rgb_out, int out_w, int out_h,
+                           int* pad_x, int* pad_y, float* scale_out)
+{
+    MjpegDecoder decoder;
+    return decoder.decodeLetterbox(jpeg_data, jpeg_len, rgb_out, out_w, out_h,
+                                   pad_x, pad_y, scale_out);
 }

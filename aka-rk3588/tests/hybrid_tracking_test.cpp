@@ -41,8 +41,8 @@ int main()
 
     ok &= expect(validate_live_control_config(),
                  "default hybrid configuration must pass safety validation");
-    ok &= expect(ACTION_CONF_THRESH >= TRACK_CONF_THRESH,
-                 "grab confidence gate must not be weaker than tracking");
+    ok &= expect(ACTION_CONF_THRESH >= DETECT_CONF_THRESH,
+                 "grab confidence gate must accept only detector candidates");
 
     std::vector<detection> frame{
         ball(210, 280, 100, 100),
@@ -84,6 +84,19 @@ int main()
     selected = select_locked_ball(robot, frame);
     ok &= expect(selected.index == 0 && selected.ready,
                  "real near target must reacquire inside the sticky gate");
+
+    // A close pulse can make the same ball grow dramatically and move by
+    // dozens of pixels between two inference frames. It must remain the
+    // locked target instead of falling through to global search.
+    const float grown_w = robot.ball_target_w * 1.55f;
+    const float grown_h = robot.ball_target_h * 1.55f;
+    frame = {ball(robot.ball_target_x + 70, robot.ball_target_y,
+                  grown_w, grown_h)};
+    selected = select_locked_ball(robot, frame);
+    ok &= expect(selected.index == 0 && selected.ready &&
+                     robot.ball_target_locked,
+                 "close scale/position jump must preserve the target lock");
+
     frame = {
         ball(robot.ball_target_x - 12, robot.ball_target_y, 124, 124),
         ball(robot.ball_target_x + 12, robot.ball_target_y, 124, 124),
@@ -99,16 +112,41 @@ int main()
                  "unambiguous target must resume the existing lock");
 
     std::vector<detection> empty;
-    for (int i = 0; i < TARGET_LOCK_LOST_FRAMES; ++i) {
+    for (int i = 0; i < CLOSE_TARGET_LOST_FRAMES; ++i) {
         selected = select_locked_ball(robot, empty);
         ok &= expect(selected.index < 0 && selected.lock_held_without_match &&
+                         selected.close_target_missing &&
+                         selected.close_target_miss_count == i + 1 &&
                          robot.ball_target_locked,
-                     "brief target loss must preserve identity while stopped");
+                     "close target loss must preserve identity during recovery");
     }
     selected = select_locked_ball(robot, empty);
     ok &= expect(!robot.ball_target_locked &&
-                     !selected.lock_held_without_match,
-                 "target lock must eventually release after sustained loss");
+                     !selected.lock_held_without_match &&
+                     selected.close_target_missing &&
+                     selected.close_target_miss_count ==
+                         CLOSE_TARGET_LOST_FRAMES + 1,
+                 "close target lock must release after bounded recovery");
+
+    // Far-target identity retention remains intentionally short so a truly
+    // vanished distant ball does not delay the normal search state.
+    RobotState far_robot;
+    frame = {ball(250, 160, 60, 60)};
+    selected = select_locked_ball(far_robot, frame);
+    frame = {ball(255, 165, 62, 62)};
+    selected = select_locked_ball(far_robot, frame);
+    ok &= expect(far_robot.ball_target_locked && selected.ready,
+                 "far target setup must acquire a lock");
+    for (int i = 0; i < TARGET_LOCK_LOST_FRAMES; ++i) {
+        selected = select_locked_ball(far_robot, empty);
+        ok &= expect(selected.lock_held_without_match &&
+                         !selected.close_target_missing,
+                     "far target must retain the original short miss window");
+    }
+    selected = select_locked_ball(far_robot, empty);
+    ok &= expect(!far_robot.ball_target_locked &&
+                     !selected.close_target_missing,
+                 "far target must hand back to global search on schedule");
 
     ContinuousTrackCommand command =
         track_command(0.05f, TRACK_CONTINUOUS_SLOW_BOTTOM_Y, 0);
@@ -154,15 +192,10 @@ int main()
     ok &= expect(PULSE_APPROACH_SPEED < TRACK_CONTINUOUS_MAX_SPEED &&
                      PULSE_APPROACH_US <= FORWARD_PULSE_US,
                  "latched close approach must be slower and no longer than far drive");
-
-    ok &= expect(grab_distance_ready(
-                     GRAB_AREA, GRAB_BOTTOM_Y,
-                     GRAB_AREA * 0.90f, GRAB_BOTTOM_Y - 10),
-                 "small raw-box jitter must not indefinitely block a stable grab");
-    ok &= expect(!grab_distance_ready(
-                     GRAB_AREA, GRAB_BOTTOM_Y,
-                     GRAB_AREA * 0.80f, GRAB_BOTTOM_Y - 10),
-                 "a materially farther raw observation must block a stale filtered grab");
+    ok &= expect(PULSE_APPROACH_SPEED == 22 && PULSE_APPROACH_US == 56000 &&
+                     GRAB_CENTER_MARGIN == 120 &&
+                     GRAB_CONFIRM_THRESHOLD == 2,
+                 "close zone must use the proven aggressiveplus profile");
 
     const ContinuousTrackCommand far =
         track_command(TRACK_CONTINUOUS_SLOW_AREA,

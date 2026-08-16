@@ -75,11 +75,11 @@ bool Zp10sArmDriver::set_angle(int servo_id, float angle, int duration_ms)
     }
     if (!is_connected() && !connect()) return false;
 
-    duration_ms = std::max(0, duration_ms);
+    duration_ms = std::max(0, std::min(9999, duration_ms));
     int pulse = angle_to_pulse(angle);
 
     char cmd[32];
-    std::snprintf(cmd, sizeof(cmd), "#%03dP%04dT%d!", servo_id, pulse, duration_ms);
+    std::snprintf(cmd, sizeof(cmd), "#%03dP%04dT%04d!", servo_id, pulse, duration_ms);
     return write_command(cmd);
 }
 

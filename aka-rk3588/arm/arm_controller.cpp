@@ -65,8 +65,8 @@ static float GRIPPER_CLOSE_ANGLE = 90.0f;
 //   ARM_SETTLE_MS：每一步完成后的等待时间。
 //   动作太急、球被推走：两个都调大。
 //   动作太慢影响流程：确认稳定后再逐步调小。
-static int ARM_MOVE_MS = 1000;
-static int ARM_SETTLE_MS = 1000;
+static int ARM_MOVE_MS = 350;
+static int ARM_SETTLE_MS = 150;
 
 static const char* DEFAULT_ARM_CONFIG_PATH = "/home/orangepi/starry/app/tennis.conf";
 
@@ -183,7 +183,10 @@ static void load_arm_runtime_config_once()
         }
     }
 
-    std::fprintf(stderr, "[ArmController] loaded %d arm parameter(s) from %s\n", applied, path);
+    std::fprintf(stderr,
+                 "[ArmController] loaded %d arm parameter(s) from %s "
+                 "(move=%dms settle=%dms)\n",
+                 applied, path, ARM_MOVE_MS, ARM_SETTLE_MS);
 }
 
 ArmStep joint_step(float s0, float s1, float s2, int duration_ms = 1000)

@@ -723,17 +723,26 @@ TRACK_CONTINUOUS_STOP_AREA=0.16
 TRACK_CONTINUOUS_STOP_BOTTOM_Y=350
 TRACK_BRAKE_SETTLE_US=120000
 TRACK_BRAKE_DISCARD_FRAMES=3
-PULSE_APPROACH_SPEED=14
-PULSE_APPROACH_US=35000
+FAR_FORWARD_PULSE_US=150000
+PULSE_STEER_KP=0.16
+PULSE_STEER_MIN=7
+PULSE_STEER_MAX=24
+PULSE_TURN_SPEED=28
+PULSE_APPROACH_SPEED=22
+PULSE_APPROACH_US=56000
 TARGET_ACQUIRE_FRAMES=2
 TARGET_LOCK_LOST_FRAMES=4
 TARGET_LOCK_RADIUS_PX=120
-TARGET_NEAR_LOCK_RADIUS_PX=65
+TARGET_NEAR_LOCK_RADIUS_PX=100
 TARGET_AMBIGUITY_COST_MARGIN=2500
 TARGET_FILTER_ALPHA=0.75
-ACTION_CONF_THRESH=0.80
-GRAB_CENTER_MARGIN=80
-GRAB_CONFIRM_THRESHOLD=3
+CLOSE_TARGET_LOST_FRAMES=12
+CLOSE_RECOVERY_HOLD_FRAMES=2
+CLOSE_RECOVERY_BACKOFF_SPEED=14
+CLOSE_RECOVERY_BACKOFF_US=50000
+ACTION_CONF_THRESH=0.70
+GRAB_CENTER_MARGIN=120
+GRAB_CONFIRM_THRESHOLD=2
 ```
 
 首次落地测试应把车轮悬空，确认看到连续的 `continuous_forward` / `continuous_arc_*` 日志；遮住摄像头或让目标消失后，底盘必须立即停车。随后在地面上先放单球，再测多球目标锁定。出现 `[motor-lease] expired` 表示主循环在 500 ms 内没有刷新速度，看门狗已经主动停车，应结合 CSV 查看是 UVC、JPEG 还是 RKNN 长尾。
@@ -831,7 +840,9 @@ UART 底盘驱动会先连续发送两轮的 SET，再按请求顺序读取两�
 
 脉冲截止时间从开始发送 SET 时计算。SET/ACK 已消耗的时间会从后续 sleep 中扣除；如果 ACK 等待已经超过请求脉冲，程序不再额外睡满一次，而是立即发送 STOP。这样串口唤醒长尾不会被无条件叠加到请求动作时长上。
 
-状态机不会直接复用底盘运动期间写入 UVC 单槽的画面。每个运动脉冲停止后，程序清空已有缓存，并接收 STOP 后到达的第一张新 MJPEG；不再额外丢弃下一张完整帧。抓取后机械臂保持抬高携球姿态并清理缓存。默认参数为 `SEARCH_SPEED=22`、`SEARCH_PULSE_US=90000`，形成“低速分步转动—完全停止—新帧识别”的多球搜索闭环；检测到有效球后立即退出搜索，由 TRACK/PRE_GRAB 的闭环微调继续接近。
+状态机不会直接复用底盘运动期间写入 UVC 单槽的画面。每个运动脉冲停止后，程序清空已有缓存，并接收 STOP 后到达的第一张新 MJPEG；不再额外丢弃下一张完整帧。抓取后机械臂保持抬高携球姿态并清理缓存。默认全局搜索速度为 `28`，脉冲按连续未发现次数从 `130ms` 扩大到 `156ms`、最高 `182ms`，每步仍然完全停车并用新帧识别。
+
+全局搜索只处理“确实没有近距离锁定球”的情况。已进入近距离脉冲阶段的球若短暂消失，程序先停车复看两帧，仍看不到才以速度 `14` 后退 `50ms`，在最多 12 个 miss 的窗口内尝试把原球带回画面；这段恢复期间绝不执行单向大幅转动，也不允许远球接管锁。串口出现 `[CLOSE_RECOVER]` 表示正在走这条恢复分支。
 
 ### Live-drive 动作时序诊断
 
