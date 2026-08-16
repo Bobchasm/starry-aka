@@ -144,6 +144,9 @@ static int   HYBRID_TRACK_ENABLE             = 1;
 static int   TRACK_CONTINUOUS_LEASE_US        = 500 * 1000;
 static int   TRACK_CONTINUOUS_MAX_SPEED       = 26;
 static int   TRACK_CONTINUOUS_MIN_SPEED       = 14;
+static float TRACK_CONTINUOUS_SLOW_AREA       = 0.025f;
+static int   TRACK_CONTINUOUS_SLOW_BOTTOM_Y   = 220;
+static float TRACK_CONTINUOUS_DECEL_EXPONENT  = 0.55f;
 static int   TRACK_CONTINUOUS_MAX_OFFSET      = 120;
 static float TRACK_CONTINUOUS_STOP_AREA       = 0.16f;
 static int   TRACK_CONTINUOUS_STOP_BOTTOM_Y   = 350;
@@ -185,8 +188,8 @@ static int   SEARCH_PULSE_US      = 90 * 1000;
 //   抓取前对不准：适当提高 CLOSE_ALIGN_PULSE_US，或调 CAMERA_TO_GRIPPER_OFFSET_PX。
 static int   CLOSE_ALIGN_SPEED    = 14;
 static int   CLOSE_ALIGN_PULSE_US = 38 * 1000;
-static int   PULSE_APPROACH_SPEED = 18;
-static int   PULSE_APPROACH_US    = 45 * 1000;
+static int   PULSE_APPROACH_SPEED = 14;
+static int   PULSE_APPROACH_US    = 35 * 1000;
 
 // 抓取确认帧数。
 //   太容易误抓：提高这个值。
@@ -339,6 +342,9 @@ static bool set_config_value(const std::string& key, const std::string& value, i
     SET_INT_PARAM(TRACK_CONTINUOUS_LEASE_US)
     SET_INT_PARAM(TRACK_CONTINUOUS_MAX_SPEED)
     SET_INT_PARAM(TRACK_CONTINUOUS_MIN_SPEED)
+    SET_FLOAT_PARAM(TRACK_CONTINUOUS_SLOW_AREA)
+    SET_INT_PARAM(TRACK_CONTINUOUS_SLOW_BOTTOM_Y)
+    SET_FLOAT_PARAM(TRACK_CONTINUOUS_DECEL_EXPONENT)
     SET_INT_PARAM(TRACK_CONTINUOUS_MAX_OFFSET)
     SET_FLOAT_PARAM(TRACK_CONTINUOUS_STOP_AREA)
     SET_INT_PARAM(TRACK_CONTINUOUS_STOP_BOTTOM_Y)
@@ -479,6 +485,17 @@ static bool validate_live_control_config()
     reject(TRACK_CONTINUOUS_MAX_SPEED < TRACK_CONTINUOUS_MIN_SPEED ||
                TRACK_CONTINUOUS_MAX_SPEED > 100,
            "TRACK_CONTINUOUS_MAX_SPEED must be >= MIN and <= 100");
+    reject(!isfinite(TRACK_CONTINUOUS_SLOW_AREA) ||
+               TRACK_CONTINUOUS_SLOW_AREA < TRACK_MIN_AREA ||
+               TRACK_CONTINUOUS_SLOW_AREA >= TRACK_CONTINUOUS_STOP_AREA,
+           "TRACK_CONTINUOUS_SLOW_AREA must be between TRACK_MIN_AREA and STOP_AREA");
+    reject(TRACK_CONTINUOUS_SLOW_BOTTOM_Y < 0 ||
+               TRACK_CONTINUOUS_SLOW_BOTTOM_Y >= TRACK_CONTINUOUS_STOP_BOTTOM_Y,
+           "TRACK_CONTINUOUS_SLOW_BOTTOM_Y must be below STOP_BOTTOM_Y");
+    reject(!isfinite(TRACK_CONTINUOUS_DECEL_EXPONENT) ||
+               TRACK_CONTINUOUS_DECEL_EXPONENT < 0.2f ||
+               TRACK_CONTINUOUS_DECEL_EXPONENT > 1.0f,
+           "TRACK_CONTINUOUS_DECEL_EXPONENT must be in [0.2,1.0]");
     reject(TRACK_CONTINUOUS_MAX_OFFSET <= TRACK_CENTER_MARGIN ||
                TRACK_CONTINUOUS_MAX_OFFSET > FRAME_WIDTH / 2,
            "TRACK_CONTINUOUS_MAX_OFFSET must be above CENTER_MARGIN and at most half the frame width");
@@ -783,19 +800,48 @@ static BallSelection select_locked_ball(RobotState& robot,
 struct ContinuousTrackCommand {
     int left = 0;
     int right = 0;
+    float slowdown_progress = 0.0f;
     const char* action = "continuous_forward";
 };
 
+static float normalized_control_progress(float value,
+                                         float slow_start,
+                                         float stop_value)
+{
+    const float span = std::max(0.001f, stop_value - slow_start);
+    return std::max(0.0f, std::min(1.0f,
+        (value - slow_start) / span));
+}
+
 static ContinuousTrackCommand compute_continuous_track_command(
-    float area_ratio, int track_offset)
+    float filtered_area, int filtered_bottom_y,
+    float raw_area, int raw_bottom_y,
+    int track_offset)
 {
     ContinuousTrackCommand command;
-    const float area_progress = std::max(0.0f, std::min(1.0f,
-        area_ratio / std::max(0.001f, TRACK_CONTINUOUS_STOP_AREA)));
+    const float area_progress = std::max(
+        normalized_control_progress(
+            filtered_area, TRACK_CONTINUOUS_SLOW_AREA,
+            TRACK_CONTINUOUS_STOP_AREA),
+        normalized_control_progress(
+            raw_area, TRACK_CONTINUOUS_SLOW_AREA,
+            TRACK_CONTINUOUS_STOP_AREA));
+    const float bottom_progress = std::max(
+        normalized_control_progress(
+            static_cast<float>(filtered_bottom_y),
+            static_cast<float>(TRACK_CONTINUOUS_SLOW_BOTTOM_Y),
+            static_cast<float>(TRACK_CONTINUOUS_STOP_BOTTOM_Y)),
+        normalized_control_progress(
+            static_cast<float>(raw_bottom_y),
+            static_cast<float>(TRACK_CONTINUOUS_SLOW_BOTTOM_Y),
+            static_cast<float>(TRACK_CONTINUOUS_STOP_BOTTOM_Y)));
+    const float distance_progress = std::max(area_progress, bottom_progress);
+    command.slowdown_progress = powf(
+        distance_progress, TRACK_CONTINUOUS_DECEL_EXPONENT);
     int base_speed = static_cast<int>(
         TRACK_CONTINUOUS_MAX_SPEED -
         (TRACK_CONTINUOUS_MAX_SPEED - TRACK_CONTINUOUS_MIN_SPEED) *
-        area_progress);
+        command.slowdown_progress);
     base_speed = std::max(TRACK_CONTINUOUS_MIN_SPEED,
                           std::min(TRACK_CONTINUOUS_MAX_SPEED, base_speed));
     command.left = base_speed;
@@ -815,6 +861,10 @@ static ContinuousTrackCommand compute_continuous_track_command(
         int steer = static_cast<int>(fabsf(TRACK_STEER_KP * track_offset));
         steer = std::max(TRACK_STEER_MIN,
                          std::min(TRACK_STEER_MAX, steer));
+        // Reduce the wheel-to-wheel delta together with forward speed. Near
+        // the boundary an arc must not keep one wheel at a far-range command.
+        steer = std::max(2, static_cast<int>(
+            steer * (1.0f - 0.5f * command.slowdown_progress)));
         if (track_offset < 0) {
             command.left = base_speed - steer;
             command.right = base_speed + steer;
@@ -2010,6 +2060,7 @@ int main(int argc, char** argv)
          GRAB_AREA, GRAB_BOTTOM_Y, TRACK_CONF_THRESH, TRACK_MIN_AREA, ACTION_CONF_THRESH, CAMERA_TO_GRIPPER_OFFSET_PX);
     printf("LIVE_CLOSED_LOOP_SAFETY search_speed=%d search_pulse_us=%d capture_timeout_ms=%d "
            "hybrid=%d continuous_speed=%d/%d max_offset=%d lease_us=%d "
+           "slow_area=%.3f slow_bottom_y=%d decel_exp=%.2f "
            "stop_area=%.3f stop_bottom_y=%d brake_settle_us=%d discard_frames=%d "
            "pulse_approach=%d/%d "
            "target_acquire=%d target_lost=%d target_radius_px=%d/%d "
@@ -2019,6 +2070,9 @@ int main(int argc, char** argv)
            HYBRID_TRACK_ENABLE, TRACK_CONTINUOUS_MIN_SPEED,
            TRACK_CONTINUOUS_MAX_SPEED, TRACK_CONTINUOUS_MAX_OFFSET,
            TRACK_CONTINUOUS_LEASE_US,
+           TRACK_CONTINUOUS_SLOW_AREA,
+           TRACK_CONTINUOUS_SLOW_BOTTOM_Y,
+           TRACK_CONTINUOUS_DECEL_EXPONENT,
            TRACK_CONTINUOUS_STOP_AREA, TRACK_CONTINUOUS_STOP_BOTTOM_Y,
            TRACK_BRAKE_SETTLE_US, TRACK_BRAKE_DISCARD_FRAMES,
            PULSE_APPROACH_SPEED, PULSE_APPROACH_US,
@@ -2640,13 +2694,18 @@ int main(int argc, char** argv)
                     // independent lease watchdog stops it if that refresh does
                     // not arrive in time.
                     const ContinuousTrackCommand command =
-                        compute_continuous_track_command(area_ratio,
-                                                         track_offset);
+                        compute_continuous_track_command(
+                            area_ratio, ball_bottom_y,
+                            raw_area_ratio, raw_ball_bottom_y,
+                            track_offset);
 
-                    LOGD("[TRACK] %s area=%.3f bottom_y=%d cx=%d offset=%d "
+                    LOGD("[TRACK] %s area=%.3f raw_area=%.3f bottom_y=%d "
+                         "raw_bottom_y=%d decel=%.2f cx=%d offset=%d "
                          "cmd=%d/%d lease=%dms conf=%.3f",
-                         command.action, area_ratio, ball_bottom_y, ball_cx,
-                         track_offset, command.left, command.right,
+                         command.action, area_ratio, raw_area_ratio,
+                         ball_bottom_y, raw_ball_bottom_y,
+                         command.slowdown_progress,
+                         ball_cx, track_offset, command.left, command.right,
                          TRACK_CONTINUOUS_LEASE_US / 1000,
                          dets[best].score);
                     live_trace.run_continuous(

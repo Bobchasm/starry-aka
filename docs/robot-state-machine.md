@@ -107,7 +107,7 @@ distance_ready = filtered_area >= GRAB_AREA &&
 
 滤波框决定稳定距离，原始框只作为带容差的新鲜度保护；这样既不会用滞后的滤波框提前抓，也不会因为单帧框抖动长期卡在球前。
 
-一旦滤波框或原始框跨过连续模式的距离边界，状态机会锁存为近距脉冲模式。同一目标在完成抓取或锁定彻底释放前不能重新进入连续驱动，避免检测框在边界附近抖动时出现“刹车后第二次冲刺”。锁存后的直行仅使用 `PULSE_APPROACH_SPEED=18`、`PULSE_APPROACH_US=45000`，每一步都停车后重新识别。
+一旦滤波框或原始框跨过连续模式的距离边界，状态机会锁存为近距脉冲模式。同一目标在完成抓取或锁定彻底释放前不能重新进入连续驱动，避免检测框在边界附近抖动时出现“刹车后第二次冲刺”。锁存后的直行仅使用 `PULSE_APPROACH_SPEED=14`、`PULSE_APPROACH_US=35000`，每一步都停车后重新识别。
 
 这样可以避免单独依赖面积导致误抓，也能利用球靠近画面底部这一几何信号。
 
@@ -128,6 +128,8 @@ abs(track_offset) <= TRACK_CONTINUOUS_MAX_OFFSET
 - 横向已居中：两轮同速前进，并随目标接近从 `TRACK_CONTINUOUS_MAX_SPEED` 逐步降到 `TRACK_CONTINUOUS_MIN_SPEED`。
 - 中等偏差：两轮仍向前，但内侧轮减速、外侧轮加速，走弧线接近目标。
 - 偏差超过 `TRACK_CONTINUOUS_MAX_OFFSET`：禁止连续命令，先主动刹车，再通过一次一停的短脉冲对正。
+
+连续速度同时参考滤波框和原始框的面积、底边位置，四项中谁显示目标更近就采用谁。面积从 `TRACK_CONTINUOUS_SLOW_AREA`、底边从 `TRACK_CONTINUOUS_SLOW_BOTTOM_Y` 开始参与减速，并以 `progress^TRACK_CONTINUOUS_DECEL_EXPONENT` 塑形；默认指数 `0.55 < 1`，因此前半段减速量大于线性曲线。接近停止边界时弧线左右轮差也同步缩小，避免平均速度虽低但外侧轮仍然过快。
 - 每帧用 `TRACK_CONTINUOUS_LEASE_US` 刷新一次租约；刷新失败则看门狗自动停车。
 
 原始框或滤波框只要有一个越过近距离阈值，程序就取消租约，主动 BRAKE `TRACK_BRAKE_SETTLE_US`，再回到 standby，并丢弃 `TRACK_BRAKE_DISCARD_FRAMES` 个运动/稳定期画面。下一次决策必须来自车体停稳后的新画面。

@@ -26,6 +26,12 @@ bool expect(bool condition, const char* text)
     return false;
 }
 
+ContinuousTrackCommand track_command(float area, int bottom_y, int offset)
+{
+    return compute_continuous_track_command(
+        area, bottom_y, area, bottom_y, offset);
+}
+
 } // namespace
 
 int main()
@@ -105,22 +111,22 @@ int main()
                  "target lock must eventually release after sustained loss");
 
     ContinuousTrackCommand command =
-        compute_continuous_track_command(0.05f, 0);
+        track_command(0.05f, TRACK_CONTINUOUS_SLOW_BOTTOM_Y, 0);
     ok &= expect(command.left == command.right && command.left > 0,
                  "centered far target must drive straight");
 
-    command = compute_continuous_track_command(0.10f, -100);
+    command = track_command(0.10f, TRACK_CONTINUOUS_SLOW_BOTTOM_Y, -100);
     ok &= expect(command.left >= 0 && command.left < command.right,
                  "moderate left offset must produce a forward left arc");
     ok &= expect(command.right <= TRACK_CONTINUOUS_MAX_SPEED,
                  "arc command must respect the configured maximum speed");
 
-    command = compute_continuous_track_command(0.10f, 100);
+    command = track_command(0.10f, TRACK_CONTINUOUS_SLOW_BOTTOM_Y, 100);
     ok &= expect(command.right >= 0 && command.right < command.left,
                  "moderate right offset must produce a forward right arc");
 
-    command = compute_continuous_track_command(0.10f,
-                                                TRACK_CONTINUOUS_MAX_OFFSET + 1);
+    command = track_command(0.10f, TRACK_CONTINUOUS_SLOW_BOTTOM_Y,
+                            TRACK_CONTINUOUS_MAX_OFFSET + 1);
     ok &= expect(command.left == 0 && command.right == 0,
                  "large offset must be rejected by continuous control");
 
@@ -159,13 +165,25 @@ int main()
                  "a materially farther raw observation must block a stale filtered grab");
 
     const ContinuousTrackCommand far =
-        compute_continuous_track_command(0.02f, 0);
+        track_command(TRACK_CONTINUOUS_SLOW_AREA,
+                      TRACK_CONTINUOUS_SLOW_BOTTOM_Y, 0);
     const ContinuousTrackCommand near =
-        compute_continuous_track_command(TRACK_CONTINUOUS_STOP_AREA * 0.95f,
-                                         0);
+        track_command(TRACK_CONTINUOUS_STOP_AREA * 0.95f,
+                      TRACK_CONTINUOUS_STOP_BOTTOM_Y - 5, 0);
     ok &= expect(far.left > near.left &&
                      near.left >= TRACK_CONTINUOUS_MIN_SPEED,
                  "continuous approach must slow down near the pulse boundary");
+    const float quarter_area = TRACK_CONTINUOUS_SLOW_AREA +
+        (TRACK_CONTINUOUS_STOP_AREA - TRACK_CONTINUOUS_SLOW_AREA) * 0.25f;
+    const ContinuousTrackCommand early_slow = track_command(
+        quarter_area, TRACK_CONTINUOUS_SLOW_BOTTOM_Y, 0);
+    ok &= expect(early_slow.slowdown_progress > 0.25f,
+                 "nonlinear curve must decelerate harder than a linear ramp");
+    const ContinuousTrackCommand bottom_close = track_command(
+        TRACK_CONTINUOUS_SLOW_AREA,
+        TRACK_CONTINUOUS_STOP_BOTTOM_Y - 10, 0);
+    ok &= expect(bottom_close.left < far.left,
+                 "bbox bottom must independently trigger early slowdown");
 
     if (!ok) return 1;
     std::puts("hybrid_tracking_test: PASS");
