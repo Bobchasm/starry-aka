@@ -3,6 +3,8 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <atomic>
+#include <pthread.h>
 
 #include "motor/motor.hpp"
 #include "perf/timing.hpp"
@@ -42,9 +44,20 @@ public:
     ~LiveDriveTrace();
 
     bool enabled() const { return file_ != nullptr; }
-    bool stop_requested() const { return stop_requested_; }
-    uint64_t motion_generation() const { return motion_generation_; }
+    bool stop_requested() const { return stop_requested_.load(); }
+    uint64_t motion_generation() const { return motion_generation_.load(); }
+    bool continuous_active() const;
     int64_t frame_start_us() const;
+
+    bool attach_motor(Motor& motor);
+    void shutdown();
+
+    void run_continuous(Motor& motor,
+                        const LiveDriveObservation& observation,
+                        const char* action,
+                        int left_command,
+                        int right_command,
+                        int lease_us);
 
     void run_pulse(Motor& motor,
                    const LiveDriveObservation& observation,
@@ -53,11 +66,20 @@ public:
                    int right_command,
                    int requested_pulse_us);
 
+    void run_brake_settle(Motor& motor,
+                          const LiveDriveObservation& observation,
+                          const char* action,
+                          int settle_us);
+
     void run_stop(Motor& motor,
                   const LiveDriveObservation& observation,
                   const char* action);
 
 private:
+    static void* lease_thread_entry(void* arg);
+    void lease_thread_main();
+    bool begin_serial_action(Motor& motor, bool* cancelled_continuous);
+    void end_serial_action();
     bool enter_motor_scheduler();
     void leave_motor_scheduler();
 
@@ -79,10 +101,22 @@ private:
     long long max_actions_ = -1;
     int rows_since_flush_ = 0;
     bool stop_after_max_ = false;
-    bool stop_requested_ = false;
-    bool chassis_stopped_ = false;
-    uint64_t motion_generation_ = 0;
+    std::atomic<bool> stop_requested_{false};
+    std::atomic<uint64_t> motion_generation_{0};
     int motor_sched_priority_ = -1;
+
+    Motor* motor_ = nullptr;
+    pthread_t lease_thread_{};
+    pthread_mutex_t lease_mutex_{};
+    pthread_mutex_t serial_mutex_{};
+    pthread_cond_t lease_cond_{};
+    bool synchronization_ready_ = false;
+    bool lease_thread_started_ = false;
+    bool lease_shutdown_ = false;
+    bool lease_active_ = false;
+    int64_t lease_deadline_us_ = -1;
+    int lease_left_command_ = 0;
+    int lease_right_command_ = 0;
 };
 
 #endif // PERF_LIVE_DRIVE_TRACE_HPP
