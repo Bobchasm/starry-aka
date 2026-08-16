@@ -80,6 +80,7 @@ private:
     int rows_since_flush_ = 0;
     bool stop_after_max_ = false;
     bool stop_requested_ = false;
+    bool chassis_stopped_ = false;
     uint64_t motion_generation_ = 0;
     int motor_sched_priority_ = -1;
 };

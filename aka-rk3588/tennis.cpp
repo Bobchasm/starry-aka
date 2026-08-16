@@ -37,6 +37,7 @@
 #include "capture/image_decode.hpp"
 #include "capture/uvc_capture.hpp"
 #include "control/pulse_policy.hpp"
+#include "control/target_policy.hpp"
 #include "detect/detect.hpp"
 #include "perf/bench_image.hpp"
 #include "perf/hardware_bench.hpp"
@@ -217,6 +218,8 @@ static int   GRAB_LEFT_TURN_COUNT = 0;
 
 // 启动和抓取后的节奏控制。
 //   STARTUP_WARMUP_FRAMES：启动前多少帧只推理不动，等曝光和缓冲稳定。
+//   LOST_HOLD_FRAMES：大于 0 时，追踪中丢球会保留一张静止新帧复核；
+//                     搜索状态不连续等待慢速 NPU 推理。
 //   NO_BALL_SLEEP_US：搜索动作之间的停顿。
 //   POST_GRAB_PAUSE_US：抓取完成后的停顿。
 static int   STARTUP_WARMUP_FRAMES = 5;
@@ -454,6 +457,7 @@ struct RobotState {
     int         ball_cx          = 0;
     int         grab_confirm_count = 0;
     int         no_ball_count    = 0;
+    int         search_step_count = 0;
     // The ZP10S interface has no gripper force/position feedback.  This is a
     // deliberately explicit *weak* carrying state: a successful pick command
     // permits the delivery phase, while later hardware feedback can replace it
@@ -461,6 +465,7 @@ struct RobotState {
     bool        carrying_ball    = false;
     int         bucket_confirm_count = 0;
     int         no_bucket_count  = 0;
+    TargetContinuityState target_continuity;
 };
 
 enum BucketColor {
@@ -662,19 +667,24 @@ static void handle_no_valid_target(RobotState& robot,
                                    LiveDriveObservation observation,
                                    const char* reason)
 {
+    const bool had_target_lock =
+        robot.status == STATUS_TRACK || robot.status == STATUS_PRE_GRAB;
     robot.status = STATUS_SEARCH;
     observation.state_after = status_name(robot.status);
     robot.grab_confirm_count = 0;
+    reset_target_continuity(robot.target_continuity);
     robot.no_ball_count++;
 
-    if (robot.no_ball_count <= LOST_HOLD_FRAMES) {
-        LOGD("[SEARCH] %s; hold for reacquire %d/%d",
-             reason, robot.no_ball_count, LOST_HOLD_FRAMES);
+    if (had_target_lock && LOST_HOLD_FRAMES > 0 &&
+        robot.search_step_count == 0) {
+        LOGD("[SEARCH] %s; one fresh-frame hold before active search", reason);
         trace.run_stop(motor, observation, "search_hold");
         return;
     }
 
-    int search_frame = robot.no_ball_count - LOST_HOLD_FRAMES;
+    const int search_frame = ++robot.search_step_count;
+    const int search_pulse_us =
+        plan_progressive_search_pulse(SEARCH_PULSE_US, search_frame);
     // 没球时单向分步脉冲转圈搜索：
     //   - 不左右来回摆头；
     //   - 也不持续猛转；
@@ -682,12 +692,12 @@ static void handle_no_valid_target(RobotState& robot,
     //   - 检测到有效球后 no_ball_count 清零，后续由 TRACK/PRE_GRAB 短脉冲微调。
     if (search_frame == 1 || search_frame % 5 == 0) {
         LOGI("[SEARCH] %s; pulsed left sweep frame=%d speed=%d pulse=%dms",
-             reason, search_frame, SEARCH_SPEED, SEARCH_PULSE_US / 1000);
+             reason, search_frame, SEARCH_SPEED, search_pulse_us / 1000);
     } else {
         LOGD("[SEARCH] %s; pulsed left sweep frame=%d", reason, search_frame);
     }
     trace.run_pulse(motor, observation, "search_left",
-                    -SEARCH_SPEED, SEARCH_SPEED, SEARCH_PULSE_US);
+                    -SEARCH_SPEED, SEARCH_SPEED, search_pulse_us);
     // run_pulse() already ends with a confirmed STOP.  The next control-loop
     // iteration drops the frame cached during motion and blocks for the first
     // complete post-STOP frame, so sleeping here only postpones that freshness
@@ -836,6 +846,8 @@ static void handle_bucket_target(RobotState& robot,
     robot.carrying_ball = false;
     robot.status = STATUS_SEARCH;
     robot.no_ball_count = LOST_HOLD_FRAMES;
+    robot.search_step_count = 0;
+    reset_target_continuity(robot.target_continuity);
     LOGI("[TASK] delivery complete; returning to ball search");
 }
 
@@ -1592,6 +1604,9 @@ int main(int argc, char** argv)
          SEARCH_PULSE_US / 1000,
          BUCKET_APPROACH_SPEED, BUCKET_APPROACH_PULSE_US / 1000,
          BUCKET_NEAR_APPROACH_SPEED, BUCKET_NEAR_APPROACH_PULSE_US / 1000);
+    LOGI("Adaptive control: stable-forward-limit=%dms progressive-search-limit=%dms near-restore=90%% valid-target-first=1",
+         (FAR_FORWARD_PULSE_US + FORWARD_PULSE_US) / 1000,
+         plan_progressive_search_pulse(SEARCH_PULSE_US, 3) / 1000);
     printf("LIVE_CLOSED_LOOP_SAFETY search_speed=%d search_pulse_us=%d capture_timeout_ms=%d "
            "drop_cached_motion_frame=1 discard_following_frame=0 "
            "arm_return_origin=1 stop_ack_retries=3 verified=1\n",
@@ -1816,14 +1831,40 @@ int main(int argc, char** argv)
         } else if (!dets.empty()) {
             // 当前帧至少检测到了一个网球候选框。
             //
-            // 如果模型输出多个框，这里选面积最大的框作为目标。
-            // 原因：同一张图里，面积最大的球通常离车最近，也最应该优先抓。
-            // 如果后续场上会同时出现多个球，而且策略不是“抓最近的”，这里要改目标选择逻辑。
-            int best = 0;
-            for (int i = 1; i < (int)dets.size(); i++) {
-                if (dets[i].bbox.w * dets[i].bbox.h >
-                    dets[best].bbox.w * dets[best].bbox.h)
-                    best = i;
+            // 先应用现有的追踪置信度/面积门槛，再在合格候选中选择最大框。
+            // 旧顺序会先选最大框；一个更大的低置信度假框因此可能遮蔽
+            // 真球，随后整帧又因假框不合格而被丢弃。
+            const float img_area = FRAME_WIDTH * FRAME_HEIGHT;
+            auto candidate_area_ratio = [&](int i) {
+                return (dets[i].bbox.w * dets[i].bbox.h) / img_area;
+            };
+            const int best = select_largest_valid_target(
+                static_cast<int>(dets.size()),
+                TRACK_CONF_THRESH, TRACK_MIN_AREA,
+                [&](int i) { return dets[i].score; },
+                candidate_area_ratio);
+
+            if (best < 0) {
+                int largest_observed = 0;
+                for (int i = 1; i < static_cast<int>(dets.size()); ++i) {
+                    if (candidate_area_ratio(i) >
+                        candidate_area_ratio(largest_observed)) {
+                        largest_observed = i;
+                    }
+                }
+                const float observed_area =
+                    candidate_area_ratio(largest_observed);
+                (void)observed_area; // LOGD is compiled out at INFO level.
+                const bool low_conf =
+                    dets[largest_observed].score < TRACK_CONF_THRESH;
+                LOGD("[FILTER] no valid target; largest area=%.4f conf=%.3f need area>=%.4f conf>=%.3f candidates=%d",
+                     observed_area, dets[largest_observed].score,
+                     TRACK_MIN_AREA, TRACK_CONF_THRESH,
+                     static_cast<int>(dets.size()));
+                handle_no_valid_target(
+                    robot, motor, live_trace, observation,
+                    low_conf ? "low-conf candidates" : "tiny candidates");
+                continue;
             }
 
             const box& b = dets[best].bbox;
@@ -1835,8 +1876,7 @@ int main(int argc, char** argv)
             // 现场调参时主要看串口里的 area：
             //   - 球刚好在夹爪可抓位置时的 area，应该接近 GRAB_AREA；
             //   - 球已经快撞到车时的 area，可以作为后续恢复策略参考。
-            float img_area  = FRAME_WIDTH * FRAME_HEIGHT;
-            float area_ratio = (b.w * b.h) / img_area;
+            const float area_ratio = candidate_area_ratio(best);
 
             // ball_cx 是检测框中心点横坐标。
             // detect 后处理里 bbox.x 已经表示框中心 x，不是左上角。
@@ -1859,32 +1899,6 @@ int main(int argc, char** argv)
             //   status 是进入本帧决策前上一轮留下的状态。
             LOGD("[DETECT] area=%.3f cx=%d bottom_y=%d conf=%.3f status=%s",
                  area_ratio, ball_cx, ball_bottom_y, dets[best].score, status_name(robot.status));
-
-            if (dets[best].score < TRACK_CONF_THRESH) {
-                // 低置信度检测框直接忽略。
-                //
-                // 这类框常见于背景、反光、地面纹理等误检。
-                // 低于 TRACK_CONF_THRESH 时，不允许它驱动底盘追踪，更不允许抓取。
-                // 同时仍然执行 SEARCH，让车继续主动找真正的球。
-                LOGD("[FILTER] ignore low-conf detection conf=%.3f need=%.3f area=%.3f bottom_y=%d cx=%d",
-                     dets[best].score, TRACK_CONF_THRESH, area_ratio, ball_bottom_y, ball_cx);
-                handle_no_valid_target(robot, motor, live_trace, observation,
-                                       "low-conf only");
-                continue;
-            }
-
-            if (area_ratio < TRACK_MIN_AREA) {
-                // 面积太小的高置信度框也忽略。
-                //
-                // 实测中 area=0.002 左右的小框会在没有球时反复出现，
-                // 这类框不应该让底盘进入 TRACK。
-                robot.status = STATUS_SEARCH;
-                LOGD("[FILTER] ignore tiny detection area=%.4f need=%.4f conf=%.3f cx=%d bottom_y=%d",
-                     area_ratio, TRACK_MIN_AREA, dets[best].score, ball_cx, ball_bottom_y);
-                handle_no_valid_target(robot, motor, live_trace, observation,
-                                       "tiny detection only");
-                continue;
-            }
 
             // 追踪和抓取用两个不同中心：
             //
@@ -1930,6 +1944,10 @@ int main(int argc, char** argv)
             // 一旦重新看到球，就清零搜索计数。
             // 这样下次丢球时，搜索动作会从固定方向重新开始，行为更可预测。
             robot.no_ball_count = 0;
+            robot.search_step_count = 0;
+            const int stable_detection_count = update_target_continuity(
+                robot.target_continuity, ball_cx, area_ratio,
+                TRACK_CENTER_MARGIN);
 
             if (grab_ready) {
                 // 抓取准备分支。
@@ -2019,6 +2037,8 @@ int main(int argc, char** argv)
                     robot.grab_confirm_count = 0;
                     robot.bucket_confirm_count = 0;
                     robot.no_bucket_count = 0;
+                    robot.search_step_count = 0;
+                    reset_target_continuity(robot.target_continuity);
                     // For a failed pick, the arm-return and recovery pause
                     // provide a safe reacquisition window.  For a successful
                     // pick, the same pause clears the arm/ball occlusion before
@@ -2085,10 +2105,16 @@ int main(int argc, char** argv)
                                      std::min(TURN_PULSE_MAX,
                                               static_cast<int>(K_TURN_PULSE * area_ratio * 1000)));
                 const float approach = ball_approach_ratio(area_ratio, GRAB_AREA);
-                const MotionPulsePlan forward_plan = plan_centered_ball_approach(
+                const MotionPulsePlan base_forward_plan = plan_centered_ball_approach(
                     approach, CHASE_SPEED, FORWARD_PULSE_US,
                     FAR_FORWARD_PULSE_US, CLOSE_ALIGN_SPEED,
                     CLOSE_ALIGN_PULSE_US);
+                const MotionPulsePlan forward_plan =
+                    plan_stable_centered_ball_approach(
+                        approach, stable_detection_count,
+                        CHASE_SPEED, FORWARD_PULSE_US,
+                        FAR_FORWARD_PULSE_US, CLOSE_ALIGN_SPEED,
+                        base_forward_plan);
 
                 if (near_zone) {
                     // 球已经接近，但还没满足抓取条件。
@@ -2119,11 +2145,12 @@ int main(int argc, char** argv)
                     }
                 } else if (centered) {
                     // 横向对准后，根据球的远近决定前进速度和脉冲时间：
-                    //   - 很远：速度接近 CHASE_SPEED，并平滑增加到 FAR_FORWARD_PULSE_US；
-                    //   - 中近距离：完全沿用原先 FORWARD_PULSE_US 到 CLOSE_ALIGN_PULSE_US 的曲线；
-                    //   - 近：速度/脉冲逐步收短，避免一口气冲到球上。
-                    LOGD("[TRACK] forward distance-pulse area=%.3f bottom_y=%d cx=%d approach=%.2f pulse=%dms speed=%d conf=%.3f",
+                    //   - 很远：连续观测一致后合并一部分下一步前进，减少昂贵的推理轮次；
+                    //   - 中距离：抬高过低的启步速度，减轻齿隙回弹和单轮先动造成的假后退/偏转；
+                    //   - 最后 10%：完全恢复原速度/脉冲，避免一口气冲到球上。
+                    LOGD("[TRACK] forward adaptive-pulse area=%.3f bottom_y=%d cx=%d approach=%.2f stable=%d pulse=%dms speed=%d conf=%.3f",
                          area_ratio, ball_bottom_y, ball_cx, approach,
+                         stable_detection_count,
                          forward_plan.pulse_us / 1000,
                          forward_plan.left_speed, dets[best].score);
                     live_trace.run_pulse(motor, observation, "forward",
@@ -2138,7 +2165,7 @@ int main(int argc, char** argv)
                         const MotionPulsePlan arc = plan_far_ball_arc(
                             track_offset, TRACK_STEER_KP,
                             TRACK_STEER_MIN, TRACK_STEER_MAX,
-                            CLOSE_ALIGN_SPEED, forward_plan);
+                            CLOSE_ALIGN_SPEED, base_forward_plan);
                         LOGD("[TRACK] far arc %s area=%.3f bottom_y=%d cx=%d track_offset=%d approach=%.2f pulse=%dms speed=%d/%d conf=%.3f",
                              track_offset < 0 ? "left" : "right",
                              area_ratio, ball_bottom_y, ball_cx, track_offset,

@@ -15,6 +15,7 @@
 #include "capture/image_decode.hpp"
 #include "capture/uvc_capture.hpp"
 #include "control/pulse_policy.hpp"
+#include "control/target_policy.hpp"
 #include "detect/detect.hpp"
 #include "logger.hpp"
 #include "motor/motor.hpp"
@@ -78,6 +79,8 @@ struct LoopRobotState {
     int ball_cx = 0;
     int grab_confirm_count = 0;
     int no_ball_count = 0;
+    int search_step_count = 0;
+    TargetContinuityState target_continuity;
 };
 
 struct LiveBenchSample {
@@ -308,20 +311,28 @@ int64_t no_target_step(LoopRobotState& robot,
                        ActionKind* action,
                        bool sleep_enabled)
 {
+    const bool had_target_lock =
+        robot.status == LOOP_STATUS_TRACK ||
+        robot.status == LOOP_STATUS_PRE_GRAB;
     robot.status = LOOP_STATUS_SEARCH;
     robot.grab_confirm_count = 0;
+    reset_target_continuity(robot.target_continuity);
     robot.no_ball_count++;
 
     int64_t t0 = perf::monotonic_us();
-    if (robot.no_ball_count <= cfg.lost_hold_frames) {
+    if (had_target_lock && cfg.lost_hold_frames > 0 &&
+        robot.search_step_count == 0) {
         *action = ActionKind::HoldReacquire;
         do_standby(motor);
         return perf::monotonic_us() - t0;
     }
 
     *action = ActionKind::SearchSweep;
+    const int search_frame = ++robot.search_step_count;
+    const int search_pulse_us =
+        plan_progressive_search_pulse(cfg.search_pulse_us, search_frame);
     do_drive(motor, -cfg.search_speed, cfg.search_speed);
-    maybe_sleep_us(cfg.search_pulse_us, sleep_enabled);
+    maybe_sleep_us(search_pulse_us, sleep_enabled);
     do_standby(motor);
     return perf::monotonic_us() - t0;
 }
@@ -377,10 +388,24 @@ int64_t run_control_step(LoopRobotState& robot,
         return no_target_step(robot, motor, cfg, action, sleep_enabled);
     }
 
-    int best = best_detection_index(dets);
-    const box& b = dets[best].bbox;
     const float img_area = (float)cfg.frame_width * (float)cfg.frame_height;
-    const float area_ratio = (b.w * b.h) / img_area;
+    auto candidate_area_ratio = [&](int i) {
+        return (dets[i].bbox.w * dets[i].bbox.h) / img_area;
+    };
+    const int best = select_largest_valid_target(
+        static_cast<int>(dets.size()),
+        cfg.track_conf_thresh, cfg.track_min_area,
+        [&](int i) { return dets[i].score; }, candidate_area_ratio);
+    if (best < 0) {
+        int largest_observed = best_detection_index(dets);
+        *action = dets[largest_observed].score < cfg.track_conf_thresh
+                      ? ActionKind::IgnoreLowConf
+                      : ActionKind::IgnoreTiny;
+        return no_target_step(robot, motor, cfg, action, sleep_enabled);
+    }
+
+    const box& b = dets[best].bbox;
+    const float area_ratio = candidate_area_ratio(best);
     const int ball_cx = (int)b.x;
     const int ball_bottom_y = (int)(b.y + b.h * 0.5f);
 
@@ -390,15 +415,6 @@ int64_t run_control_step(LoopRobotState& robot,
 
     robot.area_ratio = area_ratio;
     robot.ball_cx = ball_cx;
-
-    if (dets[best].score < cfg.track_conf_thresh) {
-        *action = ActionKind::IgnoreLowConf;
-        return no_target_step(robot, motor, cfg, action, sleep_enabled);
-    }
-    if (area_ratio < cfg.track_min_area) {
-        *action = ActionKind::IgnoreTiny;
-        return no_target_step(robot, motor, cfg, action, sleep_enabled);
-    }
 
     const int track_aim_center = cfg.frame_width / 2;
     const int grab_aim_center = cfg.frame_width / 2 + cfg.camera_to_gripper_offset_px;
@@ -415,6 +431,10 @@ int64_t run_control_step(LoopRobotState& robot,
     const bool grab_ready = distance_ready && grab_centered && action_confident;
 
     robot.no_ball_count = 0;
+    robot.search_step_count = 0;
+    const int stable_detection_count = update_target_continuity(
+        robot.target_continuity, ball_cx, area_ratio,
+        cfg.track_center_margin);
 
     int64_t t0 = perf::monotonic_us();
 
@@ -430,6 +450,8 @@ int64_t run_control_step(LoopRobotState& robot,
             robot.status = LOOP_STATUS_RECOVER;
             robot.grab_confirm_count = 0;
             robot.no_ball_count = cfg.lost_hold_frames;
+            robot.search_step_count = 0;
+            reset_target_continuity(robot.target_continuity);
             return act_us;
         }
         return perf::monotonic_us() - t0;
@@ -464,10 +486,16 @@ int64_t run_control_step(LoopRobotState& robot,
                                        std::min(cfg.turn_pulse_max_us,
                                                 (int)(cfg.k_turn_pulse * area_ratio * 1000.0f)));
     const float approach = ball_approach_ratio(area_ratio, cfg.grab_area);
-    const MotionPulsePlan forward_plan = plan_centered_ball_approach(
+    const MotionPulsePlan base_forward_plan = plan_centered_ball_approach(
         approach, cfg.chase_speed, cfg.forward_pulse_us,
         cfg.far_forward_pulse_us, cfg.close_align_speed,
         cfg.close_align_pulse_us);
+    const MotionPulsePlan forward_plan =
+        plan_stable_centered_ball_approach(
+            approach, stable_detection_count,
+            cfg.chase_speed, cfg.forward_pulse_us,
+            cfg.far_forward_pulse_us, cfg.close_align_speed,
+            base_forward_plan);
 
     if (near_zone) {
         if (grab_centered) {
@@ -503,7 +531,7 @@ int64_t run_control_step(LoopRobotState& robot,
             const MotionPulsePlan arc = plan_far_ball_arc(
                 track_offset, cfg.track_steer_kp,
                 cfg.track_steer_min, cfg.track_steer_max,
-                cfg.close_align_speed, forward_plan);
+                cfg.close_align_speed, base_forward_plan);
             *action = track_offset < 0
                           ? ActionKind::FarArcLeft
                           : ActionKind::FarArcRight;

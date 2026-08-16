@@ -190,9 +190,11 @@ void LiveDriveTrace::run_pulse(Motor& motor,
 
     if (!enabled()) {
         const int64_t action_start_us = perf::monotonic_us();
+        chassis_stopped_ = false;
         motor.drive(left_command, right_command);
         sleep_to_pulse_deadline(action_start_us, requested_pulse_us);
         motor.standby();
+        chassis_stopped_ = motor.healthy();
         motion_generation_++;
         if (!motor.healthy()) {
             LOGE("[motor] STOP failed; stopping live drive");
@@ -204,12 +206,14 @@ void LiveDriveTrace::run_pulse(Motor& motor,
 
     motor.begin_io_trace();
     int64_t action_start_us = perf::monotonic_us();
+    chassis_stopped_ = false;
     motor.drive(left_command, right_command);
     int64_t drive_return_us = perf::monotonic_us();
     int64_t sleep_start_us = perf::monotonic_us();
     sleep_to_pulse_deadline(action_start_us, requested_pulse_us);
     int64_t sleep_end_us = perf::monotonic_us();
     motor.standby();
+    chassis_stopped_ = motor.healthy();
     motion_generation_++;
     int64_t action_end_us = perf::monotonic_us();
     MotorIoTrace io = motor.end_io_trace();
@@ -237,6 +241,13 @@ void LiveDriveTrace::run_stop(Motor& motor,
         return;
     }
 
+    // Every successful pulse already ends with two acknowledged STOP commands.
+    // In normal (non-CSV) operation, confirmation/hold states often call STOP
+    // again even though no drive command occurred in between.  Avoid that
+    // redundant UART round trip; the first stop and every post-pulse stop are
+    // still always transmitted and verified.
+    if (!enabled() && chassis_stopped_ && motor.healthy()) return;
+
     if (!enter_motor_scheduler()) {
         motor.standby();
         return;
@@ -244,6 +255,7 @@ void LiveDriveTrace::run_stop(Motor& motor,
 
     if (!enabled()) {
         motor.standby();
+        chassis_stopped_ = motor.healthy();
         if (!motor.healthy()) {
             LOGE("[motor] STOP failed; stopping live drive");
             stop_requested_ = true;
@@ -255,6 +267,7 @@ void LiveDriveTrace::run_stop(Motor& motor,
     motor.begin_io_trace();
     int64_t action_start_us = perf::monotonic_us();
     motor.standby();
+    chassis_stopped_ = motor.healthy();
     int64_t action_end_us = perf::monotonic_us();
     MotorIoTrace io = motor.end_io_trace();
     leave_motor_scheduler();

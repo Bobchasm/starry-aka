@@ -1,7 +1,9 @@
 #include <algorithm>
 #include <cstdio>
+#include <vector>
 
 #include "control/pulse_policy.hpp"
+#include "control/target_policy.hpp"
 
 namespace {
 
@@ -88,6 +90,57 @@ int main()
                  "bucket pulse must decrease toward delivery boundary");
     ok &= expect(bucket_near.left_speed == 20 && bucket_near.pulse_us == 50000,
                  "near bucket must preserve previous conservative values");
+
+    const MotionPulsePlan mid_base = plan_centered_ball_approach(
+        0.70f, 44, 95000, 150000, 14, 38000);
+    const MotionPulsePlan mid_first = plan_stable_centered_ball_approach(
+        0.70f, 1, 44, 95000, 150000, 14, mid_base);
+    const MotionPulsePlan mid_stable = plan_stable_centered_ball_approach(
+        0.70f, 3, 44, 95000, 150000, 14, mid_base);
+    ok &= expect(mid_first.left_speed > mid_base.left_speed,
+                 "mid-distance forward command should overcome low-speed backlash");
+    ok &= expect(mid_stable.pulse_us > mid_base.pulse_us,
+                 "stable mid-distance target should coalesce forward work");
+
+    const MotionPulsePlan near_base = plan_centered_ball_approach(
+        0.90f, 44, 95000, 150000, 14, 38000);
+    const MotionPulsePlan near_stable = plan_stable_centered_ball_approach(
+        0.90f, 8, 44, 95000, 150000, 14, near_base);
+    ok &= expect(near_stable.left_speed == near_base.left_speed &&
+                 near_stable.pulse_us == near_base.pulse_us,
+                 "final 10% of ball approach must retain the previous plan");
+
+    const MotionPulsePlan far_stable = plan_stable_centered_ball_approach(
+        0.0f, 8, 44, 95000, 150000, 14, far);
+    ok &= expect(far_stable.pulse_us == 245000,
+                 "stable far pulse must be capped at one coalesced normal step");
+
+    ok &= expect(plan_progressive_search_pulse(130000, 1) == 130000,
+                 "first search step must retain the configured pulse");
+    ok &= expect(plan_progressive_search_pulse(130000, 2) == 156000 &&
+                 plan_progressive_search_pulse(130000, 20) == 182000,
+                 "search expansion must be bounded at 140 percent");
+
+    struct Candidate { float score; float area; };
+    const std::vector<Candidate> candidates = {
+        {0.60f, 0.30f}, // larger false box
+        {0.92f, 0.08f}, // smaller valid tennis ball
+        {0.95f, 0.005f},
+    };
+    const int selected = select_largest_valid_target(
+        static_cast<int>(candidates.size()), 0.75f, 0.01f,
+        [&](int i) { return candidates[i].score; },
+        [&](int i) { return candidates[i].area; });
+    ok &= expect(selected == 1,
+                 "large low-confidence box must not hide a valid tennis ball");
+
+    TargetContinuityState continuity;
+    ok &= expect(update_target_continuity(continuity, 320, 0.05f, 65) == 1,
+                 "first target observation starts a new continuity run");
+    ok &= expect(update_target_continuity(continuity, 340, 0.07f, 65) == 2,
+                 "nearby growing target should be considered continuous");
+    ok &= expect(update_target_continuity(continuity, 600, 0.02f, 65) == 1,
+                 "abrupt target jump must reset adaptive acceleration");
 
     if (!ok) return 1;
     std::puts("pulse_policy_test: PASS");

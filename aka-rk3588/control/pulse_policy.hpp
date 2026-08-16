@@ -50,6 +50,56 @@ inline MotionPulsePlan plan_centered_ball_approach(
     return MotionPulsePlan{speed, speed, pulse_us};
 }
 
+// A short, low-speed command can be dominated by drivetrain backlash and by
+// the two motors reaching closed-loop speed at slightly different times.  For
+// the middle part of a centred approach, raise the command toward a value
+// derived from the existing close/chase speeds.  Once approach reaches 90%,
+// the original speed is returned exactly.
+//
+// After two spatially-consistent detections, also coalesce part of the next
+// forward step into the current one.  The pulse is capped at one configured
+// normal pulse beyond the far limit, and the boost fades continuously to zero
+// before the near-grab zone.
+inline MotionPulsePlan plan_stable_centered_ball_approach(
+    float approach,
+    int stable_detection_count,
+    int chase_speed,
+    int normal_forward_pulse_us,
+    int far_forward_pulse_us,
+    int close_align_speed,
+    const MotionPulsePlan& base)
+{
+    approach = control_clamp01(approach);
+    MotionPulsePlan plan = base;
+
+    const float breakaway_blend =
+        control_clamp01((0.90f - approach) / 0.30f);
+    const int breakaway_speed = (chase_speed + close_align_speed) / 2;
+    if (plan.left_speed < breakaway_speed) {
+        const int raised_speed = plan.left_speed + static_cast<int>(
+            (breakaway_speed - plan.left_speed) * breakaway_blend);
+        plan.left_speed = raised_speed;
+        plan.right_speed = raised_speed;
+    }
+
+    if (stable_detection_count >= 2 && approach < 0.90f) {
+        const float distance_blend =
+            control_clamp01((0.90f - approach) / 0.90f);
+        const float stability_blend =
+            control_clamp01((stable_detection_count - 1) / 2.0f);
+        const float pulse_scale =
+            1.0f + 0.65f * distance_blend * stability_blend;
+        const int coalesced_limit =
+            std::max(base.pulse_us,
+                     std::max(far_forward_pulse_us, normal_forward_pulse_us) +
+                         normal_forward_pulse_us);
+        plan.pulse_us = std::min(
+            coalesced_limit,
+            static_cast<int>(base.pulse_us * pulse_scale));
+    }
+    return plan;
+}
+
 // When a far target is only moderately off-centre, keep both wheels moving
 // forward and slow the inside wheel. Large errors still use the existing
 // in-place turn, and approach >= 40% returns to the old conservative path.
@@ -94,6 +144,16 @@ inline MotionPulsePlan plan_bucket_approach(
     const int pulse_us = near_pulse_us + static_cast<int>(
         (std::max(near_pulse_us, far_pulse_us) - near_pulse_us) * far_blend);
     return MotionPulsePlan{speed, speed, pulse_us};
+}
+
+// Search begins with the configured, already-tested step.  Repeated misses
+// expand the angular step by 20% and then 40%, rather than increasing wheel
+// speed.  This avoids adding wheel slip while reducing the number of slow NPU
+// cycles needed for a full sweep.
+inline int plan_progressive_search_pulse(int base_pulse_us, int search_step)
+{
+    const int expansion_step = std::max(0, std::min(2, search_step - 1));
+    return base_pulse_us + base_pulse_us * expansion_step / 5;
 }
 
 #endif // CONTROL_PULSE_POLICY_HPP
