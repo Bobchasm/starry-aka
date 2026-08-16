@@ -149,7 +149,8 @@ static int   BALL_MEMORY_TTL_FRAMES         = 18;
 static int   CAMERA_RECOVER_TIMEOUT_THRESHOLD = 8;
 static int   CAMERA_RECOVER_DECODE_THRESHOLD  = 10;
 static int   CAMERA_RECOVER_COOLDOWN_FRAMES   = 45;
-static int   CAMERA_RECOVER_SLEEP_US          = 180 * 1000;
+static int   CAMERA_RECOVER_SLEEP_US          = 320 * 1000;
+static int   CAMERA_RECOVER_DISCARD_FRAMES    = 6;
 static int   DELIVERY_SEARCH_FLIP_INTERVAL    = 3;
 
 // 历史中距离弧线参数。
@@ -369,6 +370,7 @@ static bool set_config_value(const std::string& key, const std::string& value, i
     SET_INT_PARAM(CAMERA_RECOVER_DECODE_THRESHOLD)
     SET_INT_PARAM(CAMERA_RECOVER_COOLDOWN_FRAMES)
     SET_INT_PARAM(CAMERA_RECOVER_SLEEP_US)
+    SET_INT_PARAM(CAMERA_RECOVER_DISCARD_FRAMES)
     SET_INT_PARAM(DELIVERY_SEARCH_FLIP_INTERVAL)
     SET_INT_PARAM(TURN_SPEED)
     SET_FLOAT_PARAM(K_TURN_PULSE)
@@ -994,7 +996,8 @@ static bool reopen_camera_stream(UvcCapture& capture,
         LOGE("[CAMERA] failed to reopen UVC device %d", uvc_index);
         return false;
     }
-    capture.discardMotionFrames(2);
+    capture.discardMotionFrames(
+        static_cast<unsigned int>(CAMERA_RECOVER_DISCARD_FRAMES));
     return true;
 }
 

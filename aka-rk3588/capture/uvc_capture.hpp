@@ -59,6 +59,7 @@ private:
     // Called by libuvc from its internal thread
     static void frame_cb(uvc_frame_t* frame, void* ptr);
     void on_frame(uvc_frame_t* frame);
+    void reset_frame_state_locked();
 
     uvc_context_t*       ctx_  = nullptr;
     uvc_device_handle_t* devh_ = nullptr;
