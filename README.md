@@ -48,17 +48,16 @@
 
 | 材料 | 路径 |
 | --- | --- |
-| 决赛 PPT | `TODO` |
-| 决赛技术文档 | `report/final/` |
-| 决赛演示视频 | `TODO` |
-| 决赛 AI 使用报告 | `TODO` |
+| 决赛 PPT | `submit/决赛ppt.pptx` |
+| 决赛技术文档 | `submit/决赛技术报告.pdf` |
+| 决赛演示视频 | `submit/决赛演示视频.mp4` |
+| 决赛 AI 使用报告 | `submit/AI使用报告.pdf` |
 
 ### 4. 仓库结构
 
 ```text
 project3136859-381631/
 ├── aka-rk3588/   # 机器人用户程序
-├── data/         # 数据暂存
 ├── docs/         # 文档
 ├── report/       # 技术报告Latex工程
 ├── scripts/      # 辅助脚本
@@ -130,6 +129,7 @@ rustup target add aarch64-unknown-none-softfloat
 ├── starryos/               # 待部署的 StarryOS 产物暂存目录
 │   ├── starryos.bin
 │   └── orangepi-5-plus.dtb
+├── yolov8/  
 └── scripts/                # 板端辅助脚本
 
 /boot/
