@@ -1716,6 +1716,18 @@ int main(int argc, char** argv)
             continue;
         }
 
+        // Camera-only warmup frames do not need JPEG decode or RKNN inference:
+        // their results are deliberately discarded before control is enabled.
+        // Keep the final warmup frame on the normal perception path so it still
+        // warms the decoder/NPU once before the first actionable frame.
+        if (STARTUP_WARMUP_FRAMES > 1 &&
+            frame_idx < STARTUP_WARMUP_FRAMES) {
+            motor.standby();
+            LOGD("[WARMUP] frame %d/%d: camera settling; skip decode/inference",
+                 frame_idx, STARTUP_WARMUP_FRAMES);
+            continue;
+        }
+
         // 2. Decode MJPEG → RGB letterboxed to model input, capture letterbox params
         int lb_pad_x = 0, lb_pad_y = 0;
         float lb_scale = 1.0f;
@@ -1768,13 +1780,13 @@ int main(int argc, char** argv)
             LOGW("[Frame %d] inference failed", frame_idx);
         }
 
-        // Let UVC auto-exposure and RKNN/camera buffers settle before any motor
-        // command is allowed. Without this guard, the first few low-confidence
-        // frames can trigger the no-ball branch and rotate the robot away from a
-        // ball that is already in front of the camera.
+        // The final warmup frame runs the complete perception path once, but its
+        // result still cannot move the chassis. Earlier warmup frames were
+        // consumed above without unnecessary decode/inference work.
         if (frame_idx <= STARTUP_WARMUP_FRAMES) {
             motor.standby();
-            LOGD("[WARMUP] frame %d/%d: motors held", frame_idx, STARTUP_WARMUP_FRAMES);
+            LOGD("[WARMUP] frame %d/%d: perception warmup; motors held",
+                 frame_idx, STARTUP_WARMUP_FRAMES);
             continue;
         }
 
@@ -2039,17 +2051,21 @@ int main(int argc, char** argv)
                     robot.no_bucket_count = 0;
                     robot.search_step_count = 0;
                     reset_target_continuity(robot.target_continuity);
-                    // For a failed pick, the arm-return and recovery pause
-                    // provide a safe reacquisition window.  For a successful
-                    // pick, the same pause clears the arm/ball occlusion before
-                    // the HSV bucket search begins.
+                    // A successful pick already discarded every frame cached
+                    // during arm motion.  The next loop iteration blocks in
+                    // getFrame() until a fresh post-arm frame arrives, so an
+                    // additional fixed pause only delays bucket acquisition.
+                    // Keep the recovery pause after a failed pick, where the
+                    // arm may have stopped at an intermediate pose.
                     robot.no_ball_count = LOST_HOLD_FRAMES;
                     observation.state_after = status_name(robot.status);
                     live_trace.run_stop(motor, observation,
                                         pick_ok ? "pick_to_bucket_hold" : "recover_hold");
                     LOGI("[TASK] pick %s; next state=%s",
                          pick_ok ? "accepted" : "failed", status_name(robot.status));
-                    usleep(POST_GRAB_PAUSE_US);
+                    if (!pick_ok && POST_GRAB_PAUSE_US > 0) {
+                        usleep(POST_GRAB_PAUSE_US);
+                    }
                 }
 
             } else if (distance_ready && !action_confident) {
