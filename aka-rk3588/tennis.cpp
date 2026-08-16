@@ -1613,6 +1613,7 @@ int main(int argc, char** argv)
     uint8_t* mjpeg_buf = static_cast<uint8_t*>(malloc(MJPEG_BUF));
     uint8_t* rgb_buf   = static_cast<uint8_t*>(malloc(model_w * model_h * 3));
     if (!mjpeg_buf || !rgb_buf) { LOGE("OOM"); return 1; }
+    MjpegDecoder mjpeg_decoder;
 
     // ── State machine ─────────────────────────────────────────────────────────
     RobotState robot;
@@ -1620,6 +1621,8 @@ int main(int argc, char** argv)
     int frame_idx   = 0;
     long total_us   = 0;
     int  frame_cnt  = 0;
+    std::vector<detection> dets;
+    dets.reserve(32);
     int64_t last_trace_frame_start_us = -1;
     uint64_t consumed_motion_generation = live_trace.motion_generation();
 
@@ -1681,8 +1684,10 @@ int main(int argc, char** argv)
         const int64_t decode_start_us = live_trace.enabled()
                                             ? perf::monotonic_us()
                                             : -1;
-        if (decode_mjpeg_letterbox(mjpeg_buf, jpeg_len, rgb_buf, model_w, model_h,
-                                   &lb_pad_x, &lb_pad_y, &lb_scale) != 0) {
+        if (mjpeg_decoder.decodeLetterbox(mjpeg_buf, jpeg_len,
+                                          rgb_buf, model_w, model_h,
+                                          &lb_pad_x, &lb_pad_y,
+                                          &lb_scale) != 0) {
             if (decode_start_us >= 0) {
                 observation.decode_preprocess_us =
                     perf::monotonic_us() - decode_start_us;
@@ -1699,7 +1704,7 @@ int main(int argc, char** argv)
         // to the HSV bucket detector below; tennis.rknn only knows balls, so
         // running it during delivery would be both misleading and needless
         // NPU work.
-        std::vector<detection> dets;
+        dets.clear();
         int detect_result = 0;
         if (!robot.carrying_ball) {
             detect_result = detect_run(

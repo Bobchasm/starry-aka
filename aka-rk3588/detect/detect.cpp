@@ -271,11 +271,12 @@ int detect_run(rknn_app_context_t* ctx,
 
     // 5. Filter + undo letterbox
     std::vector<detection> cands;
+    cands.reserve(64);
     auto parse_candidates = [&](auto read_value) {
         for (int j = 0; j < N; j++) {
             const int conf_index = layout_5N ? 4 * N + j : j * F + 4;
             const float conf = read_value(conf_index);
-            if (conf > max_conf) max_conf = conf;
+            if (verbose && conf > max_conf) max_conf = conf;
             if (!(conf >= conf_thresh)) continue;
 
             float cx, cy, w, h;

@@ -190,6 +190,7 @@ bool parse_options(int argc, char** argv, BenchOptions* options)
 }
 
 bool prepare_image(const char* image_path, int model_w, int model_h,
+                   MjpegDecoder* decoder,
                    std::vector<uint8_t>* jpeg_buf,
                    std::vector<uint8_t>* rgb_model,
                    int* pad_x, int* pad_y, float* scale,
@@ -202,9 +203,9 @@ bool prepare_image(const char* image_path, int model_w, int model_h,
     }
     int64_t t1 = perf::monotonic_us();
 
-    if (decode_mjpeg_letterbox(jpeg_buf->data(), jpeg_buf->size(),
-                               rgb_model->data(), model_w, model_h,
-                               pad_x, pad_y, scale) != 0) {
+    if (decoder->decodeLetterbox(jpeg_buf->data(), jpeg_buf->size(),
+                                 rgb_model->data(), model_w, model_h,
+                                 pad_x, pad_y, scale) != 0) {
         LOGE("Failed to decode JPEG image: %s", image_path);
         return false;
     }
@@ -283,11 +284,13 @@ bool run_image_benchmark(rknn_app_context_t* rknn_ctx,
     const int model_h = rknn_ctx->model_height;
     std::vector<uint8_t> jpeg_buf;
     std::vector<uint8_t> rgb_model((size_t)model_w * model_h * 3);
+    MjpegDecoder decoder;
     int pad_x = 0;
     int pad_y = 0;
     float scale = 1.0f;
 
-    if (!prepare_image(image_path, model_w, model_h, &jpeg_buf, &rgb_model,
+    if (!prepare_image(image_path, model_w, model_h, &decoder,
+                       &jpeg_buf, &rgb_model,
                        &pad_x, &pad_y, &scale, nullptr)) {
         LOGE("Failed to prepare image: %s", image_path);
         return false;
@@ -296,6 +299,8 @@ bool run_image_benchmark(rknn_app_context_t* rknn_ctx,
     const int total_iterations = options.warmup + options.repeat;
     samples->clear();
     samples->reserve(options.repeat);
+    std::vector<detection> dets;
+    dets.reserve(32);
 
     for (int i = 0; i < total_iterations; i++) {
         bool measured = i >= options.warmup;
@@ -304,7 +309,8 @@ bool run_image_benchmark(rknn_app_context_t* rknn_ctx,
 
         int64_t total_start = perf::monotonic_us();
         if (options.mode == BenchMode::EndToEnd) {
-            if (!prepare_image(image_path, model_w, model_h, &jpeg_buf, &rgb_model,
+            if (!prepare_image(image_path, model_w, model_h, &decoder,
+                               &jpeg_buf, &rgb_model,
                                &pad_x, &pad_y, &scale, measured ? &sample : nullptr)) {
                 LOGE("Iteration %d image preparation failed: %s", i + 1, image_path);
                 if (measured) samples->push_back(sample);
@@ -312,7 +318,7 @@ bool run_image_benchmark(rknn_app_context_t* rknn_ctx,
             }
         }
 
-        std::vector<detection> dets;
+        dets.clear();
         perf::DetectStageTiming timing;
         int ret = detect_run(rknn_ctx, rgb_model.data(), model_w, model_h,
                              640, 480, pad_x, pad_y, scale,

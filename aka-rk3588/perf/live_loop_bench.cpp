@@ -706,6 +706,9 @@ int cmd_bench_live(const char* prog,
 
     std::vector<uint8_t> mjpeg_buf(1024 * 1024);
     std::vector<uint8_t> rgb_model((size_t)model_w * model_h * 3);
+    MjpegDecoder mjpeg_decoder;
+    std::vector<detection> dets;
+    dets.reserve(32);
     std::vector<LiveBenchSample> samples;
     samples.reserve((size_t)options.repeat);
     LoopRobotState robot{};
@@ -738,9 +741,10 @@ int cmd_bench_live(const char* prog,
         int pad_y = 0;
         float scale = 1.0f;
         const int64_t dec_t0 = perf::monotonic_us();
-        int dec_ret = decode_mjpeg_letterbox(mjpeg_buf.data(), (size_t)jpeg_len,
-                                             rgb_model.data(), model_w, model_h,
-                                             &pad_x, &pad_y, &scale);
+        int dec_ret = mjpeg_decoder.decodeLetterbox(
+            mjpeg_buf.data(), (size_t)jpeg_len,
+            rgb_model.data(), model_w, model_h,
+            &pad_x, &pad_y, &scale);
         const int64_t dec_t1 = perf::monotonic_us();
         sample.decode_preprocess_us = dec_t1 - dec_t0;
         if (dec_ret != 0) {
@@ -753,7 +757,7 @@ int cmd_bench_live(const char* prog,
             continue;
         }
 
-        std::vector<detection> dets;
+        dets.clear();
         int det_count = detect_run(&rknn_ctx, rgb_model.data(), model_w, model_h,
                                    control.frame_width, control.frame_height,
                                    pad_x, pad_y, scale,
