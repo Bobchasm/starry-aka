@@ -20,6 +20,7 @@
 #include <signal.h>
 #include <termios.h>
 #include <sys/select.h>
+#include <sys/types.h>
 #include <algorithm>
 #include <cerrno>
 #include <cctype>
@@ -151,6 +152,10 @@ static int   CAMERA_RECOVER_DECODE_THRESHOLD  = 10;
 static int   CAMERA_RECOVER_COOLDOWN_FRAMES   = 45;
 static int   CAMERA_RECOVER_SLEEP_US          = 320 * 1000;
 static int   CAMERA_RECOVER_DISCARD_FRAMES    = 6;
+static int   AUTO_REBOOT_ENABLE               = 1;
+static int   AUTO_REBOOT_FAILURE_BUDGET       = 3;
+static int   AUTO_REBOOT_INFER_STREAK_THRESHOLD = 4;
+static int   AUTO_REBOOT_PREPARE_SLEEP_US     = 150 * 1000;
 static int   DELIVERY_SEARCH_FLIP_INTERVAL    = 3;
 
 // 历史中距离弧线参数。
@@ -261,7 +266,7 @@ static int   GRAB_LEFT_TURN_COUNT = 0;
 //                     搜索状态不连续等待慢速 NPU 推理。
 //   NO_BALL_SLEEP_US：搜索动作之间的停顿。
 //   POST_GRAB_PAUSE_US：抓取完成后的停顿。
-static int   STARTUP_WARMUP_FRAMES = 5;
+static int   STARTUP_WARMUP_FRAMES = 2;
 static int   LOST_HOLD_FRAMES = 8;
 static int   NO_BALL_SLEEP_US     = 40 * 1000;
 static int   POST_GRAB_PAUSE_US   = 500 * 1000;
@@ -371,6 +376,10 @@ static bool set_config_value(const std::string& key, const std::string& value, i
     SET_INT_PARAM(CAMERA_RECOVER_COOLDOWN_FRAMES)
     SET_INT_PARAM(CAMERA_RECOVER_SLEEP_US)
     SET_INT_PARAM(CAMERA_RECOVER_DISCARD_FRAMES)
+    SET_INT_PARAM(AUTO_REBOOT_ENABLE)
+    SET_INT_PARAM(AUTO_REBOOT_FAILURE_BUDGET)
+    SET_INT_PARAM(AUTO_REBOOT_INFER_STREAK_THRESHOLD)
+    SET_INT_PARAM(AUTO_REBOOT_PREPARE_SLEEP_US)
     SET_INT_PARAM(DELIVERY_SEARCH_FLIP_INTERVAL)
     SET_INT_PARAM(TURN_SPEED)
     SET_FLOAT_PARAM(K_TURN_PULSE)
@@ -1247,11 +1256,60 @@ static ArmController* g_arm  = nullptr;
 static UvcCapture* g_capture = nullptr;
 static rknn_app_context_t* g_rknn_ctx = nullptr;
 
+struct FailureRecoveryState {
+    int accumulated_failures = 0;
+    int consecutive_infer_failures = 0;
+};
+
 static void cleanup_and_exit() {
     if (g_motor)   g_motor->standby();
     if (g_arm)     g_arm->disconnect();
     if (g_capture) g_capture->close();
     if (g_rknn_ctx) detect_deinit(g_rknn_ctx);
+}
+
+static void write_reboot_reason_file(const char* reason, int frame_idx, int failure_count)
+{
+    FILE* f = fopen("/tmp/tennis-autoreboot.reason", "w");
+    if (!f) return;
+    fprintf(f, "reason=%s\nframe=%d\nfailure_count=%d\n",
+            reason, frame_idx, failure_count);
+    fclose(f);
+}
+
+[[noreturn]] static void trigger_system_reboot(const char* reason,
+                                               int frame_idx,
+                                               int failure_count)
+{
+    LOGE("[AUTO_REBOOT] reason=%s frame=%d failure_count=%d budget=%d",
+         reason, frame_idx, failure_count, AUTO_REBOOT_FAILURE_BUDGET);
+    write_reboot_reason_file(reason, frame_idx, failure_count);
+    cleanup_and_exit();
+    sync();
+    if (AUTO_REBOOT_PREPARE_SLEEP_US > 0) usleep(AUTO_REBOOT_PREPARE_SLEEP_US);
+    execl("/sbin/reboot", "reboot", "-f", static_cast<char*>(nullptr));
+    LOGE("[AUTO_REBOOT] exec /sbin/reboot failed: %s", strerror(errno));
+    execl("/usr/sbin/reboot", "reboot", "-f", static_cast<char*>(nullptr));
+    LOGE("[AUTO_REBOOT] exec /usr/sbin/reboot failed: %s", strerror(errno));
+    system("/sbin/reboot -f");
+    _exit(2);
+}
+
+static void register_failure_event(FailureRecoveryState& failure_state,
+                                   const char* reason,
+                                   int frame_idx)
+{
+    if (!AUTO_REBOOT_ENABLE) return;
+    failure_state.accumulated_failures++;
+    LOGW("[AUTO_REBOOT] failure event %d/%d: %s (frame=%d)",
+         failure_state.accumulated_failures,
+         AUTO_REBOOT_FAILURE_BUDGET,
+         reason,
+         frame_idx);
+    if (AUTO_REBOOT_FAILURE_BUDGET > 0 &&
+        failure_state.accumulated_failures >= AUTO_REBOOT_FAILURE_BUDGET) {
+        trigger_system_reboot(reason, frame_idx, failure_state.accumulated_failures);
+    }
 }
 
 static void signal_handler(int /*sig*/) {
@@ -2017,6 +2075,7 @@ int main(int argc, char** argv)
     int  consecutive_capture_timeouts = 0;
     int  consecutive_decode_failures = 0;
     int  last_camera_recover_frame = -CAMERA_RECOVER_COOLDOWN_FRAMES;
+    FailureRecoveryState failure_state;
     std::vector<detection> dets;
     dets.reserve(32);
     int64_t last_trace_frame_start_us = -1;
@@ -2077,8 +2136,11 @@ int main(int argc, char** argv)
                 if (!reopen_camera_stream(capture, live_trace, motor, uvc_index,
                                           perf_config.perception_sched_priority,
                                           live_trace.enabled(), "capture timeout streak")) {
-                    break;
+                    trigger_system_reboot("camera reopen failed after timeout streak",
+                                          frame_idx,
+                                          failure_state.accumulated_failures + 1);
                 }
+                register_failure_event(failure_state, "capture timeout streak", frame_idx);
                 last_camera_recover_frame = frame_idx;
                 consecutive_capture_timeouts = 0;
                 consecutive_decode_failures = 0;
@@ -2113,8 +2175,11 @@ int main(int argc, char** argv)
                 if (!reopen_camera_stream(capture, live_trace, motor, uvc_index,
                                           perf_config.perception_sched_priority,
                                           live_trace.enabled(), "decode failure streak")) {
-                    break;
+                    trigger_system_reboot("camera reopen failed after decode failure streak",
+                                          frame_idx,
+                                          failure_state.accumulated_failures + 1);
                 }
+                register_failure_event(failure_state, "decode failure streak", frame_idx);
                 last_camera_recover_frame = frame_idx;
                 consecutive_capture_timeouts = 0;
                 consecutive_decode_failures = 0;
@@ -2159,6 +2224,16 @@ int main(int argc, char** argv)
 
         if (detect_result < 0) {
             LOGW("[Frame %d] inference failed", frame_idx);
+            failure_state.consecutive_infer_failures++;
+            if (AUTO_REBOOT_ENABLE &&
+                AUTO_REBOOT_INFER_STREAK_THRESHOLD > 0 &&
+                failure_state.consecutive_infer_failures >=
+                    AUTO_REBOOT_INFER_STREAK_THRESHOLD) {
+                register_failure_event(failure_state, "inference failure streak", frame_idx);
+                failure_state.consecutive_infer_failures = 0;
+            }
+        } else {
+            failure_state.consecutive_infer_failures = 0;
         }
 
         // Let UVC auto-exposure and RKNN/camera buffers settle before any motor
