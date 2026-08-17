@@ -1,5 +1,6 @@
 #include "perf/live_drive_trace.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -26,9 +27,6 @@ int64_t active_time_us(const UartCommandTiming& set,
     return stop.tx_us - set.tx_us;
 }
 
-// Motor SET commands take effect before their ACKs are consumed. Count the
-// requested pulse from the beginning of the drive call so UART wake latency is
-// not unconditionally followed by another full requested sleep interval.
 void sleep_to_pulse_deadline(int64_t action_start_us, int requested_pulse_us)
 {
     const int64_t remaining_us = action_start_us + requested_pulse_us
@@ -60,6 +58,26 @@ void write_command_fields(FILE* file, const UartCommandTiming& timing)
 LiveDriveTrace::LiveDriveTrace(int motor_sched_priority)
     : motor_sched_priority_(motor_sched_priority)
 {
+    if (pthread_mutex_init(&lease_mutex_, nullptr) != 0) {
+        LOGE("[motor-lease] failed to initialize pthread synchronization");
+        stop_requested_ = true;
+        return;
+    }
+    if (pthread_mutex_init(&serial_mutex_, nullptr) != 0) {
+        pthread_mutex_destroy(&lease_mutex_);
+        LOGE("[motor-lease] failed to initialize pthread synchronization");
+        stop_requested_ = true;
+        return;
+    }
+    if (pthread_cond_init(&lease_cond_, nullptr) != 0) {
+        pthread_mutex_destroy(&serial_mutex_);
+        pthread_mutex_destroy(&lease_mutex_);
+        LOGE("[motor-lease] failed to initialize pthread synchronization");
+        stop_requested_ = true;
+        return;
+    }
+    synchronization_ready_ = true;
+
     const char* max_text = getenv("TENNIS_TRACE_MAX_ACTIONS");
     if (max_text && *max_text) {
         errno = 0;
@@ -140,7 +158,135 @@ LiveDriveTrace::LiveDriveTrace(int motor_sched_priority)
 
 LiveDriveTrace::~LiveDriveTrace()
 {
+    shutdown();
     close_file();
+    if (synchronization_ready_) {
+        pthread_cond_destroy(&lease_cond_);
+        pthread_mutex_destroy(&serial_mutex_);
+        pthread_mutex_destroy(&lease_mutex_);
+    }
+}
+
+bool LiveDriveTrace::attach_motor(Motor& motor)
+{
+    if (!synchronization_ready_ || lease_thread_started_) return false;
+    motor_ = &motor;
+    lease_shutdown_ = false;
+    const int rc = pthread_create(&lease_thread_, nullptr,
+                                  &LiveDriveTrace::lease_thread_entry, this);
+    if (rc != 0) {
+        LOGE("[motor-lease] pthread_create failed: rc=%d", rc);
+        motor_ = nullptr;
+        stop_requested_ = true;
+        return false;
+    }
+    lease_thread_started_ = true;
+    LOGI("[motor-lease] watchdog started; clock=monotonic fail_closed=1");
+    return true;
+}
+
+void LiveDriveTrace::shutdown()
+{
+    if (!synchronization_ready_ || !lease_thread_started_) return;
+
+    if (motor_) {
+        LiveDriveObservation observation;
+        observation.state_before = "shutdown";
+        observation.state_after = "shutdown";
+        run_stop(*motor_, observation, "shutdown_stop");
+    }
+
+    pthread_mutex_lock(&lease_mutex_);
+    lease_shutdown_ = true;
+    lease_active_ = false;
+    pthread_cond_broadcast(&lease_cond_);
+    pthread_mutex_unlock(&lease_mutex_);
+    pthread_join(lease_thread_, nullptr);
+    lease_thread_started_ = false;
+    motor_ = nullptr;
+}
+
+bool LiveDriveTrace::continuous_active() const
+{
+    if (!synchronization_ready_) return false;
+    pthread_mutex_t* mutex = const_cast<pthread_mutex_t*>(&lease_mutex_);
+    pthread_mutex_lock(mutex);
+    const bool active = lease_active_;
+    pthread_mutex_unlock(mutex);
+    return active;
+}
+
+void* LiveDriveTrace::lease_thread_entry(void* arg)
+{
+    static_cast<LiveDriveTrace*>(arg)->lease_thread_main();
+    return nullptr;
+}
+
+void LiveDriveTrace::lease_thread_main()
+{
+    pthread_mutex_lock(&lease_mutex_);
+    while (!lease_shutdown_) {
+        while (!lease_shutdown_ && !lease_active_) {
+            pthread_cond_wait(&lease_cond_, &lease_mutex_);
+        }
+        if (lease_shutdown_) break;
+
+        const int64_t remaining_us = lease_deadline_us_ - perf::monotonic_us();
+        if (remaining_us > 0) {
+            struct timespec wake;
+            clock_gettime(CLOCK_REALTIME, &wake);
+            wake.tv_sec += remaining_us / 1000000;
+            wake.tv_nsec += (remaining_us % 1000000) * 1000;
+            if (wake.tv_nsec >= 1000000000L) {
+                wake.tv_sec++;
+                wake.tv_nsec -= 1000000000L;
+            }
+            pthread_cond_timedwait(&lease_cond_, &lease_mutex_, &wake);
+            continue;
+        }
+
+        const int expired_left = lease_left_command_;
+        const int expired_right = lease_right_command_;
+        lease_active_ = false;
+
+        pthread_mutex_lock(&serial_mutex_);
+        const bool scheduler_ok = enter_motor_scheduler();
+        if (motor_) {
+            motor_->standby();
+            motion_generation_.fetch_add(1);
+            if (!motor_->healthy()) stop_requested_ = true;
+        }
+        if (scheduler_ok) leave_motor_scheduler();
+        pthread_mutex_unlock(&serial_mutex_);
+
+        LOGW("[motor-lease] expired; STOP left=%d right=%d",
+             expired_left, expired_right);
+    }
+    pthread_mutex_unlock(&lease_mutex_);
+}
+
+bool LiveDriveTrace::begin_serial_action(Motor& motor,
+                                         bool* cancelled_continuous)
+{
+    if (!synchronization_ready_ || (motor_ && motor_ != &motor)) {
+        LOGE("[motor-lease] invalid or mismatched Motor instance");
+        stop_requested_ = true;
+        return false;
+    }
+
+    pthread_mutex_lock(&lease_mutex_);
+    const bool was_active = lease_active_;
+    lease_active_ = false;
+    pthread_cond_broadcast(&lease_cond_);
+    pthread_mutex_lock(&serial_mutex_);
+    pthread_mutex_unlock(&lease_mutex_);
+    if (cancelled_continuous) *cancelled_continuous = was_active;
+    return true;
+}
+
+void LiveDriveTrace::end_serial_action()
+{
+    pthread_mutex_unlock(&serial_mutex_);
 }
 
 int64_t LiveDriveTrace::frame_start_us() const
@@ -179,12 +325,25 @@ void LiveDriveTrace::run_pulse(Motor& motor,
                                int requested_pulse_us)
 {
     if (stop_requested_) {
+        bool cancelled_continuous = false;
+        if (begin_serial_action(motor, &cancelled_continuous)) {
+            motor.standby();
+            end_serial_action();
+            if (cancelled_continuous) motion_generation_.fetch_add(1);
+        }
+        return;
+    }
+
+    bool cancelled_continuous = false;
+    if (!begin_serial_action(motor, &cancelled_continuous)) {
         motor.standby();
         return;
     }
 
     if (!enter_motor_scheduler()) {
         motor.standby();
+        end_serial_action();
+        if (cancelled_continuous) motion_generation_.fetch_add(1);
         return;
     }
 
@@ -193,12 +352,13 @@ void LiveDriveTrace::run_pulse(Motor& motor,
         motor.drive(left_command, right_command);
         sleep_to_pulse_deadline(action_start_us, requested_pulse_us);
         motor.standby();
-        motion_generation_++;
+        motion_generation_.fetch_add(1);
         if (!motor.healthy()) {
             LOGE("[motor] STOP failed; stopping live drive");
             stop_requested_ = true;
         }
         leave_motor_scheduler();
+        end_serial_action();
         return;
     }
 
@@ -210,10 +370,11 @@ void LiveDriveTrace::run_pulse(Motor& motor,
     sleep_to_pulse_deadline(action_start_us, requested_pulse_us);
     int64_t sleep_end_us = perf::monotonic_us();
     motor.standby();
-    motion_generation_++;
+    motion_generation_.fetch_add(1);
     int64_t action_end_us = perf::monotonic_us();
     MotorIoTrace io = motor.end_io_trace();
     leave_motor_scheduler();
+    end_serial_action();
 
     if (!motor.healthy()) {
         LOGE("[motor] STOP failed; stopping live drive");
@@ -228,17 +389,135 @@ void LiveDriveTrace::run_pulse(Motor& motor,
               action_start_us, action_end_us, io);
 }
 
+void LiveDriveTrace::run_continuous(Motor& motor,
+                                    const LiveDriveObservation& observation,
+                                    const char* action,
+                                    int left_command,
+                                    int right_command,
+                                    int lease_us)
+{
+    if (stop_requested_ || lease_us <= 0) {
+        run_stop(motor, observation, "continuous_invalid_stop");
+        return;
+    }
+    if (!synchronization_ready_ || (motor_ && motor_ != &motor)) {
+        LOGE("[motor-lease] cannot submit continuous command");
+        stop_requested_ = true;
+        motor.standby();
+        return;
+    }
+
+    pthread_mutex_lock(&lease_mutex_);
+    pthread_mutex_lock(&serial_mutex_);
+    if (lease_shutdown_) {
+        pthread_mutex_unlock(&serial_mutex_);
+        pthread_mutex_unlock(&lease_mutex_);
+        stop_requested_ = true;
+        return;
+    }
+
+    const bool replaced_active_lease = lease_active_;
+    if (!enter_motor_scheduler()) {
+        lease_active_ = false;
+        pthread_cond_broadcast(&lease_cond_);
+        motor.standby();
+        if (replaced_active_lease) motion_generation_.fetch_add(1);
+        pthread_mutex_unlock(&serial_mutex_);
+        pthread_mutex_unlock(&lease_mutex_);
+        return;
+    }
+
+    if (enabled()) motor.begin_io_trace();
+    const int64_t action_start_us = perf::monotonic_us();
+    motor.drive(left_command, right_command);
+    int64_t action_end_us = perf::monotonic_us();
+
+    if (motor.healthy()) {
+        lease_left_command_ = left_command;
+        lease_right_command_ = right_command;
+        lease_deadline_us_ = action_start_us + lease_us;
+        lease_active_ = lease_deadline_us_ > action_end_us;
+        if (!lease_active_) {
+            motor.standby();
+            motion_generation_.fetch_add(1);
+            action_end_us = perf::monotonic_us();
+            LOGW("[motor-lease] SET completed after its lease; STOP applied");
+        }
+    } else {
+        lease_active_ = false;
+        stop_requested_ = true;
+        motion_generation_.fetch_add(1);
+    }
+    pthread_cond_broadcast(&lease_cond_);
+
+    MotorIoTrace io = enabled() ? motor.end_io_trace() : MotorIoTrace{};
+    if (!motor.healthy()) stop_requested_ = true;
+
+    leave_motor_scheduler();
+    pthread_mutex_unlock(&serial_mutex_);
+    pthread_mutex_unlock(&lease_mutex_);
+
+    if (enabled()) {
+        write_row(observation, action, left_command, right_command,
+                  lease_us, action_end_us - action_start_us,
+                  0, 0, action_start_us, action_end_us, io);
+    }
+}
+
+void LiveDriveTrace::run_brake_settle(
+    Motor& motor,
+    const LiveDriveObservation& observation,
+    const char* action,
+    int settle_us)
+{
+    settle_us = std::max(0, std::min(500000, settle_us));
+    if (!begin_serial_action(motor, nullptr)) {
+        motor.brake();
+        return;
+    }
+
+    const bool scheduler_ok = enter_motor_scheduler();
+    if (enabled()) motor.begin_io_trace();
+    const int64_t action_start_us = perf::monotonic_us();
+    motor.brake();
+    const int64_t brake_return_us = perf::monotonic_us();
+    sleep_to_pulse_deadline(brake_return_us, settle_us);
+    const int64_t sleep_end_us = perf::monotonic_us();
+    motor.standby();
+    const int64_t action_end_us = perf::monotonic_us();
+    const MotorIoTrace io = enabled() ? motor.end_io_trace() : MotorIoTrace{};
+    motion_generation_.fetch_add(1);
+
+    if (!motor.healthy()) {
+        LOGE("[motor] BRAKE/STOP failed; stopping live drive");
+        stop_requested_ = true;
+    }
+    if (scheduler_ok) leave_motor_scheduler();
+    end_serial_action();
+
+    if (enabled()) {
+        write_row(observation, action, 0, 0, settle_us,
+                  brake_return_us - action_start_us,
+                  sleep_end_us - brake_return_us,
+                  action_end_us - sleep_end_us,
+                  action_start_us, action_end_us, io);
+    }
+}
+
 void LiveDriveTrace::run_stop(Motor& motor,
                               const LiveDriveObservation& observation,
                               const char* action)
 {
-    if (stop_requested_) {
+    bool cancelled_continuous = false;
+    if (!begin_serial_action(motor, &cancelled_continuous)) {
         motor.standby();
         return;
     }
 
     if (!enter_motor_scheduler()) {
         motor.standby();
+        end_serial_action();
+        if (cancelled_continuous) motion_generation_.fetch_add(1);
         return;
     }
 
@@ -249,6 +528,8 @@ void LiveDriveTrace::run_stop(Motor& motor,
             stop_requested_ = true;
         }
         leave_motor_scheduler();
+        end_serial_action();
+        if (cancelled_continuous) motion_generation_.fetch_add(1);
         return;
     }
 
@@ -258,6 +539,9 @@ void LiveDriveTrace::run_stop(Motor& motor,
     int64_t action_end_us = perf::monotonic_us();
     MotorIoTrace io = motor.end_io_trace();
     leave_motor_scheduler();
+    end_serial_action();
+
+    if (cancelled_continuous) motion_generation_.fetch_add(1);
 
     if (!motor.healthy()) {
         LOGE("[motor] STOP failed; stopping live drive");
@@ -341,13 +625,13 @@ void LiveDriveTrace::write_row(const LiveDriveObservation& observation,
             right_command,
             requested_pulse_us,
             static_cast<long long>(drive_call_us),
-            static_cast<long long>(io.set_m1.roundtrip_us),
-            static_cast<long long>(io.set_m2.roundtrip_us),
+            static_cast<long long>(io.set_m1.complete_us - io.set_m1.tx_us),
+            static_cast<long long>(io.set_m2.complete_us - io.set_m2.tx_us),
             static_cast<long long>(actual_sleep_us),
             static_cast<long long>(pulse_overshoot_us),
             static_cast<long long>(stop_call_us),
-            static_cast<long long>(io.stop_m1.roundtrip_us),
-            static_cast<long long>(io.stop_m2.roundtrip_us),
+            static_cast<long long>(io.stop_m1.complete_us - io.stop_m1.tx_us),
+            static_cast<long long>(io.stop_m2.complete_us - io.stop_m2.tx_us),
             static_cast<long long>(m1_active_us),
             static_cast<long long>(m2_active_us),
             io.set_m1.ack_ok ? 1 : 0,
@@ -365,28 +649,27 @@ void LiveDriveTrace::write_row(const LiveDriveObservation& observation,
     fputc('\n', file_);
 
     rows_since_flush_++;
-    if (rows_since_flush_ >= 10) {
+    if (rows_since_flush_ >= 16) {
         fflush(file_);
         rows_since_flush_ = 0;
     }
 
     if (max_actions_ > 0 && action_id_ >= max_actions_) {
+        fflush(file_);
+        close_file();
+        LOGI("[live-trace] reached TENNIS_TRACE_MAX_ACTIONS=%lld", max_actions_);
         if (stop_after_max_) {
             stop_requested_ = true;
-            LOGI("[live-trace] reached TENNIS_TRACE_MAX_ACTIONS=%lld; robot stopped, exiting main loop",
-                 max_actions_);
-        } else {
-            LOGI("[live-trace] reached TENNIS_TRACE_MAX_ACTIONS=%lld; tracing disabled",
-                 max_actions_);
+            LOGI("[live-trace] stop requested after reaching action limit");
         }
-        close_file();
     }
 }
 
 void LiveDriveTrace::close_file()
 {
-    if (!file_) return;
-    fflush(file_);
-    fclose(file_);
-    file_ = nullptr;
+    if (file_) {
+        fflush(file_);
+        fclose(file_);
+        file_ = nullptr;
+    }
 }

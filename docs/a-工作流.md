@@ -1,3 +1,4 @@
+
 mmc dev 1
 fatload mmc 1:1 0x00400000 /starry/starryos.bin
 fatload mmc 1:1 0x48000000 /starry/orangepi-5-plus.dtb
@@ -400,6 +401,13 @@ fdt set /chosen bootargs "root=PARTUUID=233269ee-a06f-0546-b0f1-f08acb91228f roo
 fdt set /chosen stdout-path "serial2:1500000n8"
 fdt print /chosen bootargs
 booti 0x00400000 - 0x48000000
+//测试全流程
+cd /home/orangepi/starry/app
+
+env LD_LIBRARY_PATH="$PWD/runtime_lib" \
+  TENNIS_PERF_MODE=aggressive \
+  TENNIS_NPU_CORES=auto \
+  ./tennis tennis.rknn /dev/ttyS6 0 /dev/ttyS3
 ```
 
 同样，这里写死的是 **2026-08-03** 这次 Linux 重烧后的实际值 `233269ee-a06f-0546-b0f1-f08acb91228f`。后续如果再次重烧 Linux，需要重新确认，不要长期假定它固定不变。

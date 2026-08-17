@@ -20,6 +20,7 @@
 #include <signal.h>
 #include <termios.h>
 #include <sys/select.h>
+#include <sys/types.h>
 #include <algorithm>
 #include <cerrno>
 #include <cctype>
@@ -36,6 +37,8 @@
 #include "arm/zp10s_arm_driver.hpp"
 #include "capture/image_decode.hpp"
 #include "capture/uvc_capture.hpp"
+#include "control/pulse_policy.hpp"
+#include "control/target_policy.hpp"
 #include "detect/detect.hpp"
 #include "perf/bench_image.hpp"
 #include "perf/hardware_bench.hpp"
@@ -107,8 +110,8 @@ static float TRACK_MIN_AREA       = 0.01f;
 
 // 横向对准阈值，单位是像素。
 //   TRACK_CENTER_MARGIN：追球时认为“已经够正，可以直接往前走”的范围。
-//   TRACK_SOFT_MARGIN：中距离柔和转向范围。落在这个范围内时，不原地拧头，
-//     而是边向前边走弧线，尽量避免把球甩出视野。
+//   TRACK_SOFT_MARGIN：中距离方向修正范围。落在这个范围内时，优先用较柔和的
+//     短转脉冲把方向摆正，再继续前进。
 //   GRAB_CENTER_MARGIN：抓取前允许的横向误差，越大越容易触发抓取，但可能抓偏。
 //   车追球时左右抖动：调大 TRACK_CENTER_MARGIN 或调低中距离弧线修正强度。
 //   车不太会朝球修正：调小 TRACK_CENTER_MARGIN 或增大 TRACK_SOFT_MARGIN。
@@ -123,14 +126,41 @@ static int   GRAB_CENTER_MARGIN   = 80;
 //   车追不上球或地面摩擦大不动：提高 CHASE_SPEED。
 static int   CHASE_SPEED          = 44;
 static int   FORWARD_PULSE_US     = 95 * 1000;
+static int   FAR_FORWARD_PULSE_US = 150 * 1000;
 
-// 中距离弧线追踪。
-//   当球没有正好在中心、但也没偏得离谱时，不原地转，而是走一小段弧线。
-//   TRACK_STEER_KP：offset 换算成左右轮速度差的比例。
-//   TRACK_STEER_MIN：一旦进入弧线追踪，至少给多少左右轮速度差，避免“看起来在转其实没动”。
-//   TRACK_STEER_MAX：上限，防止弧线转向又变成猛甩。
-//   调整太慢：提高 TRACK_STEER_KP 或 TRACK_STEER_MAX。
-//   调整太猛/还是容易把球甩丢：降低 TRACK_STEER_KP 或 TRACK_STEER_MAX。
+// 远距离混合追踪。
+//   目标较远时，不再每帧都“短冲一下再停”，而是下发带租约的连续速度命令，
+//   让底盘丝滑靠近；一旦接近抓取区域边界，立即刹停并切回当前已验证稳定的
+//   近距离脉冲微调/抓取逻辑。
+static int   HYBRID_TRACK_ENABLE            = 1;
+static int   TRACK_CONTINUOUS_LEASE_US      = 280 * 1000;
+static int   TRACK_CONTINUOUS_MAX_SPEED     = 22;
+static int   TRACK_CONTINUOUS_MIN_SPEED     = 14;
+static float TRACK_CONTINUOUS_SLOW_AREA     = 0.025f;
+static int   TRACK_CONTINUOUS_SLOW_BOTTOM_Y = 220;
+static float TRACK_CONTINUOUS_DECEL_EXPONENT = 0.55f;
+static int   TRACK_CONTINUOUS_MAX_OFFSET    = 120;
+static float TRACK_CONTINUOUS_STOP_AREA     = 0.13f;
+static int   TRACK_CONTINUOUS_STOP_BOTTOM_Y = 320;
+static int   TRACK_BRAKE_SETTLE_US          = 120 * 1000;
+static int   TRACK_BRAKE_DISCARD_FRAMES     = 3;
+static int   BALL_MEMORY_ENABLE             = 1;
+static int   BALL_MEMORY_OFFSET_DEADZONE    = 24;
+static int   BALL_MEMORY_TTL_FRAMES         = 18;
+static int   CAMERA_RECOVER_TIMEOUT_THRESHOLD = 8;
+static int   CAMERA_RECOVER_DECODE_THRESHOLD  = 10;
+static int   CAMERA_RECOVER_COOLDOWN_FRAMES   = 45;
+static int   CAMERA_RECOVER_SLEEP_US          = 320 * 1000;
+static int   CAMERA_RECOVER_DISCARD_FRAMES    = 6;
+static int   AUTO_REBOOT_ENABLE               = 1;
+static int   AUTO_REBOOT_FAILURE_BUDGET       = 3;
+static int   AUTO_REBOOT_INFER_STREAK_THRESHOLD = 4;
+static int   AUTO_REBOOT_PREPARE_SLEEP_US     = 150 * 1000;
+static int   DELIVERY_SEARCH_FLIP_INTERVAL    = 3;
+
+// 历史中距离弧线参数。
+//   当前分支为了降低“边拐边冲”导致的偏转，把中距离追踪改回先校准方向再前进；
+//   这些参数继续保留在配置里，便于后续做对照实验或回退验证。
 static float TRACK_STEER_KP       = 0.16f;
 static int   TRACK_STEER_MIN      = 7;
 static int   TRACK_STEER_MAX      = 24;
@@ -139,10 +169,10 @@ static int   TRACK_STEER_MAX      = 24;
 //   TURN_SPEED: in-place turn speed.
 //   K_TURN_PULSE: area_ratio -> turn pulse scale.
 //   TURN_PULSE_MIN/MAX: clamp each turn pulse.
-static int   TURN_SPEED           = 28;
+static int   TURN_SPEED           = 40;
 static float K_TURN_PULSE         = 260.0f;
-static int   TURN_PULSE_MIN       = 35 * 1000;
-static int   TURN_PULSE_MAX       = 85 * 1000;
+static int   TURN_PULSE_MIN       = 54 * 1000;
+static int   TURN_PULSE_MAX       = 110 * 1000;
 
 // 没看到球时的搜索动作。
 //   SEARCH_SPEED：搜索旋转速度。
@@ -150,20 +180,25 @@ static int   TURN_PULSE_MAX       = 85 * 1000;
 //   没球时转太大：降低 SEARCH_SPEED 或 SEARCH_PULSE_US。
 //   找球太慢：确认静止画面识别稳定后，再小幅提高 SEARCH_SPEED 或 SEARCH_PULSE_US。
 //   每个搜索脉冲结束后都会停车并取新帧；检测到球后立即回到闭环微调。
-static int   SEARCH_SPEED         = 28;
-static int   SEARCH_PULSE_US      = 90 * 1000;
+static int   SEARCH_SPEED         = 36;
+static int   SEARCH_PULSE_US      = 145 * 1000;
 
 // 近距离抓取前的微调。
 //   球已经接近抓取距离，但 cx 还没落入 GRAB_CENTER_MARGIN 时，会短促原地微调。
 //   抓取前左右扭太厉害：降低 CLOSE_ALIGN_SPEED 或 CLOSE_ALIGN_PULSE_US。
 //   抓取前对不准：适当提高 CLOSE_ALIGN_PULSE_US，或调 CAMERA_TO_GRIPPER_OFFSET_PX。
-static int   CLOSE_ALIGN_SPEED    = 14;
-static int   CLOSE_ALIGN_PULSE_US = 38 * 1000;
+static int   CLOSE_ALIGN_SPEED    = 16;
+static int   CLOSE_ALIGN_PULSE_US = 44 * 1000;
 
 // 抓取确认帧数。
 //   太容易误抓：提高这个值。
 //   反应太慢：降低这个值。
 static int   GRAB_CONFIRM_THRESHOLD = 2;
+static int   FINAL_ALIGN_ENABLE      = 1;
+static int   FINAL_ALIGN_MARGIN_PX   = 18;
+static int   FINAL_ALIGN_SPEED       = 16;
+static int   FINAL_ALIGN_PULSE_US    = 36 * 1000;
+static int   FINAL_ALIGN_MAX_ATTEMPTS = 1;
 
 // 后退保护参数。
 //   当前主流程不会在抓取前主动后退，避免前进/后退振荡。
@@ -188,12 +223,26 @@ static int   BUCKET_TARGET_SIZE        = 330;
 static int   BUCKET_SIZE_TOLERANCE     = 45;
 static int   BUCKET_CENTER_MARGIN      = 85;
 static int   BUCKET_CONFIRM_THRESHOLD  = 4;
-static int   BUCKET_SEARCH_SPEED       = 24;
-static int   BUCKET_SEARCH_PULSE_US    = 80 * 1000;
-static int   BUCKET_ALIGN_SPEED        = 20;
-static int   BUCKET_ALIGN_PULSE_US     = 50 * 1000;
+static int   BUCKET_SEARCH_SPEED       = 34;
+static int   BUCKET_SEARCH_PULSE_US    = 110 * 1000;
+static int   BUCKET_SEARCH_CONTINUOUS_ENABLE = 0;
+static int   BUCKET_SEARCH_CONTINUOUS_SPEED  = 14;
+static int   BUCKET_SEARCH_LEASE_US          = 240 * 1000;
+static int   BUCKET_ALIGN_SPEED        = 36;
+static int   BUCKET_ALIGN_PULSE_US     = 86 * 1000;
 static int   BUCKET_APPROACH_SPEED     = 30;
-static int   BUCKET_APPROACH_PULSE_US  = 80 * 1000;
+static int   BUCKET_APPROACH_PULSE_US  = 90 * 1000;
+static int   BUCKET_NEAR_APPROACH_SPEED    = 20;
+static int   BUCKET_NEAR_APPROACH_PULSE_US = 50 * 1000;
+static int   BUCKET_APPROACH_CONTINUOUS_ENABLE = 1;
+static int   BUCKET_APPROACH_CONTINUOUS_CENTER_MARGIN = 60;
+static int   BUCKET_APPROACH_CONTINUOUS_MAX_SPEED = 24;
+static int   BUCKET_APPROACH_CONTINUOUS_MIN_SPEED = 14;
+static int   BUCKET_APPROACH_CONTINUOUS_NEAR_BAND = 45;
+static int   BUCKET_APPROACH_LEASE_US = 240 * 1000;
+static int   BUCKET_MEMORY_ENABLE           = 1;
+static int   BUCKET_MEMORY_OFFSET_DEADZONE  = 30;
+static int   BUCKET_MEMORY_TTL_FRAMES       = 24;
 // Once a red bucket has passed the normal centred, size-stable delivery
 // confirmation, its bounding-box size no longer provides a reliable final
 // distance estimate. Use one bounded, calibrated nudge before opening the
@@ -213,9 +262,11 @@ static int   GRAB_LEFT_TURN_COUNT = 0;
 
 // 启动和抓取后的节奏控制。
 //   STARTUP_WARMUP_FRAMES：启动前多少帧只推理不动，等曝光和缓冲稳定。
+//   LOST_HOLD_FRAMES：大于 0 时，追踪中丢球会保留一张静止新帧复核；
+//                     搜索状态不连续等待慢速 NPU 推理。
 //   NO_BALL_SLEEP_US：搜索动作之间的停顿。
 //   POST_GRAB_PAUSE_US：抓取完成后的停顿。
-static int   STARTUP_WARMUP_FRAMES = 5;
+static int   STARTUP_WARMUP_FRAMES = 2;
 static int   LOST_HOLD_FRAMES = 8;
 static int   NO_BALL_SLEEP_US     = 40 * 1000;
 static int   POST_GRAB_PAUSE_US   = 500 * 1000;
@@ -301,9 +352,35 @@ static bool set_config_value(const std::string& key, const std::string& value, i
     SET_INT_PARAM(GRAB_CENTER_MARGIN)
     SET_INT_PARAM(CHASE_SPEED)
     SET_INT_PARAM(FORWARD_PULSE_US)
+    SET_INT_PARAM(FAR_FORWARD_PULSE_US)
     SET_FLOAT_PARAM(TRACK_STEER_KP)
     SET_INT_PARAM(TRACK_STEER_MIN)
     SET_INT_PARAM(TRACK_STEER_MAX)
+    SET_INT_PARAM(HYBRID_TRACK_ENABLE)
+    SET_INT_PARAM(TRACK_CONTINUOUS_LEASE_US)
+    SET_INT_PARAM(TRACK_CONTINUOUS_MAX_SPEED)
+    SET_INT_PARAM(TRACK_CONTINUOUS_MIN_SPEED)
+    SET_FLOAT_PARAM(TRACK_CONTINUOUS_SLOW_AREA)
+    SET_INT_PARAM(TRACK_CONTINUOUS_SLOW_BOTTOM_Y)
+    SET_FLOAT_PARAM(TRACK_CONTINUOUS_DECEL_EXPONENT)
+    SET_INT_PARAM(TRACK_CONTINUOUS_MAX_OFFSET)
+    SET_FLOAT_PARAM(TRACK_CONTINUOUS_STOP_AREA)
+    SET_INT_PARAM(TRACK_CONTINUOUS_STOP_BOTTOM_Y)
+    SET_INT_PARAM(TRACK_BRAKE_SETTLE_US)
+    SET_INT_PARAM(TRACK_BRAKE_DISCARD_FRAMES)
+    SET_INT_PARAM(BALL_MEMORY_ENABLE)
+    SET_INT_PARAM(BALL_MEMORY_OFFSET_DEADZONE)
+    SET_INT_PARAM(BALL_MEMORY_TTL_FRAMES)
+    SET_INT_PARAM(CAMERA_RECOVER_TIMEOUT_THRESHOLD)
+    SET_INT_PARAM(CAMERA_RECOVER_DECODE_THRESHOLD)
+    SET_INT_PARAM(CAMERA_RECOVER_COOLDOWN_FRAMES)
+    SET_INT_PARAM(CAMERA_RECOVER_SLEEP_US)
+    SET_INT_PARAM(CAMERA_RECOVER_DISCARD_FRAMES)
+    SET_INT_PARAM(AUTO_REBOOT_ENABLE)
+    SET_INT_PARAM(AUTO_REBOOT_FAILURE_BUDGET)
+    SET_INT_PARAM(AUTO_REBOOT_INFER_STREAK_THRESHOLD)
+    SET_INT_PARAM(AUTO_REBOOT_PREPARE_SLEEP_US)
+    SET_INT_PARAM(DELIVERY_SEARCH_FLIP_INTERVAL)
     SET_INT_PARAM(TURN_SPEED)
     SET_FLOAT_PARAM(K_TURN_PULSE)
     SET_INT_PARAM(TURN_PULSE_MIN)
@@ -313,6 +390,11 @@ static bool set_config_value(const std::string& key, const std::string& value, i
     SET_INT_PARAM(CLOSE_ALIGN_SPEED)
     SET_INT_PARAM(CLOSE_ALIGN_PULSE_US)
     SET_INT_PARAM(GRAB_CONFIRM_THRESHOLD)
+    SET_INT_PARAM(FINAL_ALIGN_ENABLE)
+    SET_INT_PARAM(FINAL_ALIGN_MARGIN_PX)
+    SET_INT_PARAM(FINAL_ALIGN_SPEED)
+    SET_INT_PARAM(FINAL_ALIGN_PULSE_US)
+    SET_INT_PARAM(FINAL_ALIGN_MAX_ATTEMPTS)
     SET_INT_PARAM(BACKWARD_SPEED)
     SET_INT_PARAM(BACKWARD_PULSE_US)
     SET_INT_PARAM(BUCKET_ENABLE_BLACK)
@@ -324,10 +406,24 @@ static bool set_config_value(const std::string& key, const std::string& value, i
     SET_INT_PARAM(BUCKET_CONFIRM_THRESHOLD)
     SET_INT_PARAM(BUCKET_SEARCH_SPEED)
     SET_INT_PARAM(BUCKET_SEARCH_PULSE_US)
+    SET_INT_PARAM(BUCKET_SEARCH_CONTINUOUS_ENABLE)
+    SET_INT_PARAM(BUCKET_SEARCH_CONTINUOUS_SPEED)
+    SET_INT_PARAM(BUCKET_SEARCH_LEASE_US)
     SET_INT_PARAM(BUCKET_ALIGN_SPEED)
     SET_INT_PARAM(BUCKET_ALIGN_PULSE_US)
     SET_INT_PARAM(BUCKET_APPROACH_SPEED)
     SET_INT_PARAM(BUCKET_APPROACH_PULSE_US)
+    SET_INT_PARAM(BUCKET_NEAR_APPROACH_SPEED)
+    SET_INT_PARAM(BUCKET_NEAR_APPROACH_PULSE_US)
+    SET_INT_PARAM(BUCKET_APPROACH_CONTINUOUS_ENABLE)
+    SET_INT_PARAM(BUCKET_APPROACH_CONTINUOUS_CENTER_MARGIN)
+    SET_INT_PARAM(BUCKET_APPROACH_CONTINUOUS_MAX_SPEED)
+    SET_INT_PARAM(BUCKET_APPROACH_CONTINUOUS_MIN_SPEED)
+    SET_INT_PARAM(BUCKET_APPROACH_CONTINUOUS_NEAR_BAND)
+    SET_INT_PARAM(BUCKET_APPROACH_LEASE_US)
+    SET_INT_PARAM(BUCKET_MEMORY_ENABLE)
+    SET_INT_PARAM(BUCKET_MEMORY_OFFSET_DEADZONE)
+    SET_INT_PARAM(BUCKET_MEMORY_TTL_FRAMES)
     SET_INT_PARAM(BUCKET_FINAL_SPEED)
     SET_INT_PARAM(BUCKET_FINAL_PULSE_US)
     SET_INT_PARAM(BUCKET_BACK_OFF_SPEED)
@@ -446,7 +542,13 @@ struct RobotState {
     float       area_ratio       = 0;
     int         ball_cx          = 0;
     int         grab_confirm_count = 0;
+    int         grab_confirm_offset_sum = 0;
+    int         grab_confirm_bottom_y_sum = 0;
+    float       grab_confirm_area_sum = 0.0f;
+    float       grab_confirm_conf_sum = 0.0f;
+    int         final_align_attempts = 0;
     int         no_ball_count    = 0;
+    int         search_step_count = 0;
     // The ZP10S interface has no gripper force/position feedback.  This is a
     // deliberately explicit *weak* carrying state: a successful pick command
     // permits the delivery phase, while later hardware feedback can replace it
@@ -454,6 +556,13 @@ struct RobotState {
     bool        carrying_ball    = false;
     int         bucket_confirm_count = 0;
     int         no_bucket_count  = 0;
+    int         delivered_ball_count = 0;
+    int         search_direction = -1;
+    int         ball_memory_direction = 0;
+    int         ball_memory_ttl = 0;
+    int         bucket_memory_direction = 0;
+    int         bucket_memory_ttl = 0;
+    TargetContinuityState target_continuity;
 };
 
 enum BucketColor {
@@ -482,6 +591,80 @@ static const char* bucket_color_name(BucketColor color)
     case BUCKET_COLOR_RED:   return "red";
     default:                 return "none";
     }
+}
+
+static void clear_grab_confirmation_window(RobotState& robot)
+{
+    robot.grab_confirm_count = 0;
+    robot.grab_confirm_offset_sum = 0;
+    robot.grab_confirm_bottom_y_sum = 0;
+    robot.grab_confirm_area_sum = 0.0f;
+    robot.grab_confirm_conf_sum = 0.0f;
+}
+
+static void reset_grab_confirmation(RobotState& robot)
+{
+    clear_grab_confirmation_window(robot);
+    robot.final_align_attempts = 0;
+}
+
+static void accumulate_grab_confirmation(RobotState& robot,
+                                         int grab_offset,
+                                         int bottom_y,
+                                         float area_ratio,
+                                         float confidence)
+{
+    robot.grab_confirm_count++;
+    robot.grab_confirm_offset_sum += grab_offset;
+    robot.grab_confirm_bottom_y_sum += bottom_y;
+    robot.grab_confirm_area_sum += area_ratio;
+    robot.grab_confirm_conf_sum += confidence;
+}
+
+static void update_direction_memory(int offset,
+                                    int deadzone,
+                                    int ttl_frames,
+                                    int* direction,
+                                    int* ttl)
+{
+    if (!direction || !ttl || ttl_frames <= 0) return;
+    if (std::abs(offset) <= deadzone) {
+        *direction = 0;
+        *ttl = ttl_frames;
+        return;
+    }
+    *direction = offset < 0 ? -1 : 1;
+    *ttl = ttl_frames;
+}
+
+static void decay_direction_memory(int* ttl, int* direction)
+{
+    if (!ttl || !direction || *ttl <= 0) return;
+    (*ttl)--;
+    if (*ttl <= 0) {
+        *ttl = 0;
+        *direction = 0;
+    }
+}
+
+static int remembered_search_direction(const RobotState& robot)
+{
+    if (BALL_MEMORY_ENABLE != 0 &&
+        robot.ball_memory_ttl > 0 &&
+        robot.ball_memory_direction != 0) {
+        return robot.ball_memory_direction;
+    }
+    return robot.search_direction <= 0 ? -1 : 1;
+}
+
+static int remembered_bucket_direction(const RobotState& robot)
+{
+    if (BUCKET_MEMORY_ENABLE != 0 &&
+        robot.bucket_memory_ttl > 0 &&
+        robot.bucket_memory_direction != 0) {
+        return robot.bucket_memory_direction;
+    }
+    return robot.search_direction <= 0 ? -1 : 1;
 }
 
 // Convert one RGB pixel to OpenCV-compatible HSV ranges: hue 0..180,
@@ -655,34 +838,176 @@ static void handle_no_valid_target(RobotState& robot,
                                    LiveDriveObservation observation,
                                    const char* reason)
 {
+    const bool had_target_lock =
+        robot.status == STATUS_TRACK || robot.status == STATUS_PRE_GRAB;
     robot.status = STATUS_SEARCH;
     observation.state_after = status_name(robot.status);
-    robot.grab_confirm_count = 0;
+    reset_grab_confirmation(robot);
+    reset_target_continuity(robot.target_continuity);
     robot.no_ball_count++;
+    decay_direction_memory(&robot.ball_memory_ttl, &robot.ball_memory_direction);
 
-    if (robot.no_ball_count <= LOST_HOLD_FRAMES) {
-        LOGD("[SEARCH] %s; hold for reacquire %d/%d",
-             reason, robot.no_ball_count, LOST_HOLD_FRAMES);
+    if (trace.continuous_active()) {
+        LOGI("[SEARCH] %s; braking out of continuous track", reason);
+        trace.run_brake_settle(motor, observation,
+                               "continuous_target_lost_brake",
+                               TRACK_BRAKE_SETTLE_US);
+        return;
+    }
+
+    if (had_target_lock && LOST_HOLD_FRAMES > 0 &&
+        robot.search_step_count == 0) {
+        LOGD("[SEARCH] %s; one fresh-frame hold before active search", reason);
         trace.run_stop(motor, observation, "search_hold");
         return;
     }
 
-    int search_frame = robot.no_ball_count - LOST_HOLD_FRAMES;
+    const int search_frame = ++robot.search_step_count;
+    const int search_pulse_us =
+        plan_progressive_search_pulse(SEARCH_PULSE_US, search_frame);
     // 没球时单向分步脉冲转圈搜索：
     //   - 不左右来回摆头；
     //   - 也不持续猛转；
-    //   - 每帧只给一个有界左转脉冲，停车后下一帧再看有没有重新看到球；
+    //   - 每帧只给一个有界单向脉冲，停车后下一帧再看有没有重新看到球；
     //   - 检测到有效球后 no_ball_count 清零，后续由 TRACK/PRE_GRAB 短脉冲微调。
+    const bool search_left = remembered_search_direction(robot) <= 0;
+    const char* action = search_left ? "search_left" : "search_right";
+    const char* direction_name = search_left ? "left" : "right";
+    const int left_speed = search_left ? -SEARCH_SPEED : SEARCH_SPEED;
+    const int right_speed = -left_speed;
+
     if (search_frame == 1 || search_frame % 5 == 0) {
-        LOGI("[SEARCH] %s; pulsed left sweep frame=%d speed=%d pulse=%dms",
-             reason, search_frame, SEARCH_SPEED, SEARCH_PULSE_US / 1000);
+        LOGI("[SEARCH] %s; pulsed %s sweep frame=%d speed=%d pulse=%dms",
+             reason, direction_name, search_frame, SEARCH_SPEED,
+             search_pulse_us / 1000);
     } else {
-        LOGD("[SEARCH] %s; pulsed left sweep frame=%d", reason, search_frame);
+        LOGD("[SEARCH] %s; pulsed %s sweep frame=%d",
+             reason, direction_name, search_frame);
     }
-    trace.run_pulse(motor, observation, "search_left",
-                    -SEARCH_SPEED, SEARCH_SPEED, SEARCH_PULSE_US);
-    if (trace.stop_requested()) return;
-    usleep(NO_BALL_SLEEP_US);
+    trace.run_pulse(motor, observation, action,
+                    left_speed, right_speed, search_pulse_us);
+    // run_pulse() already ends with a confirmed STOP.  The next control-loop
+    // iteration drops the frame cached during motion and blocks for the first
+    // complete post-STOP frame, so sleeping here only postpones that freshness
+    // barrier and can cost another camera period.
+}
+
+struct ContinuousTrackCommand {
+    int left_speed = 0;
+    int right_speed = 0;
+    const char* action = "continuous_forward";
+};
+
+static float clamp01(float x)
+{
+    return std::max(0.0f, std::min(1.0f, x));
+}
+
+static float normalized_progress(float value, float slow_value, float stop_value)
+{
+    if (stop_value <= slow_value) return 1.0f;
+    return clamp01((value - slow_value) / (stop_value - slow_value));
+}
+
+static bool continuous_distance_allowed(float area_ratio, int bottom_y)
+{
+    return area_ratio < TRACK_CONTINUOUS_STOP_AREA &&
+           bottom_y < TRACK_CONTINUOUS_STOP_BOTTOM_Y;
+}
+
+static bool continuous_tracking_allowed(float area_ratio,
+                                        int bottom_y,
+                                        int track_offset)
+{
+    return HYBRID_TRACK_ENABLE != 0 &&
+           std::abs(track_offset) <= TRACK_CENTER_MARGIN &&
+           continuous_distance_allowed(area_ratio, bottom_y);
+}
+
+static ContinuousTrackCommand compute_continuous_track_command(float area_ratio,
+                                                               int bottom_y,
+                                                               int track_offset)
+{
+    ContinuousTrackCommand command;
+    const float area_progress = normalized_progress(
+        area_ratio, TRACK_CONTINUOUS_SLOW_AREA, TRACK_CONTINUOUS_STOP_AREA);
+    const float bottom_progress = normalized_progress(
+        static_cast<float>(bottom_y),
+        static_cast<float>(TRACK_CONTINUOUS_SLOW_BOTTOM_Y),
+        static_cast<float>(TRACK_CONTINUOUS_STOP_BOTTOM_Y));
+    const float distance_progress = std::max(area_progress, bottom_progress);
+    const float decel = std::pow(distance_progress,
+                                 TRACK_CONTINUOUS_DECEL_EXPONENT);
+    int base_speed = static_cast<int>(
+        TRACK_CONTINUOUS_MAX_SPEED -
+        (TRACK_CONTINUOUS_MAX_SPEED - TRACK_CONTINUOUS_MIN_SPEED) * decel);
+    base_speed = std::max(TRACK_CONTINUOUS_MIN_SPEED,
+                          std::min(TRACK_CONTINUOUS_MAX_SPEED, base_speed));
+
+    (void)track_offset;
+    command.left_speed = base_speed;
+    command.right_speed = base_speed;
+    command.action = "continuous_forward";
+    return command;
+}
+
+static bool bucket_search_continuous_enabled()
+{
+    return BUCKET_SEARCH_CONTINUOUS_ENABLE != 0 &&
+           BUCKET_SEARCH_CONTINUOUS_SPEED > 0 &&
+           BUCKET_SEARCH_LEASE_US > 0;
+}
+
+static bool bucket_approach_continuous_allowed(int size, int offset)
+{
+    const int continuous_stop_size =
+        BUCKET_TARGET_SIZE - BUCKET_SIZE_TOLERANCE - BUCKET_APPROACH_CONTINUOUS_NEAR_BAND;
+    return BUCKET_APPROACH_CONTINUOUS_ENABLE != 0 &&
+           BUCKET_APPROACH_LEASE_US > 0 &&
+           BUCKET_APPROACH_CONTINUOUS_MAX_SPEED >= BUCKET_APPROACH_CONTINUOUS_MIN_SPEED &&
+           std::abs(offset) <= BUCKET_APPROACH_CONTINUOUS_CENTER_MARGIN &&
+           size < continuous_stop_size;
+}
+
+static int compute_bucket_continuous_speed(int size)
+{
+    const int continuous_stop_size =
+        BUCKET_TARGET_SIZE - BUCKET_SIZE_TOLERANCE - BUCKET_APPROACH_CONTINUOUS_NEAR_BAND;
+    const int clamped_size = std::max(0, std::min(continuous_stop_size, size));
+    const float progress =
+        continuous_stop_size > 0 ? static_cast<float>(clamped_size) / continuous_stop_size : 1.0f;
+    const int speed = static_cast<int>(
+        BUCKET_APPROACH_CONTINUOUS_MAX_SPEED -
+        (BUCKET_APPROACH_CONTINUOUS_MAX_SPEED - BUCKET_APPROACH_CONTINUOUS_MIN_SPEED) * progress);
+    return std::max(BUCKET_APPROACH_CONTINUOUS_MIN_SPEED,
+                    std::min(BUCKET_APPROACH_CONTINUOUS_MAX_SPEED, speed));
+}
+
+static bool reopen_camera_stream(UvcCapture& capture,
+                                 LiveDriveTrace& trace,
+                                 Motor& motor,
+                                 int uvc_index,
+                                 int callback_priority,
+                                 bool frame_metadata_enabled,
+                                 const char* reason)
+{
+    LiveDriveObservation observation;
+    observation.state_before = "camera_recover";
+    observation.state_after = "camera_recover";
+    trace.run_stop(motor, observation, "camera_recover_stop");
+
+    LOGW("[CAMERA] restarting UVC stream after %s", reason);
+    capture.close();
+    usleep(CAMERA_RECOVER_SLEEP_US);
+    capture.setCallbackSchedPriority(callback_priority);
+    capture.enableFrameMetadata(frame_metadata_enabled);
+    if (capture.open(uvc_index, FRAME_WIDTH, FRAME_HEIGHT, 30) != 0) {
+        LOGE("[CAMERA] failed to reopen UVC device %d", uvc_index);
+        return false;
+    }
+    capture.discardMotionFrames(
+        static_cast<unsigned int>(CAMERA_RECOVER_DISCARD_FRAMES));
+    return true;
 }
 
 // Execute the carrying-ball half of the task loop.  This deliberately does
@@ -705,25 +1030,61 @@ static void handle_bucket_target(RobotState& robot,
         robot.status = STATUS_FIND_BUCKET;
         robot.bucket_confirm_count = 0;
         robot.no_bucket_count++;
+        decay_direction_memory(&robot.bucket_memory_ttl, &robot.bucket_memory_direction);
         observation.state_after = status_name(robot.status);
+        const bool search_left = remembered_bucket_direction(robot) <= 0;
         if (robot.no_bucket_count == 1 || robot.no_bucket_count % 5 == 0) {
-            LOGI("[BUCKET] not visible; searching step=%d speed=%d pulse=%dms",
-                 robot.no_bucket_count, BUCKET_SEARCH_SPEED,
-                 BUCKET_SEARCH_PULSE_US / 1000);
+            LOGI("[BUCKET] not visible; searching step=%d mode=%s speed=%d bias=%s",
+                 robot.no_bucket_count,
+                 bucket_search_continuous_enabled() ? "continuous" : "pulse",
+                 bucket_search_continuous_enabled()
+                     ? BUCKET_SEARCH_CONTINUOUS_SPEED
+                     : BUCKET_SEARCH_SPEED,
+                 search_left ? "left" : "right");
         }
-        trace.run_pulse(motor, observation, "bucket_search_left",
-                        -BUCKET_SEARCH_SPEED, BUCKET_SEARCH_SPEED,
-                        BUCKET_SEARCH_PULSE_US);
-        if (!trace.stop_requested()) usleep(NO_BALL_SLEEP_US);
+        if (bucket_search_continuous_enabled()) {
+            trace.run_continuous(
+                motor, observation,
+                search_left ? "bucket_search_left_continuous"
+                            : "bucket_search_right_continuous",
+                search_left ? -BUCKET_SEARCH_CONTINUOUS_SPEED
+                            : BUCKET_SEARCH_CONTINUOUS_SPEED,
+                search_left ? BUCKET_SEARCH_CONTINUOUS_SPEED
+                            : -BUCKET_SEARCH_CONTINUOUS_SPEED,
+                BUCKET_SEARCH_LEASE_US);
+        } else {
+            trace.run_pulse(motor, observation,
+                            search_left ? "bucket_search_left" : "bucket_search_right",
+                            search_left ? -BUCKET_SEARCH_SPEED : BUCKET_SEARCH_SPEED,
+                            search_left ? BUCKET_SEARCH_SPEED : -BUCKET_SEARCH_SPEED,
+                            BUCKET_SEARCH_PULSE_US);
+        }
         return;
     }
 
     robot.no_bucket_count = 0;
     const int offset = bucket.cx() - FRAME_WIDTH / 2;
+    update_direction_memory(offset, BUCKET_MEMORY_OFFSET_DEADZONE,
+                            BUCKET_MEMORY_TTL_FRAMES,
+                            &robot.bucket_memory_direction,
+                            &robot.bucket_memory_ttl);
     const int size = bucket.size();
     LOGD("[BUCKET] color=%s box=%d,%d %dx%d area=%d cx=%d size=%d offset=%d",
          bucket_color_name(bucket.color), bucket.x, bucket.y, bucket.w, bucket.h,
          bucket.area, bucket.cx(), size, offset);
+
+    const bool bucket_continuous_forward =
+        bucket_approach_continuous_allowed(size, offset);
+    if (trace.continuous_active() && !bucket_continuous_forward) {
+        LOGD("[BUCKET] switching from continuous to precise mode size=%d offset=%d",
+             size, offset);
+        trace.run_brake_settle(motor, observation,
+                               "bucket_continuous_to_precise_brake",
+                               TRACK_BRAKE_SETTLE_US);
+        capture.discardMotionFrames(
+            static_cast<unsigned int>(TRACK_BRAKE_DISCARD_FRAMES));
+        return;
+    }
 
     if (abs(offset) > BUCKET_CENTER_MARGIN) {
         robot.status = STATUS_APPROACH_BUCKET;
@@ -745,9 +1106,24 @@ static void handle_bucket_target(RobotState& robot,
         robot.status = STATUS_APPROACH_BUCKET;
         robot.bucket_confirm_count = 0;
         observation.state_after = status_name(robot.status);
+        if (bucket_continuous_forward) {
+            const int speed = compute_bucket_continuous_speed(size);
+            LOGD("[BUCKET] continuous forward size=%d offset=%d lease=%dms speed=%d",
+                 size, offset, BUCKET_APPROACH_LEASE_US / 1000, speed);
+            trace.run_continuous(motor, observation, "bucket_forward_continuous",
+                                 speed, speed, BUCKET_APPROACH_LEASE_US);
+            return;
+        }
+        const MotionPulsePlan approach = plan_bucket_approach(
+            size, BUCKET_TARGET_SIZE, BUCKET_SIZE_TOLERANCE,
+            BUCKET_APPROACH_SPEED, BUCKET_APPROACH_PULSE_US,
+            BUCKET_NEAR_APPROACH_SPEED, BUCKET_NEAR_APPROACH_PULSE_US);
+        LOGD("[BUCKET] forward size=%d boundary=%d speed=%d pulse=%dms",
+             size, BUCKET_TARGET_SIZE - BUCKET_SIZE_TOLERANCE,
+             approach.left_speed, approach.pulse_us / 1000);
         trace.run_pulse(motor, observation, "bucket_forward",
-                        BUCKET_APPROACH_SPEED, BUCKET_APPROACH_SPEED,
-                        BUCKET_APPROACH_PULSE_US);
+                        approach.left_speed, approach.right_speed,
+                        approach.pulse_us);
         return;
     }
 
@@ -819,8 +1195,19 @@ static void handle_bucket_target(RobotState& robot,
 
     capture.discardMotionFrames();
     robot.carrying_ball = false;
+    robot.delivered_ball_count++;
+    if (DELIVERY_SEARCH_FLIP_INTERVAL > 0 &&
+        robot.delivered_ball_count % DELIVERY_SEARCH_FLIP_INTERVAL == 0) {
+        robot.search_direction = -robot.search_direction;
+        LOGI("[SEARCH] flipped search direction after %d deliveries; next sweep=%s",
+             robot.delivered_ball_count,
+             robot.search_direction <= 0 ? "left" : "right");
+    }
     robot.status = STATUS_SEARCH;
     robot.no_ball_count = LOST_HOLD_FRAMES;
+    robot.search_step_count = 0;
+    reset_grab_confirmation(robot);
+    reset_target_continuity(robot.target_continuity);
     LOGI("[TASK] delivery complete; returning to ball search");
 }
 
@@ -840,6 +1227,10 @@ static LiveLoopControlConfig make_live_loop_control_config()
     cfg.grab_center_margin = GRAB_CENTER_MARGIN;
     cfg.chase_speed = CHASE_SPEED;
     cfg.forward_pulse_us = FORWARD_PULSE_US;
+    cfg.far_forward_pulse_us = FAR_FORWARD_PULSE_US;
+    cfg.track_steer_kp = TRACK_STEER_KP;
+    cfg.track_steer_min = TRACK_STEER_MIN;
+    cfg.track_steer_max = TRACK_STEER_MAX;
     cfg.turn_speed = TURN_SPEED;
     cfg.turn_pulse_min_us = TURN_PULSE_MIN;
     cfg.turn_pulse_max_us = TURN_PULSE_MAX;
@@ -865,11 +1256,60 @@ static ArmController* g_arm  = nullptr;
 static UvcCapture* g_capture = nullptr;
 static rknn_app_context_t* g_rknn_ctx = nullptr;
 
+struct FailureRecoveryState {
+    int accumulated_failures = 0;
+    int consecutive_infer_failures = 0;
+};
+
 static void cleanup_and_exit() {
     if (g_motor)   g_motor->standby();
     if (g_arm)     g_arm->disconnect();
     if (g_capture) g_capture->close();
     if (g_rknn_ctx) detect_deinit(g_rknn_ctx);
+}
+
+static void write_reboot_reason_file(const char* reason, int frame_idx, int failure_count)
+{
+    FILE* f = fopen("/tmp/tennis-autoreboot.reason", "w");
+    if (!f) return;
+    fprintf(f, "reason=%s\nframe=%d\nfailure_count=%d\n",
+            reason, frame_idx, failure_count);
+    fclose(f);
+}
+
+[[noreturn]] static void trigger_system_reboot(const char* reason,
+                                               int frame_idx,
+                                               int failure_count)
+{
+    LOGE("[AUTO_REBOOT] reason=%s frame=%d failure_count=%d budget=%d",
+         reason, frame_idx, failure_count, AUTO_REBOOT_FAILURE_BUDGET);
+    write_reboot_reason_file(reason, frame_idx, failure_count);
+    cleanup_and_exit();
+    sync();
+    if (AUTO_REBOOT_PREPARE_SLEEP_US > 0) usleep(AUTO_REBOOT_PREPARE_SLEEP_US);
+    execl("/sbin/reboot", "reboot", "-f", static_cast<char*>(nullptr));
+    LOGE("[AUTO_REBOOT] exec /sbin/reboot failed: %s", strerror(errno));
+    execl("/usr/sbin/reboot", "reboot", "-f", static_cast<char*>(nullptr));
+    LOGE("[AUTO_REBOOT] exec /usr/sbin/reboot failed: %s", strerror(errno));
+    system("/sbin/reboot -f");
+    _exit(2);
+}
+
+static void register_failure_event(FailureRecoveryState& failure_state,
+                                   const char* reason,
+                                   int frame_idx)
+{
+    if (!AUTO_REBOOT_ENABLE) return;
+    failure_state.accumulated_failures++;
+    LOGW("[AUTO_REBOOT] failure event %d/%d: %s (frame=%d)",
+         failure_state.accumulated_failures,
+         AUTO_REBOOT_FAILURE_BUDGET,
+         reason,
+         frame_idx);
+    if (AUTO_REBOOT_FAILURE_BUDGET > 0 &&
+        failure_state.accumulated_failures >= AUTO_REBOOT_FAILURE_BUDGET) {
+        trigger_system_reboot(reason, frame_idx, failure_state.accumulated_failures);
+    }
 }
 
 static void signal_handler(int /*sig*/) {
@@ -1563,11 +2003,23 @@ int main(int argc, char** argv)
         LOGE("Motor UART %s unavailable; refusing to start live drive", uart_dev);
         return 1;
     }
+    if (!live_trace.attach_motor(motor)) {
+        LOGE("Failed to initialize live motor lease watchdog");
+        return 1;
+    }
     LOGI("Motor initialized (UART %s)", uart_dev);
     LOGI("Control params: chase=%d turn=%d pulse=[%d,%d] k=%.1f search=%d center=%d/%d grab_center=%d grab_area=%.3f grab_bottom_y=%d track_conf=%.2f track_min_area=%.3f action_conf=%.2f offset_px=%d",
          CHASE_SPEED, TURN_SPEED, TURN_PULSE_MIN / 1000, TURN_PULSE_MAX / 1000, K_TURN_PULSE, SEARCH_SPEED,
          TRACK_CENTER_MARGIN, TRACK_SOFT_MARGIN, GRAB_CENTER_MARGIN,
          GRAB_AREA, GRAB_BOTTOM_Y, TRACK_CONF_THRESH, TRACK_MIN_AREA, ACTION_CONF_THRESH, CAMERA_TO_GRIPPER_OFFSET_PX);
+    LOGI("Pulse policy: ball base/far=%d/%dms search=%dms bucket far=%d@%dms near=%d@%dms",
+         FORWARD_PULSE_US / 1000, FAR_FORWARD_PULSE_US / 1000,
+         SEARCH_PULSE_US / 1000,
+         BUCKET_APPROACH_SPEED, BUCKET_APPROACH_PULSE_US / 1000,
+         BUCKET_NEAR_APPROACH_SPEED, BUCKET_NEAR_APPROACH_PULSE_US / 1000);
+    LOGI("Adaptive control: stable-forward-limit=%dms progressive-search-limit=%dms near-restore=90%% valid-target-first=1",
+         (FAR_FORWARD_PULSE_US + FORWARD_PULSE_US) / 1000,
+         plan_progressive_search_pulse(SEARCH_PULSE_US, 3) / 1000);
     printf("LIVE_CLOSED_LOOP_SAFETY search_speed=%d search_pulse_us=%d capture_timeout_ms=%d "
            "drop_cached_motion_frame=1 discard_following_frame=0 "
            "arm_return_origin=1 stop_ack_retries=3 verified=1\n",
@@ -1612,6 +2064,7 @@ int main(int argc, char** argv)
     uint8_t* mjpeg_buf = static_cast<uint8_t*>(malloc(MJPEG_BUF));
     uint8_t* rgb_buf   = static_cast<uint8_t*>(malloc(model_w * model_h * 3));
     if (!mjpeg_buf || !rgb_buf) { LOGE("OOM"); return 1; }
+    MjpegDecoder mjpeg_decoder;
 
     // ── State machine ─────────────────────────────────────────────────────────
     RobotState robot;
@@ -1619,6 +2072,12 @@ int main(int argc, char** argv)
     int frame_idx   = 0;
     long total_us   = 0;
     int  frame_cnt  = 0;
+    int  consecutive_capture_timeouts = 0;
+    int  consecutive_decode_failures = 0;
+    int  last_camera_recover_frame = -CAMERA_RECOVER_COOLDOWN_FRAMES;
+    FailureRecoveryState failure_state;
+    std::vector<detection> dets;
+    dets.reserve(32);
     int64_t last_trace_frame_start_us = -1;
     uint64_t consumed_motion_generation = live_trace.motion_generation();
 
@@ -1669,10 +2128,31 @@ int main(int argc, char** argv)
             observation.frame_age_at_read_us = frame_read_us - frame_meta.arrival_us;
         }
         if (jpeg_len <= 0) {
+            consecutive_capture_timeouts++;
+            consecutive_decode_failures = 0;
             LOGW("[Frame %d] No frame (timeout)", frame_idx);
+            if (consecutive_capture_timeouts >= CAMERA_RECOVER_TIMEOUT_THRESHOLD &&
+                frame_idx - last_camera_recover_frame >= CAMERA_RECOVER_COOLDOWN_FRAMES) {
+                if (!reopen_camera_stream(capture, live_trace, motor, uvc_index,
+                                          perf_config.perception_sched_priority,
+                                          live_trace.enabled(), "capture timeout streak")) {
+                    trigger_system_reboot("camera reopen failed after timeout streak",
+                                          frame_idx,
+                                          failure_state.accumulated_failures + 1);
+                }
+                register_failure_event(failure_state, "capture timeout streak", frame_idx);
+                last_camera_recover_frame = frame_idx;
+                consecutive_capture_timeouts = 0;
+                consecutive_decode_failures = 0;
+                consumed_motion_generation = live_trace.motion_generation();
+                robot.no_ball_count = LOST_HOLD_FRAMES;
+                robot.search_step_count = 0;
+                reset_target_continuity(robot.target_continuity);
+            }
             usleep(10000);
             continue;
         }
+        consecutive_capture_timeouts = 0;
 
         // 2. Decode MJPEG → RGB letterboxed to model input, capture letterbox params
         int lb_pad_x = 0, lb_pad_y = 0;
@@ -1680,43 +2160,58 @@ int main(int argc, char** argv)
         const int64_t decode_start_us = live_trace.enabled()
                                             ? perf::monotonic_us()
                                             : -1;
-        if (decode_mjpeg_letterbox(mjpeg_buf, jpeg_len, rgb_buf, model_w, model_h,
-                                   &lb_pad_x, &lb_pad_y, &lb_scale) != 0) {
+        if (mjpeg_decoder.decodeLetterbox(mjpeg_buf, jpeg_len,
+                                          rgb_buf, model_w, model_h,
+                                          &lb_pad_x, &lb_pad_y,
+                                          &lb_scale) != 0) {
             if (decode_start_us >= 0) {
                 observation.decode_preprocess_us =
                     perf::monotonic_us() - decode_start_us;
             }
             LOGW("[Frame %d] JPEG decode failed", frame_idx);
+            consecutive_decode_failures++;
+            if (consecutive_decode_failures >= CAMERA_RECOVER_DECODE_THRESHOLD &&
+                frame_idx - last_camera_recover_frame >= CAMERA_RECOVER_COOLDOWN_FRAMES) {
+                if (!reopen_camera_stream(capture, live_trace, motor, uvc_index,
+                                          perf_config.perception_sched_priority,
+                                          live_trace.enabled(), "decode failure streak")) {
+                    trigger_system_reboot("camera reopen failed after decode failure streak",
+                                          frame_idx,
+                                          failure_state.accumulated_failures + 1);
+                }
+                register_failure_event(failure_state, "decode failure streak", frame_idx);
+                last_camera_recover_frame = frame_idx;
+                consecutive_capture_timeouts = 0;
+                consecutive_decode_failures = 0;
+                consumed_motion_generation = live_trace.motion_generation();
+                robot.no_ball_count = LOST_HOLD_FRAMES;
+                robot.search_step_count = 0;
+                reset_target_continuity(robot.target_continuity);
+            }
             continue;
         }
+        consecutive_decode_failures = 0;
         if (decode_start_us >= 0) {
             observation.decode_preprocess_us =
                 perf::monotonic_us() - decode_start_us;
         }
 
-        // 3. Inference (suppress library stdout chatter).  Once a pick command
-        // has succeeded, the task switches to the HSV bucket detector below;
-        // tennis.rknn only knows balls, so running it during delivery would be
-        // both misleading and needless NPU work.
-        std::vector<detection> dets;
+        // 3. Inference. Once a pick command has succeeded, the task switches
+        // to the HSV bucket detector below; tennis.rknn only knows balls, so
+        // running it during delivery would be both misleading and needless
+        // NPU work.
+        dets.clear();
         int detect_result = 0;
         if (!robot.carrying_ball) {
-            int saved_stdout = dup(STDOUT_FILENO);
-            int devnull = open("/dev/null", O_WRONLY);
-            dup2(devnull, STDOUT_FILENO);
-            close(devnull);
             detect_result = detect_run(
                 &rknn_ctx, rgb_buf, model_w, model_h,
                 FRAME_WIDTH, FRAME_HEIGHT, lb_pad_x, lb_pad_y, lb_scale,
                 DETECT_CONF_THRESH, DETECT_IOU_THRESH, dets,
                 live_trace.enabled() ? &observation.detect : nullptr,
-                false, DETECT_OUTPUT_FP32,
+                false, DETECT_OUTPUT_AUTO,
                 perf_config.perception_sched_priority,
                 live_trace.enabled() ? &observation.perception_sched_enter_us : nullptr,
                 live_trace.enabled() ? &observation.perception_sched_leave_us : nullptr);
-            fflush(stdout);
-            dup2(saved_stdout, STDOUT_FILENO);
-            close(saved_stdout);
         } else {
             LOGD("[BUCKET] carrying ball: skip tennis RKNN inference");
         }
@@ -1729,6 +2224,16 @@ int main(int argc, char** argv)
 
         if (detect_result < 0) {
             LOGW("[Frame %d] inference failed", frame_idx);
+            failure_state.consecutive_infer_failures++;
+            if (AUTO_REBOOT_ENABLE &&
+                AUTO_REBOOT_INFER_STREAK_THRESHOLD > 0 &&
+                failure_state.consecutive_infer_failures >=
+                    AUTO_REBOOT_INFER_STREAK_THRESHOLD) {
+                register_failure_event(failure_state, "inference failure streak", frame_idx);
+                failure_state.consecutive_infer_failures = 0;
+            }
+        } else {
+            failure_state.consecutive_infer_failures = 0;
         }
 
         // Let UVC auto-exposure and RKNN/camera buffers settle before any motor
@@ -1794,14 +2299,40 @@ int main(int argc, char** argv)
         } else if (!dets.empty()) {
             // 当前帧至少检测到了一个网球候选框。
             //
-            // 如果模型输出多个框，这里选面积最大的框作为目标。
-            // 原因：同一张图里，面积最大的球通常离车最近，也最应该优先抓。
-            // 如果后续场上会同时出现多个球，而且策略不是“抓最近的”，这里要改目标选择逻辑。
-            int best = 0;
-            for (int i = 1; i < (int)dets.size(); i++) {
-                if (dets[i].bbox.w * dets[i].bbox.h >
-                    dets[best].bbox.w * dets[best].bbox.h)
-                    best = i;
+            // 先应用现有的追踪置信度/面积门槛，再在合格候选中选择最大框。
+            // 旧顺序会先选最大框；一个更大的低置信度假框因此可能遮蔽
+            // 真球，随后整帧又因假框不合格而被丢弃。
+            const float img_area = FRAME_WIDTH * FRAME_HEIGHT;
+            auto candidate_area_ratio = [&](int i) {
+                return (dets[i].bbox.w * dets[i].bbox.h) / img_area;
+            };
+            const int best = select_largest_valid_target(
+                static_cast<int>(dets.size()),
+                TRACK_CONF_THRESH, TRACK_MIN_AREA,
+                [&](int i) { return dets[i].score; },
+                candidate_area_ratio);
+
+            if (best < 0) {
+                int largest_observed = 0;
+                for (int i = 1; i < static_cast<int>(dets.size()); ++i) {
+                    if (candidate_area_ratio(i) >
+                        candidate_area_ratio(largest_observed)) {
+                        largest_observed = i;
+                    }
+                }
+                const float observed_area =
+                    candidate_area_ratio(largest_observed);
+                (void)observed_area; // LOGD is compiled out at INFO level.
+                const bool low_conf =
+                    dets[largest_observed].score < TRACK_CONF_THRESH;
+                LOGD("[FILTER] no valid target; largest area=%.4f conf=%.3f need area>=%.4f conf>=%.3f candidates=%d",
+                     observed_area, dets[largest_observed].score,
+                     TRACK_MIN_AREA, TRACK_CONF_THRESH,
+                     static_cast<int>(dets.size()));
+                handle_no_valid_target(
+                    robot, motor, live_trace, observation,
+                    low_conf ? "low-conf candidates" : "tiny candidates");
+                continue;
             }
 
             const box& b = dets[best].bbox;
@@ -1813,8 +2344,7 @@ int main(int argc, char** argv)
             // 现场调参时主要看串口里的 area：
             //   - 球刚好在夹爪可抓位置时的 area，应该接近 GRAB_AREA；
             //   - 球已经快撞到车时的 area，可以作为后续恢复策略参考。
-            float img_area  = FRAME_WIDTH * FRAME_HEIGHT;
-            float area_ratio = (b.w * b.h) / img_area;
+            const float area_ratio = candidate_area_ratio(best);
 
             // ball_cx 是检测框中心点横坐标。
             // detect 后处理里 bbox.x 已经表示框中心 x，不是左上角。
@@ -1838,32 +2368,6 @@ int main(int argc, char** argv)
             LOGD("[DETECT] area=%.3f cx=%d bottom_y=%d conf=%.3f status=%s",
                  area_ratio, ball_cx, ball_bottom_y, dets[best].score, status_name(robot.status));
 
-            if (dets[best].score < TRACK_CONF_THRESH) {
-                // 低置信度检测框直接忽略。
-                //
-                // 这类框常见于背景、反光、地面纹理等误检。
-                // 低于 TRACK_CONF_THRESH 时，不允许它驱动底盘追踪，更不允许抓取。
-                // 同时仍然执行 SEARCH，让车继续主动找真正的球。
-                LOGD("[FILTER] ignore low-conf detection conf=%.3f need=%.3f area=%.3f bottom_y=%d cx=%d",
-                     dets[best].score, TRACK_CONF_THRESH, area_ratio, ball_bottom_y, ball_cx);
-                handle_no_valid_target(robot, motor, live_trace, observation,
-                                       "low-conf only");
-                continue;
-            }
-
-            if (area_ratio < TRACK_MIN_AREA) {
-                // 面积太小的高置信度框也忽略。
-                //
-                // 实测中 area=0.002 左右的小框会在没有球时反复出现，
-                // 这类框不应该让底盘进入 TRACK。
-                robot.status = STATUS_SEARCH;
-                LOGD("[FILTER] ignore tiny detection area=%.4f need=%.4f conf=%.3f cx=%d bottom_y=%d",
-                     area_ratio, TRACK_MIN_AREA, dets[best].score, ball_cx, ball_bottom_y);
-                handle_no_valid_target(robot, motor, live_trace, observation,
-                                       "tiny detection only");
-                continue;
-            }
-
             // 追踪和抓取用两个不同中心：
             //
             // track_offset:
@@ -1879,6 +2383,10 @@ int main(int argc, char** argv)
             // offset 绝对值越大，横向偏差越大。
             int  track_offset = ball_cx - track_aim_center;
             int  grab_offset = ball_cx - grab_aim_center;
+            update_direction_memory(track_offset, BALL_MEMORY_OFFSET_DEADZONE,
+                                    BALL_MEMORY_TTL_FRAMES,
+                                    &robot.ball_memory_direction,
+                                    &robot.ball_memory_ttl);
 
             // 三种横向容忍范围：
             //
@@ -1902,12 +2410,18 @@ int main(int argc, char** argv)
             // near_zone 表示“已经比较接近，需要从距离脉冲切到保守微调”。
             // 这个阈值不能太早，否则 1m 左右就会进入很短的 near nudge，
             // 看起来像卡住；但也不能太晚，否则会恢复成撞球式前冲。
-            bool near_zone = bottom_ready || area_ratio >= GRAB_AREA * 0.88f;
+            bool near_zone = bottom_ready || area_ratio >= GRAB_AREA * 0.82f;
             bool grab_ready = distance_ready && grab_centered && action_confident;
+            const bool continuous_zone = continuous_tracking_allowed(
+                area_ratio, ball_bottom_y, track_offset);
 
             // 一旦重新看到球，就清零搜索计数。
             // 这样下次丢球时，搜索动作会从固定方向重新开始，行为更可预测。
             robot.no_ball_count = 0;
+            robot.search_step_count = 0;
+            const int stable_detection_count = update_target_continuity(
+                robot.target_continuity, ball_cx, area_ratio,
+                TRACK_CENTER_MARGIN);
 
             if (grab_ready) {
                 // 抓取准备分支。
@@ -1930,10 +2444,46 @@ int main(int argc, char** argv)
                 //   1. 过滤偶发检测抖动；
                 //   2. 给底盘一点停稳时间；
                 //   3. 避免一闪而过的误框触发机械臂。
-                robot.grab_confirm_count++;
-                LOGD("[PRE_GRAB] confirm %d/%d area=%.3f bottom_y=%d cx=%d grab_offset=%d conf=%.3f",
-                     robot.grab_confirm_count, GRAB_CONFIRM_THRESHOLD,
-                     area_ratio, ball_bottom_y, ball_cx, grab_offset, dets[best].score);
+                accumulate_grab_confirmation(
+                    robot, grab_offset, ball_bottom_y, area_ratio, dets[best].score);
+                const int confirm_count = robot.grab_confirm_count;
+                const float avg_grab_offset =
+                    static_cast<float>(robot.grab_confirm_offset_sum) / confirm_count;
+                const float avg_bottom_y =
+                    static_cast<float>(robot.grab_confirm_bottom_y_sum) / confirm_count;
+                const float avg_area_ratio =
+                    robot.grab_confirm_area_sum / confirm_count;
+                LOGD("[PRE_GRAB] confirm %d/%d area=%.3f avg_area=%.3f bottom_y=%d avg_bottom=%.1f cx=%d grab_offset=%d avg_offset=%.1f conf=%.3f",
+                     confirm_count, GRAB_CONFIRM_THRESHOLD,
+                     area_ratio, avg_area_ratio,
+                     ball_bottom_y, avg_bottom_y, ball_cx, grab_offset, avg_grab_offset,
+                     dets[best].score);
+                if (FINAL_ALIGN_ENABLE != 0 &&
+                    confirm_count >= GRAB_CONFIRM_THRESHOLD &&
+                    std::abs(avg_grab_offset) > FINAL_ALIGN_MARGIN_PX) {
+                    if (robot.final_align_attempts >= FINAL_ALIGN_MAX_ATTEMPTS) {
+                        LOGI("[PRE_GRAB] final align budget exhausted attempts=%d avg_offset=%.1f; proceed to grab",
+                             robot.final_align_attempts, avg_grab_offset);
+                    } else {
+                        robot.final_align_attempts++;
+                        LOGI("[PRE_GRAB] final align attempt=%d/%d avg_offset=%.1f margin=%d pulse=%dms speed=%d",
+                             robot.final_align_attempts, FINAL_ALIGN_MAX_ATTEMPTS,
+                             avg_grab_offset, FINAL_ALIGN_MARGIN_PX,
+                             FINAL_ALIGN_PULSE_US / 1000, FINAL_ALIGN_SPEED);
+                        clear_grab_confirmation_window(robot);
+                        observation.state_after = status_name(robot.status);
+                        if (avg_grab_offset < 0.0f) {
+                            live_trace.run_pulse(motor, observation, "final_align_left",
+                                                 -FINAL_ALIGN_SPEED, FINAL_ALIGN_SPEED,
+                                                 FINAL_ALIGN_PULSE_US);
+                        } else {
+                            live_trace.run_pulse(motor, observation, "final_align_right",
+                                                 FINAL_ALIGN_SPEED, -FINAL_ALIGN_SPEED,
+                                                 FINAL_ALIGN_PULSE_US);
+                        }
+                        continue;
+                    }
+                }
                 observation.state_after = status_name(robot.status);
                 live_trace.run_stop(motor, observation, "pre_grab_hold");
                 if (live_trace.stop_requested()) break;
@@ -1994,9 +2544,11 @@ int main(int argc, char** argv)
                     // the robot drive to the bucket and perform an empty put.
                     robot.status = pick_ok ? STATUS_FIND_BUCKET : STATUS_RECOVER;
                     robot.carrying_ball = pick_ok;
-                    robot.grab_confirm_count = 0;
+                    reset_grab_confirmation(robot);
                     robot.bucket_confirm_count = 0;
                     robot.no_bucket_count = 0;
+                    robot.search_step_count = 0;
+                    reset_target_continuity(robot.target_continuity);
                     // For a failed pick, the arm-return and recovery pause
                     // provide a safe reacquisition window.  For a successful
                     // pick, the same pause clears the arm/ball occlusion before
@@ -2016,7 +2568,7 @@ int main(int argc, char** argv)
                 // 这种情况下不要继续往前冲，也不要机械臂抓取。
                 // 先停车等下一帧，避免 0.7 左右的抖动框触发误抓。
                 robot.status = STATUS_PRE_GRAB;
-                robot.grab_confirm_count = 0;
+                reset_grab_confirmation(robot);
                 LOGD("[PRE_GRAB] low confidence hold conf=%.3f need=%.3f area=%.3f bottom_y=%d cx=%d grab_offset=%d",
                      dets[best].score, ACTION_CONF_THRESH,
                      area_ratio, ball_bottom_y, ball_cx, grab_offset);
@@ -2029,7 +2581,7 @@ int main(int argc, char** argv)
                 // 这时候目标是“把球调进中心”，不是继续向前。
                 // 用短促原地微调，下一帧重新看视觉结果。
                 robot.status = STATUS_PRE_GRAB;
-                robot.grab_confirm_count = 0;
+                reset_grab_confirmation(robot);
                 LOGD("[ALIGN] close area=%.3f bottom_y=%d cx=%d grab_offset=%d pulse=%dms conf=%.3f",
                      area_ratio, ball_bottom_y, ball_cx, grab_offset,
                      CLOSE_ALIGN_PULSE_US / 1000, dets[best].score);
@@ -2057,13 +2609,47 @@ int main(int argc, char** argv)
                 //   右转：左轮快，右轮慢。
                 robot.status = STATUS_TRACK;
                 observation.state_after = status_name(robot.status);
-                robot.grab_confirm_count = 0;
+                reset_grab_confirmation(robot);
+
+                if (!continuous_zone && live_trace.continuous_active()) {
+                    LOGI("[TRACK] switching from continuous to pulse area=%.3f bottom_y=%d offset=%d",
+                         area_ratio, ball_bottom_y, track_offset);
+                    live_trace.run_brake_settle(
+                        motor, observation, "continuous_to_pulse_brake",
+                        TRACK_BRAKE_SETTLE_US);
+                    capture.discardMotionFrames(
+                        static_cast<unsigned int>(TRACK_BRAKE_DISCARD_FRAMES));
+                    continue;
+                }
 
                 int turn_pulse_us = std::max(TURN_PULSE_MIN,
                                      std::min(TURN_PULSE_MAX,
                                               static_cast<int>(K_TURN_PULSE * area_ratio * 1000)));
+                const float approach = ball_approach_ratio(area_ratio, GRAB_AREA);
+                const MotionPulsePlan base_forward_plan = plan_centered_ball_approach(
+                    approach, CHASE_SPEED, FORWARD_PULSE_US,
+                    FAR_FORWARD_PULSE_US, CLOSE_ALIGN_SPEED,
+                    CLOSE_ALIGN_PULSE_US);
+                const MotionPulsePlan forward_plan =
+                    plan_stable_centered_ball_approach(
+                        approach, stable_detection_count,
+                        CHASE_SPEED, FORWARD_PULSE_US,
+                        FAR_FORWARD_PULSE_US, CLOSE_ALIGN_SPEED,
+                        base_forward_plan);
 
-                if (near_zone) {
+                if (continuous_zone && approach < 0.40f) {
+                    const ContinuousTrackCommand command =
+                        compute_continuous_track_command(
+                            area_ratio, ball_bottom_y, track_offset);
+                    LOGD("[TRACK] %s area=%.3f bottom_y=%d cx=%d track_offset=%d lease=%dms speed=%d/%d conf=%.3f",
+                         command.action, area_ratio, ball_bottom_y, ball_cx,
+                         track_offset, TRACK_CONTINUOUS_LEASE_US / 1000,
+                         command.left_speed, command.right_speed, dets[best].score);
+                    live_trace.run_continuous(
+                        motor, observation, command.action,
+                        command.left_speed, command.right_speed,
+                        TRACK_CONTINUOUS_LEASE_US);
+                } else if (near_zone) {
                     // 球已经接近，但还没满足抓取条件。
                     // 近处必须先限速限时，避免横向已经对准时仍然连续前冲撞球。
                     if (grab_centered) {
@@ -2092,47 +2678,41 @@ int main(int argc, char** argv)
                     }
                 } else if (centered) {
                     // 横向对准后，根据球的远近决定前进速度和脉冲时间：
-                    //   - 远：速度更接近 CHASE_SPEED，脉冲更接近 FORWARD_PULSE_US；
-                    //   - 近：速度/脉冲逐步收短，避免一口气冲到球上。
-                    float approach = area_ratio / std::max(0.001f, GRAB_AREA * 0.88f);
-                    approach = std::max(0.0f, std::min(1.0f, approach));
-                    int forward_speed = static_cast<int>(
-                        CLOSE_ALIGN_SPEED + (CHASE_SPEED - CLOSE_ALIGN_SPEED) * (1.0f - approach));
-                    int forward_pulse_us = static_cast<int>(
-                        CLOSE_ALIGN_PULSE_US + (FORWARD_PULSE_US - CLOSE_ALIGN_PULSE_US) * (1.0f - approach));
-                    forward_speed = std::max(CLOSE_ALIGN_SPEED, std::min(CHASE_SPEED, forward_speed));
-                    forward_pulse_us = std::max(CLOSE_ALIGN_PULSE_US,
-                                                std::min(FORWARD_PULSE_US, forward_pulse_us));
-
-                    LOGD("[TRACK] forward distance-pulse area=%.3f bottom_y=%d cx=%d approach=%.2f pulse=%dms speed=%d conf=%.3f",
+                    //   - 很远：连续观测一致后合并一部分下一步前进，减少昂贵的推理轮次；
+                    //   - 中距离：抬高过低的启步速度，减轻齿隙回弹和单轮先动造成的假后退/偏转；
+                    //   - 最后 10%：完全恢复原速度/脉冲，避免一口气冲到球上。
+                    LOGD("[TRACK] forward adaptive-pulse area=%.3f bottom_y=%d cx=%d approach=%.2f stable=%d pulse=%dms speed=%d conf=%.3f",
                          area_ratio, ball_bottom_y, ball_cx, approach,
-                         forward_pulse_us / 1000, forward_speed, dets[best].score);
+                         stable_detection_count,
+                         forward_plan.pulse_us / 1000,
+                         forward_plan.left_speed, dets[best].score);
                     live_trace.run_pulse(motor, observation, "forward",
-                                         forward_speed, forward_speed,
-                                         forward_pulse_us);
+                                         forward_plan.left_speed,
+                                         forward_plan.right_speed,
+                                         forward_plan.pulse_us);
                 } else if (abs_track_offset <= TRACK_SOFT_MARGIN) {
-                    // 中距离方向修正：
-                    // 球还没正对时只原地转向，不向前走。等下一帧进入
-                    // centered 后再前进，避免“转一下走一下”导致越走越偏。
-                    float approach = area_ratio / std::max(0.001f, GRAB_AREA * 0.88f);
-                    approach = std::max(0.0f, std::min(1.0f, approach));
-                    int aim_turn_speed = static_cast<int>(TURN_SPEED * (0.75f + 0.25f * (1.0f - approach)));
+                    int aim_turn_speed = static_cast<int>(
+                        TURN_SPEED * (0.75f + 0.25f * (1.0f - approach)));
                     int aim_turn_pulse_us = static_cast<int>(
-                        TURN_PULSE_MIN + (TURN_PULSE_MAX - TURN_PULSE_MIN) * (1.0f - approach));
-                    aim_turn_speed = std::max(CLOSE_ALIGN_SPEED, std::min(TURN_SPEED, aim_turn_speed));
-                    aim_turn_pulse_us = std::max(TURN_PULSE_MIN,
-                                                 std::min(TURN_PULSE_MAX, aim_turn_pulse_us));
+                        TURN_PULSE_MIN +
+                        (TURN_PULSE_MAX - TURN_PULSE_MIN) * (1.0f - approach));
+                    aim_turn_speed = std::max(
+                        CLOSE_ALIGN_SPEED, std::min(TURN_SPEED, aim_turn_speed));
+                    aim_turn_pulse_us = std::max(
+                        TURN_PULSE_MIN, std::min(TURN_PULSE_MAX, aim_turn_pulse_us));
                     if (track_offset < 0) {
                         LOGD("[TRACK] aim left area=%.3f bottom_y=%d cx=%d track_offset=%d approach=%.2f pulse=%dms speed=%d conf=%.3f",
                              area_ratio, ball_bottom_y, ball_cx, track_offset,
-                             approach, aim_turn_pulse_us / 1000, aim_turn_speed, dets[best].score);
+                             approach, aim_turn_pulse_us / 1000,
+                             aim_turn_speed, dets[best].score);
                         live_trace.run_pulse(motor, observation, "aim_left",
                                              -aim_turn_speed, aim_turn_speed,
                                              aim_turn_pulse_us);
                     } else {
                         LOGD("[TRACK] aim right area=%.3f bottom_y=%d cx=%d track_offset=%d approach=%.2f pulse=%dms speed=%d conf=%.3f",
                              area_ratio, ball_bottom_y, ball_cx, track_offset,
-                             approach, aim_turn_pulse_us / 1000, aim_turn_speed, dets[best].score);
+                             approach, aim_turn_pulse_us / 1000,
+                             aim_turn_speed, dets[best].score);
                         live_trace.run_pulse(motor, observation, "aim_right",
                                              aim_turn_speed, -aim_turn_speed,
                                              aim_turn_pulse_us);

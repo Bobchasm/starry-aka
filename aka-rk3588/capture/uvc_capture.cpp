@@ -48,12 +48,32 @@ UvcCapture::~UvcCapture()
     pthread_mutex_destroy(&mutex_);
 }
 
+void UvcCapture::reset_frame_state_locked()
+{
+    pending_len_ = 0;
+    has_pending_ = false;
+    pending_arrival_us_ = -1;
+    pending_callback_interval_us_ = -1;
+    last_callback_us_ = -1;
+    pending_sequence_ = 0;
+    callback_count_ = 0;
+    overwritten_total_ = 0;
+    dropped_invalid_total_ = 0;
+    discard_complete_frames_ = 0;
+}
+
 // ── open ──────────────────────────────────────────────────────────────────────
 int UvcCapture::open(int device_index, int width, int height, int fps)
 {
+    close();
+
     width_  = width;
     height_ = height;
     callback_scheduler_attempted_ = false;
+
+    pthread_mutex_lock(&mutex_);
+    reset_frame_state_locked();
+    pthread_mutex_unlock(&mutex_);
 
     // uvc_init
     int res = uvc_init(&ctx_, nullptr);
@@ -120,6 +140,11 @@ int UvcCapture::open(int device_index, int width, int height, int fps)
 
 void UvcCapture::close()
 {
+    pthread_mutex_lock(&mutex_);
+    reset_frame_state_locked();
+    pthread_cond_broadcast(&cond_);
+    pthread_mutex_unlock(&mutex_);
+
     if (devh_) {
         uvc_stop_streaming(devh_);
         uvc_close(devh_);
@@ -129,6 +154,7 @@ void UvcCapture::close()
         uvc_exit(ctx_);
         ctx_ = nullptr;
     }
+    callback_scheduler_attempted_ = false;
 }
 
 void UvcCapture::discardMotionFrames(unsigned int complete_frames)

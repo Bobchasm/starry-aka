@@ -19,12 +19,16 @@ struct LiveLoopControlConfig {
 
     int chase_speed = 44;
     int forward_pulse_us = 95 * 1000;
+    int far_forward_pulse_us = 150 * 1000;
+    float track_steer_kp = 0.16f;
+    int track_steer_min = 7;
+    int track_steer_max = 24;
     int turn_speed = 28;
     int turn_pulse_min_us = 35 * 1000;
     int turn_pulse_max_us = 85 * 1000;
     float k_turn_pulse = 260.0f;
     int search_speed = 28;
-    int search_pulse_us = 90 * 1000;
+    int search_pulse_us = 130 * 1000;
     int close_align_speed = 14;
     int close_align_pulse_us = 38 * 1000;
 
