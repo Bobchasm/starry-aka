@@ -36,22 +36,24 @@
 
 ### 3 提交材料索引
 
+完整材料说明请参阅 [`submit/README.md`](./submit/README.md)。
+
 #### 3.1 初赛材料
 
 | 材料 | 路径 |
 | --- | --- |
-| 初赛 PPT | `submit/初赛ppt.pptx` |
-| 初赛技术文档 | `submit/初赛技术文档.pdf` |
-| 初赛演示视频 | `submit/初赛演示视频.mp4` |
+| 初赛 PPT | [submit/初赛ppt.pptx](./submit/初赛ppt.pptx) |
+| 初赛技术文档 | [submit/初赛技术文档.pdf](./submit/初赛技术文档.pdf) |
+| 初赛演示视频 | [百度网盘视频文件夹](./submit/README.md#视频文件) |
 
 #### 3.2 决赛材料
 
 | 材料 | 路径 |
 | --- | --- |
-| 决赛 PPT | `submit/决赛ppt.pptx` |
-| 决赛技术文档 | `submit/决赛技术报告.pdf` |
-| 决赛演示视频 | `submit/决赛演示视频.mp4` |
-| 决赛 AI 使用报告 | `submit/AI使用报告.pdf` |
+| 决赛 PPT | [submit/决赛PPT.pdf](./submit/决赛PPT.pdf) |
+| 决赛技术文档 | [submit/决赛技术文档.pdf](./submit/决赛技术文档.pdf) |
+| 决赛演示视频 | [submit/决赛演示视频.mp4](./submit/决赛演示视频.mp4) |
+| 答辩视频 | [百度网盘视频文件夹](./submit/README.md#视频文件) |
 
 ### 4. 仓库结构
 
@@ -111,10 +113,10 @@ rustup target add aarch64-unknown-none-softfloat
 
 具体路径约定和部署方式请参考：
 
-- `aka-rk3588/CMakeLists.txt`
-- `docs/a-工作流.md`
+- [`aka-rk3588/CMakeLists.txt`](./aka-rk3588/CMakeLists.txt)
+- [`docs/a-工作流.md`](./docs/a-工作流.md)
 
-Linux 与 Starry 重启调转见 `/docs/a-后阶段系统进入流程.md`
+Linux 与 Starry 重启调转见 [`docs/a-后阶段系统进入流程.md`](./docs/a-后阶段系统进入流程.md)。
 
 #### 5.2 板端目录结构
 
@@ -164,7 +166,7 @@ Linux 与 Starry 重启调转见 `/docs/a-后阶段系统进入流程.md`
 | 硬件初始化 | NPU 时钟/频率 | 为 RKNPU 增加 clock profile 与频率配置入口 |
 | 稳定性修复 | UVC 帧稳定性 | 修复单槽覆盖与坏帧传播问题，减少无效采样 |
 
-更详细的记录可见 `/docs` 下文档记录。
+更详细的记录可见 [`docs/`](./docs/) 下的文档记录。
 
 ### 7. Benchmark
 
@@ -250,10 +252,10 @@ cargo xtask starry qemu --arch aarch64
 2. 将 `starryos.bin` 与 `dtb` 放入 `/boot/starry/`
 3. 通过 U-Boot 使用 `fatload + booti` 启动 StarryOS
 
-详细操作参考一下文档：
+详细操作参考以下文档：
 
-- `docs/a-工作流.md`
-- `docs/a-robot-test.md`
+- [`docs/a-工作流.md`](./docs/a-工作流.md)
+- [`docs/a-robot-test.md`](./docs/a-robot-test.md)
 
 #### 9.5 常用 benchmark 命令
 
@@ -322,4 +324,3 @@ export TENNIS_NPU_CORES=auto
 | 机器人控制示例程序 | `https://github.com/chenlongos/robot-controller.git` | 参考底层机器人控制接口、串口交互与执行机构控制思路 | 以原仓库实际许可证为准 | 用于对照实现与排查控制链路问题 |
 | 开源网球拾取机器人项目 Desktop-Wanderer | `https://github.com/my-robot-army/Desktop-Wanderer` | 参考抓球到找桶的任务流程、机械臂控制逻辑与部分状态机设计思路 | 以原仓库实际许可证为准 | 主要用于对照行为逻辑与实验流程设计 |
 | LeRobot 机器人框架 | `https://github.com/huggingface/lerobot` | 参考机器人观测、执行器抽象与上层控制框架设计 | Apache License 2.0 等以上游仓库说明为准 | 主要作为控制框架与接口设计参考 |
-
