@@ -114,6 +114,8 @@ rustup target add aarch64-unknown-none-softfloat
 - `aka-rk3588/CMakeLists.txt`
 - `docs/a-工作流.md`
 
+Linux 与 Starry 重启调转见 `/docs/a-后阶段系统进入流程.md`
+
 #### 5.2 板端目录结构
 
 板端运行时通常约定如下目录布局：
