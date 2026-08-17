@@ -13,46 +13,110 @@
 
 \section{状态机}
 
-主流程状态机的核心思想是每一帧做一次短动作，然后立即重新观察，不依赖长时间开环动作，而是将一次抓球过程拆成多个短脉冲闭环。为了避免运动模糊破坏这一闭环，每个底盘脉冲停止后会清空 UVC 单槽中的运动期缓存，并接收停车后到达的第一张新画面；不再额外丢弃完整帧，以免低有效帧率下显著放慢控制周期。对应的状态主要包括搜索、追踪、抓取前对准、抓取和恢复等。
+主流程状态机采用分层控制结构：远距离阶段优先使用带租约的连续运动，以降低长距离接近过程中的停顿开销；当球进入近距离区域后，控制切换为短脉冲微调，以抑制惯性和视觉抖动带来的越球风险。围绕决赛任务需求，状态机同时覆盖抓球、携球找桶、靠近桶口、投放与回退，从而形成完整的任务闭环。
 
 \begin{figure}[htbp]
 \centering
-\includegraphics[width=0.92\textwidth]{figures/状态机转移图.png}
-\caption{状态机}
+\setlength{\fboxsep}{6pt}
+\renewcommand{\arraystretch}{1.35}
+\begin{tabular}{c}
+\fbox{\parbox{0.92\textwidth}{\centering
+\textbf{SEARCH}\\
+无稳定目标；按记忆方向执行搜索扫描，周期性扩张搜索步幅}}
+\\
+$\downarrow$
+\\
+\fbox{\parbox{0.92\textwidth}{\centering
+\textbf{TRACK}\\
+检测到球但未进入抓取区\\
+远距离：连续差速逼近\\
+中近距离：自适应前进脉冲 / 转向脉冲}}
+\\
+$\downarrow$
+\\
+\fbox{\parbox{0.92\textwidth}{\centering
+\textbf{PRE\_GRAB}\\
+进入近距离区后切换为低速短脉冲；完成横向微调与多帧抓取确认}}
+\\
+$\downarrow$
+\\
+\fbox{\parbox{0.92\textwidth}{\centering
+\textbf{GRAB}\\
+停车并执行机械臂抓取；成功后进入携球阶段，失败则恢复搜索}}
+\\
+$\downarrow$
+\\
+\fbox{\parbox{0.92\textwidth}{\centering
+\textbf{FIND\_BUCKET $\rightarrow$ APPROACH\_BUCKET $\rightarrow$ FINAL\_APPROACH\_BUCKET}\\
+基于 HSV/形状检测找桶；远距离可连续前进，近桶口切换为对准与精确推进}}
+\\
+$\downarrow$
+\\
+\fbox{\parbox{0.92\textwidth}{\centering
+\textbf{PUT $\rightarrow$ BACK\_OFF $\rightarrow$ SEARCH}\\
+投放后回退，清理缓存，回到下一轮找球任务}}
+\end{tabular}
+\caption{抓球--投放任务状态机}
 \end{figure}
 
-单次状态机循环主要逻辑如下，程序首先完成一轮图像采集、解码和检测，随后在所有候选框中选择当前主目标，并基于面积、置信度、中心位置和底边高度等观测量更新状态。若当前帧没有稳定目标，系统不会立即执行大幅度搜索，而是进入 SEARCH，通过短促扫描脉冲或暂时保持来等待下一帧结果；若检测到目标但其面积仍较小，系统进入 TRACK，根据球的横向偏移量和估计距离选择直行、弧线修正或短转向；当球已经靠近抓取区但横向尚未对准时，系统进入 PRE\_GRAB，只执行低速、短时的微调动作，避免继续前冲导致越过目标；当球同时满足距离、横向和置信度条件后，系统会在 PRE\_GRAB 中连续确认若干帧，确认成功后停车并触发机械臂抓取，最后进入 RECOVER，等待抓取动作结束并将控制权交回下一轮视觉循环。伪代码如下：
+单次状态机循环的执行顺序如下。程序首先完成一轮图像采集、解码和检测，然后在候选框中选择满足面积与置信度门槛的主目标，并基于中心偏移、检测框面积、底边高度和目标连续性更新状态。若当前帧没有稳定球目标，系统进入 SEARCH，按照最近一次观测到的方向执行搜索；若重新看到球但其面积仍较小，则进入 TRACK。在 TRACK 中，程序首先根据检测框面积估计接近程度：当目标足够远、中心偏差适中且视觉连续性较好时，底盘以固定租约执行连续差速运动，用较少的停顿完成远距离逼近；一旦目标进入近距离区，或偏差变大、连续性变差，控制立即退回到短脉冲模式，通过自适应前进脉冲、轻度转向脉冲或原地短转向完成更保守的校正。当距离条件已满足但横向未对准时，状态进入 PRE\_GRAB，只允许低速短脉冲微调；当距离、横向和置信度同时满足时，程序在 PRE\_GRAB 中累计多帧确认，并在必要时插入末端对准脉冲，随后停车并进入 GRAB 执行机械臂抓取。
+
+抓取成功后，状态机转入携球投放子流程。此时视觉主目标由网球切换为桶，控制逻辑依次经历 FIND\_BUCKET、APPROACH\_BUCKET、FINAL\_APPROACH\_BUCKET、PUT 和 BACK\_OFF：首先根据 HSV 与几何形状搜索红桶；当桶距离较远时允许连续前进以缩短无效等待；当桶进入目标大小附近后，再切换为短脉冲对准和精确前推；完成投放后执行回退与缓存清理，最终回到 SEARCH 开始下一轮任务。因此，连续控制主要服务于远距离、大容错的推进阶段，而抓取前和投放前的末端定位仍保持视觉驱动的离散闭环。
+
+伪代码如下：
 
 \begin{lstlisting}
 frame = capture_and_detect()
 
-if frame has no stable ball:
-    enter SEARCH
-    issue short scan pulse or hold-reacquire
-else if close_but_not_centered(ball):
-    enter PRE_GRAB
-    issue short close-align pulse
-else if ready_to_grab(ball):
-    enter PRE_GRAB
-    stop chassis and accumulate confirm count
-    if confirm count reaches threshold:
-        enter GRAB
-        run arm pick sequence
-        return arm to origin and refresh camera frame
-        enter RECOVER
-else:
-    enter TRACK
-    if near zone:
-        issue short near-forward or near-align pulse
-    else if ball is centered:
-        issue distance-scaled forward pulse
+if carrying_ball:
+    detect bucket from RGB frame
+    if bucket not found:
+        enter FIND_BUCKET
+        search with remembered direction
+    else if bucket far and well-centered:
+        enter APPROACH_BUCKET
+        use continuous or pulse forward approach
+    else if bucket size/offset not ready:
+        enter APPROACH_BUCKET
+        use short align / adjust pulses
     else:
+        enter PUT
+        execute arm put sequence
+        back off and return to SEARCH
+else if frame has no stable ball:
+    enter SEARCH
+    search using stepped sweep with direction memory
+else:
+    estimate approach ratio and target continuity
+    if grab-ready:
+        enter PRE_GRAB
+        hold and accumulate confirmation
+        if needed:
+            issue final-align pulse
+        if confirm count reaches threshold:
+            enter GRAB
+            run arm pick sequence
+            if pick succeeds:
+                enter FIND_BUCKET
+            else:
+                enter RECOVER
+    else if near zone:
+        enter PRE_GRAB
+        issue short near-forward / near-align pulse
+    else if continuous tracking allowed:
+        enter TRACK
+        run leased continuous differential drive
+    else if ball is centered:
+        enter TRACK
+        issue adaptive forward pulse
+    else:
+        enter TRACK
         issue aim-turn or turn pulse
 \end{lstlisting}
 
-其中，SEARCH 与 TRACK 的分界并不以状态名决定，而以视觉条件决定：若当前帧没有稳定目标，状态机回到搜索；若目标存在但尚未达到抓取条件，则进入追踪或近距离微调。
+其中，SEARCH、TRACK 与 PRE\_GRAB 的分界不依赖固定帧数，而由视觉条件与距离条件共同决定：没有稳定目标时进入搜索；目标较远时优先连续逼近；接近抓取区后切换为短脉冲控制。连续运动用于缩短远距离接近路径，而近距离抓取精度则由离散视觉闭环保证。
 
-在具体实现中，状态机的参数没有硬编码在控制流程中，而是通过 tennis.conf 暴露为可调阈值，例如抓取面积阈值、抓取前横向容忍范围、搜索速度、追踪脉冲长度等。以 aka-rk3588/tennis.cpp 为例，TRACK\_CONF\_THRESH、TRACK\_MIN\_AREA、GRAB\_AREA 和 GRAB\_BOTTOM\_Y 分别控制“是否接受该检测框”“多远开始追球”和“多近才允许抓取”。
+在具体实现中，状态机参数没有硬编码在控制流程中，而是通过 tennis.conf 暴露为可调阈值。以 aka-rk3588/tennis.cpp 为例，TRACK\_CONF\_THRESH 与 TRACK\_MIN\_AREA 控制候选框是否参与主目标选择，GRAB\_AREA 与 GRAB\_BOTTOM\_Y 控制何时从远距离追踪切换到近距离抓取区，TRACK\_CONTINUOUS\_LEASE\_US、FORWARD\_PULSE\_US、CLOSE\_ALIGN\_PULSE\_US 等参数共同决定连续推进与脉冲微调的时间尺度；而桶投放阶段则由 BUCKET\_TARGET\_SIZE、BUCKET\_CENTER\_MARGIN、BUCKET\_APPROACH\_LEASE\_US 等参数控制远近切换和末端对准行为。
 
 
 \section{机械臂与底盘控制}
