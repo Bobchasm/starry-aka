@@ -17,47 +17,10 @@
 
 \begin{figure}[htbp]
 \centering
-\setlength{\fboxsep}{6pt}
-\renewcommand{\arraystretch}{1.35}
-\begin{tabular}{c}
-\fbox{\parbox{0.92\textwidth}{\centering
-\textbf{SEARCH}\\
-无稳定目标；按记忆方向执行搜索扫描，周期性扩张搜索步幅}}
-\\
-$\downarrow$
-\\
-\fbox{\parbox{0.92\textwidth}{\centering
-\textbf{TRACK}\\
-检测到球但未进入抓取区\\
-远距离：连续差速逼近\\
-中近距离：自适应前进脉冲 / 转向脉冲}}
-\\
-$\downarrow$
-\\
-\fbox{\parbox{0.92\textwidth}{\centering
-\textbf{PRE\_GRAB}\\
-进入近距离区后切换为低速短脉冲；完成横向微调与多帧抓取确认}}
-\\
-$\downarrow$
-\\
-\fbox{\parbox{0.92\textwidth}{\centering
-\textbf{GRAB}\\
-停车并执行机械臂抓取；成功后进入携球阶段，失败则恢复搜索}}
-\\
-$\downarrow$
-\\
-\fbox{\parbox{0.92\textwidth}{\centering
-\textbf{FIND\_BUCKET $\rightarrow$ APPROACH\_BUCKET $\rightarrow$ FINAL\_APPROACH\_BUCKET}\\
-基于 HSV/形状检测找桶；远距离可连续前进，近桶口切换为对准与精确推进}}
-\\
-$\downarrow$
-\\
-\fbox{\parbox{0.92\textwidth}{\centering
-\textbf{PUT $\rightarrow$ BACK\_OFF $\rightarrow$ SEARCH}\\
-投放后回退，清理缓存，回到下一轮找球任务}}
-\end{tabular}
-\caption{抓球--投放任务状态机}
+\includegraphics[width=0.92\textwidth]{figures/状态机转移图.png}
+\caption{状态机}
 \end{figure}
+
 
 单次状态机循环的执行顺序如下。程序首先完成一轮图像采集、解码和检测，然后在候选框中选择满足面积与置信度门槛的主目标，并基于中心偏移、检测框面积、底边高度和目标连续性更新状态。若当前帧没有稳定球目标，系统进入 SEARCH，按照最近一次观测到的方向执行搜索；若重新看到球但其面积仍较小，则进入 TRACK。在 TRACK 中，程序首先根据检测框面积估计接近程度：当目标足够远、中心偏差适中且视觉连续性较好时，底盘以固定租约执行连续差速运动，用较少的停顿完成远距离逼近；一旦目标进入近距离区，或偏差变大、连续性变差，控制立即退回到短脉冲模式，通过自适应前进脉冲、轻度转向脉冲或原地短转向完成更保守的校正。当距离条件已满足但横向未对准时，状态进入 PRE\_GRAB，只允许低速短脉冲微调；当距离、横向和置信度同时满足时，程序在 PRE\_GRAB 中累计多帧确认，并在必要时插入末端对准脉冲，随后停车并进入 GRAB 执行机械臂抓取。
 
