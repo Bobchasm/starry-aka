@@ -462,7 +462,15 @@ bool parse_arm_options(int argc, char** argv, ArmBenchOptions* options)
 
 void print_arm_usage(const char* prog)
 {
-    LOGI("  %s bench-arm <arm_uart_dev> [origin|pick|put|open_gripper|close_gripper] [--warmup N] [--repeat N] [--csv PATH]", prog);
+    LOGI("  %s bench-arm <arm_uart_dev> [origin|carry|search|pick|fast_pick|put|open_gripper|close_gripper] [--warmup N] [--repeat N] [--csv PATH]", prog);
+}
+
+bool run_arm_bench_action(ArmController& arm, const char* action)
+{
+    if (strcmp(action, "fast_pick") == 0) {
+        return arm.pick_preopened();
+    }
+    return arm.execute_action_sequence(action);
 }
 
 bool write_arm_csv(const char* path, const std::vector<ArmBenchSample>& samples)
@@ -711,9 +719,13 @@ int cmd_bench_arm(const char* prog, const char* arm_dev, const char* action,
         bool ok = arm.connect();
         int64_t c1 = perf::monotonic_us();
         sample.connect_us = c1 - c0;
+        // Prepare outside action_us so fast_pick measures the in-loop saving.
+        if (ok && strcmp(action, "fast_pick") == 0) {
+            ok = arm.move_search();
+        }
         if (ok) {
             int64_t a0 = perf::monotonic_us();
-            ok = arm.execute_action_sequence(action);
+            ok = run_arm_bench_action(arm, action);
             int64_t a1 = perf::monotonic_us();
             sample.action_us = a1 - a0;
         }

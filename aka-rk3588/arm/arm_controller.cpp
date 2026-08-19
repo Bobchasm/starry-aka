@@ -213,12 +213,18 @@ ArmController::ArmController(ArmDriver* driver)
 
 bool ArmController::connect()
 {
-    return driver_ && driver_->connect();
+    const bool was_connected = is_connected();
+    const bool connected = driver_ && driver_->connect();
+    if (!connected || !was_connected) {
+        gripper_preopened_ = false;
+    }
+    return connected;
 }
 
 void ArmController::disconnect()
 {
     if (driver_) driver_->disconnect();
+    gripper_preopened_ = false;
 }
 
 bool ArmController::is_connected() const
@@ -233,13 +239,36 @@ bool ArmController::execute_action_sequence(const std::string& action_name)
         std::fprintf(stderr, "[ArmController] Unknown action: %s\n", action_name.c_str());
         return false;
     }
-    if (!connect()) return false;
+    if (!connect()) {
+        gripper_preopened_ = false;
+        return false;
+    }
+
+    // The shortened pick sequence is safe only after this controller has
+    // successfully established the raised, open-gripper search pose.  Check
+    // after connect(), which invalidates the state whenever it had to reopen
+    // the device, and retain the original full pick as the safe fallback.
+    if (action_name == "pick_preopened" && !gripper_preopened_) {
+        std::fprintf(stderr,
+                     "[ArmController] gripper pre-open not confirmed; using full pick\n");
+        return execute_action_sequence("pick");
+    }
 
     for (const ArmStep& step : it->second) {
         if (!execute_step(step)) {
             std::fprintf(stderr, "[ArmController] Action failed: %s\n", action_name.c_str());
+            gripper_preopened_ = false;
             return false;
         }
+    }
+
+    if (action_name == "search" || action_name == "put" ||
+        action_name == "open_gripper") {
+        gripper_preopened_ = true;
+    } else if (action_name == "origin" || action_name == "carry" ||
+               action_name == "pick" || action_name == "pick_preopened" ||
+               action_name == "close_gripper") {
+        gripper_preopened_ = false;
     }
     return true;
 }
@@ -254,9 +283,19 @@ bool ArmController::move_carry()
     return execute_action_sequence("carry");
 }
 
+bool ArmController::move_search()
+{
+    return execute_action_sequence("search");
+}
+
 bool ArmController::pick()
 {
     return execute_action_sequence("pick");
+}
+
+bool ArmController::pick_preopened()
+{
+    return execute_action_sequence("pick_preopened");
 }
 
 bool ArmController::put()
@@ -280,11 +319,20 @@ void ArmController::load_default_sequences()
         joint_step(ORIGIN_JOINT_0, ORIGIN_JOINT_1, ORIGIN_JOINT_2, ARM_MOVE_MS),
     };
 
-    // Safe raised, straight-forearm pose for searching and carrying a ball to
-    // a high delivery bucket. `pick` and `put` both finish here, so the task
-    // loop must not follow them with `origin`, which can lower the ball again.
+    // Safe raised, straight-forearm pose for carrying a ball to a high delivery
+    // bucket. `pick` finishes here with the gripper closed; `put` returns to the
+    // separate open-gripper search pose below.
     sequences_["carry"] = {
         joint_step(CARRY_JOINT_0, CARRY_JOINT_1, CARRY_JOINT_2, ARM_MOVE_MS),
+    };
+
+    // Ball-search pose: keep the arm raised while opening the gripper ahead of
+    // time. This overlaps the otherwise redundant first pick step with startup
+    // or the previous delivery cycle, without changing the calibrated reach,
+    // close, settle, or lift phases.
+    sequences_["search"] = {
+        joint_step(CARRY_JOINT_0, CARRY_JOINT_1,
+                   GRIPPER_OPEN_ANGLE, ARM_MOVE_MS),
     };
 
     sequences_["pick"] = {
@@ -301,12 +349,26 @@ void ArmController::load_default_sequences()
         joint_step(CARRY_JOINT_0, CARRY_JOINT_1, CARRY_JOINT_2, ARM_MOVE_MS),
     };
 
+    sequences_["pick_preopened"] = {
+        // move_search() already completed the open command. Keep the gripper
+        // open during reach, then preserve the original settle/close/lift path.
+        joint_step(PICK_JOINT_0, PICK_JOINT_1,
+                   GRIPPER_OPEN_ANGLE, ARM_MOVE_MS),
+        delay_step(ARM_SETTLE_MS),
+        gripper_step(GRIPPER_CLOSE_ANGLE, ARM_MOVE_MS),
+        delay_step(ARM_SETTLE_MS),
+        joint_step(CARRY_JOINT_0, CARRY_JOINT_1, CARRY_JOINT_2, ARM_MOVE_MS),
+    };
+
     sequences_["put"] = {
         joint_step(PUT_JOINT_0, PUT_JOINT_1, PUT_JOINT_2, ARM_MOVE_MS),
         delay_step(ARM_SETTLE_MS),
         gripper_step(GRIPPER_OPEN_ANGLE, ARM_MOVE_MS),
         delay_step(ARM_SETTLE_MS),
-        joint_step(CARRY_JOINT_0, CARRY_JOINT_1, CARRY_JOINT_2, ARM_MOVE_MS),
+        // Return directly to the next ball's raised search pose. Keeping the
+        // empty gripper open does not alter release.
+        joint_step(CARRY_JOINT_0, CARRY_JOINT_1,
+                   GRIPPER_OPEN_ANGLE, ARM_MOVE_MS),
     };
 
     sequences_["open_gripper"] = {
